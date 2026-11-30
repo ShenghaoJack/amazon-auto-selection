@@ -80,18 +80,18 @@ def _make_ctx(tmp_path: Path, overrides: dict | None = None) -> StepContext:
 # ---- 1. core/amazon_variation.py ----
 
 def test_parse_variations_page_not_found_beats_footer_marker():
-    res = parse_variations(_page_not_found_html(), "B0TEST0001", market="www.amazon.com")
+    res = parse_variations(_page_not_found_html(), "B0HB4VWQMH", market="www.amazon.com")
     assert res["status"] == "page_not_found"
     assert res["title"] == "Page Not Found"
 
 
 def test_parse_variations_real_captcha_remains_blocked():
-    res = parse_variations(_captcha_html(), "B0TEST0001", market="www.amazon.com")
+    res = parse_variations(_captcha_html(), "B0HB4VWQMH", market="www.amazon.com")
     assert res["status"] == "blocked"
 
 
 def test_page_evidence_classifies_404_and_checkpoint_signin():
-    ev_404 = Step10Variants._page_evidence(_page_not_found_html(), "https://www.amazon.com/dp/B0TEST0001")
+    ev_404 = Step10Variants._page_evidence(_page_not_found_html(), "https://www.amazon.com/dp/B0HB4VWQMH")
     assert ev_404["blocked_kind"] == "page_not_found"
 
     fake_page = SimpleNamespace(url="https://www.amazon.com/checkpoint/continue?token=abc")

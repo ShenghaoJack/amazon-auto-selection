@@ -49,7 +49,7 @@ def test_reject_blocks_step16_stops_autopopup_and_is_reversible(tmp_path):
     assert pending_gates(root, statuses)[0]["kind"] == "market_report"
 
     # 人工点击否决：不再反复自动弹出待审门禁，但硬阻断步骤16及后续，且持久化操作人与时间
-    review.reject(root, snap["revision"], actor="test-user")
+    review.reject(root, snap["revision"], actor="S029")
     assert review.rejected(root) is True
     assert review.decision_status(root) == "rejected"
     assert review.needs_review(root) is False
@@ -63,7 +63,7 @@ def test_reject_blocks_step16_stops_autopopup_and_is_reversible(tmp_path):
 
     snap2 = review.view(root)
     assert snap2["decision"] == "rejected" and snap2["rejected"] is True
-    assert snap2["decided_by"] == "test-user" and snap2["decided_at"]
+    assert snap2["decided_by"] == "S029" and snap2["decided_at"]
     assert len(snap2["decision_history"]) == 1
     assert snap2["decision_history"][0]["action"] == "否决（不推荐进入）"
 

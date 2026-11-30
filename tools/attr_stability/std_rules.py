@@ -180,9 +180,9 @@ def rule_noise(v, params, ctx) -> tuple[dict, str, str, list]:
             vision_override{原值: {db, level, note}}, min_plausible_db
 
     物理下限闸门（2026-09-20，用户报「噪音_dB_标准 出现异常值 0」）:
-      实测 B0AF13FD56 卖点写「operating volume of 0 dB」、B09D6EDDE1 写
+      实测 B0H36S6GB2 卖点写「operating volume of 0 dB」、B0GGY7GJ3P 写
       「remains at zero decibels in the standby mode」，机械「数值提取/单位转换」
-      一律产出 0。0 dB 是**人耳听阈**，整机（含水泵）不可能是 0 dB；且 B09D6EDDE1
+      一律产出 0。0 dB 是**人耳听阈**，整机（含水泵）不可能是 0 dB；且 B0GGY7GJ3P
       自述的是 **standby mode 待机**噪音，并非运行噪音——两者混为一谈会污染整个
       噪音列。故：低于 `min_plausible_db` 的数值不产出 dB，降级为「未明确」+「静音」
       并转待人工/视觉复核，绝不把 0 当噪音写进交付表。

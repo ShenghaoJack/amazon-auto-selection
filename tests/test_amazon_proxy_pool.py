@@ -10,25 +10,25 @@ from steps.base import StepContext
 
 
 def test_parse_and_mask_proxy_formats():
-    p1 = parse_proxy_url("socks5://192.0.2.10:45001:exampleuser:examplepass")
+    p1 = parse_proxy_url("socks5://38.84.81.129:45001:user12345:secret999")
     assert p1 is not None
     assert p1.scheme == "socks5"
-    assert p1.host == "192.0.2.10"
+    assert p1.host == "38.84.81.129"
     assert p1.port == 45001
-    assert p1.username == "exampleuser"
-    assert p1.password == "examplepass"
+    assert p1.username == "user12345"
+    assert p1.password == "secret999"
     assert p1.needs_bridge_for_chromium is True
-    assert to_curl_proxy("socks5://192.0.2.10:45001:exampleuser:examplepass") == "socks5h://exampleuser:examplepass@192.0.2.10:45001"
-    masked = mask_proxy_url("socks5://192.0.2.10:45001:exampleuser:examplepass")
-    assert "examplepass" not in masked
-    assert "192.0.2.10:45001" in masked
+    assert to_curl_proxy("socks5://38.84.81.129:45001:user12345:secret999") == "socks5h://user12345:secret999@38.84.81.129:45001"
+    masked = mask_proxy_url("socks5://38.84.81.129:45001:user12345:secret999")
+    assert "secret999" not in masked
+    assert "38.84.81.129:45001" in masked
 
-    p2 = parse_proxy_url("http://alice:pw123@198.51.100.20:8080")
+    p2 = parse_proxy_url("http://alice:pw123@1.2.3.4:8080")
     assert p2 is not None
     assert p2.needs_bridge_for_chromium is True
-    assert p2.standard_url() == "http://alice:pw123@198.51.100.20:8080"
+    assert p2.standard_url() == "http://alice:pw123@1.2.3.4:8080"
 
-    p3 = parse_proxy_url("http://198.51.100.20:8080")
+    p3 = parse_proxy_url("http://1.2.3.4:8080")
     assert p3 is not None and p3.needs_bridge_for_chromium is False
 
 
@@ -38,22 +38,22 @@ def test_pool_crud_encryption_and_auto_concurrency(tmp_path):
         profile_root,
         name="美区住宅1",
         market="amazon.com",
-        proxy_url="socks5://192.0.2.10:45001:u1:testpassA",
+        proxy_url="socks5://38.84.81.129:45001:u1:secretA",
         enabled=True,
     )
     s2 = amazon_pool.upsert_slot(
         profile_root,
         name="美区住宅2",
         market="amazon.com",
-        proxy_url="http://u2:testpassB@203.0.113.30:8000",
+        proxy_url="http://u2:secretB@9.8.7.6:8000",
         enabled=True,
     )
     assert s1["slot_id"] == "slot-1"
     assert s2["slot_id"] == "slot-2"
     # 磁盘文件不应含明文密码
     raw_disk = (profile_root / "amazon-proxy-pool.json").read_text(encoding="utf-8")
-    assert "testpassA" not in raw_disk
-    assert "testpassB" not in raw_disk
+    assert "secretA" not in raw_disk
+    assert "secretB" not in raw_disk
 
     # 未显式指定并发数时，2 个启用槽位自动将并发上限扩至 2
     cfg = Config({

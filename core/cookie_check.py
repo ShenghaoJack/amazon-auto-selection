@@ -14,7 +14,7 @@ from .config import Config
 from .http_client import HttpFetcher
 
 # 检测用测试 ASIN(需为真实存在商品, 变化时替换)
-PROBE_ASIN = "B03A9C46E9"
+PROBE_ASIN = "B0047OWK76"
 
 
 def analyze_page(text: str) -> str:

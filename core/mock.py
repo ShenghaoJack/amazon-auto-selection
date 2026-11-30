@@ -307,7 +307,7 @@ class MockSellersprite:
         files = []
         variants = self._load_variant_list()
         for name in task_names:
-            row_asins = variants[:3] or ["B03B15D79C"]
+            row_asins = variants[:3] or ["B0MOCK0001"]
             rows = []
             for a in row_asins:
                 rows.append(
