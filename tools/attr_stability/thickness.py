@@ -67,7 +67,7 @@ _CM = (r'(?:mm|cm|m|inch|inches|in|"|\u201d|\u2033|\u201c|\u82f1\u5bf8|\u540b'
 _NUM = r'(?:\d+\s+\d+\s*/\s*\d+|\d+\s*/\s*\d+|\d+(?:[.,]\d+)?)'
 
 # 显式厚度陈述: 「N 单位 thick/thickness/profile/gauge」
-# `profile` 必须收 —— 实测 `durable 0.8-inch profile`(B00D3BAD7B) 就是"单块厚度 0.8 英寸",
+# `profile` 必须收 —— 实测 `durable 0.8-inch profile`(B0H6P1CJBQ) 就是"单块厚度 0.8 英寸",
 # 早期只认 thick/thickness 把这一行漏成了整叠高度 6.35cm。
 _THICK_WORD = r'(?:thick|thickness|profile|gauge)'
 RE_EXPL_A = re.compile(r'(?<![\d.])(' + _NUM + r')\s*(' + _CM + r')\s*(?:-|\s)?' + _THICK_WORD + r'\b', re.I)
@@ -658,7 +658,7 @@ class ThicknessRefiner:
         self.ctx = ctx
         self._log = log or (lambda msg: None)
         cfg = ctx.config
-        self.workers = int(cfg.get("THICKNESS_WORKERS") or cfg.get("ATTR_STAB_WORKERS") or 6)
+        self.workers = int(cfg.get("THICKNESS_WORKERS") or 8)
         self.detail = str(cfg.get("THICKNESS_VISION_DETAIL") or "high").strip().lower()
         self.max_images = int(cfg.get("THICKNESS_MAX_IMAGES") or 5)
         self.aplus_images = int(cfg.get("THICKNESS_APLUS_IMAGES") or 3)

@@ -299,7 +299,7 @@ class AttrRepair:
         self.ctx = ctx
         self._log = log or (lambda m: None)
         cfg = ctx.config
-        self.workers = int(cfg.get("REPAIR_WORKERS") or cfg.get("ATTR_STAB_WORKERS") or 6)
+        self.workers = int(cfg.get("REPAIR_WORKERS") or 8)
         self.batch = int(cfg.get("REPAIR_BATCH") or 8)
         self.detail = str(cfg.get("REPAIR_VISION_DETAIL") or "high").strip().lower()
         self.max_images = int(cfg.get("REPAIR_MAX_IMAGES") or 4)

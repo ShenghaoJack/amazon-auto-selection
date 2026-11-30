@@ -1138,6 +1138,34 @@ class BrowserAutomation:
         except Exception:
             return False
 
+    def _clear_sellersprite_cookies(self, page) -> None:
+        """清除 sellersprite.com 域下失效/损坏的 Cookie，避免 /w/user/login 陷入 302 死循环。
+
+        注意：只清理 sellersprite 域 Cookie，绝不动 Amazon 等其他站点会话。
+        """
+        ctx = getattr(page, "context", None)
+        if ctx is None:
+            return
+        try:
+            ctx.clear_cookies(domain="sellersprite.com")
+            return
+        except TypeError:
+            pass
+        except Exception:
+            pass
+        try:
+            all_cookies = ctx.cookies() or []
+            keep = [c for c in all_cookies if "sellersprite.com" not in str(c.get("domain") or "").lower()]
+            ctx.clear_cookies()
+            if keep:
+                ctx.add_cookies(keep)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_too_many_redirects(exc: BaseException) -> bool:
+        return "ERR_TOO_MANY_REDIRECTS" in str(exc or "").upper()
+
     def check_sellersprite_login(self, page, navigate: bool = True) -> bool:
         """检测卖家精灵登录态(2026-09-02 实测修正, 多通道判定)。
 
@@ -1156,7 +1184,13 @@ class BrowserAutomation:
         if navigate and BrowserAutomation.login_verified(self.profile_dir):
             return True
         if navigate:
-            self.goto(page, "https://www.sellersprite.com/w/user/login")
+            try:
+                self.goto(page, "https://www.sellersprite.com/w/user/login")
+            except Exception as exc:
+                if self._is_too_many_redirects(exc):
+                    self._clear_sellersprite_cookies(page)
+                    return False
+                raise
             # 工作台页面较重, 渲染可能需数秒——轮询最多 8 秒等信号出现
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -1227,7 +1261,14 @@ class BrowserAutomation:
         """
         if self.dry_run:
             return True
-        self.goto(page, "https://www.sellersprite.com/w/user/login")
+        try:
+            self.goto(page, "https://www.sellersprite.com/w/user/login")
+        except Exception as exc:
+            if self._is_too_many_redirects(exc):
+                self._clear_sellersprite_cookies(page)
+                self.goto(page, "https://www.sellersprite.com/w/user/login")
+            else:
+                raise
         # 已登录(工作台) → 无需登录(登录页对已登录用户直接显示工作台)
         try:
             if page.locator("input[name=departmentKeyword]").first.is_visible():

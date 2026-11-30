@@ -230,13 +230,14 @@ class CallableProducer(Producer):
         max_tokens: int = 16000,
         save_raw: bool = True,
         log=None,
-        workers: int = 3,
+        workers: int = 8,
         input_fields: Optional[Sequence[str]] = None,
         cache_context: Optional[Mapping[str, Any]] = None,
         compact_attributes: Optional[Sequence[str]] = None,
         compact_prompt_text: Optional[str] = None,
         adjudication_hints: Optional[Mapping[str, str]] = None,
     ):
+        import threading
         self.fn = fn
         self.rows = list(rows)
         self.out_dir = out_dir
@@ -249,6 +250,7 @@ class CallableProducer(Producer):
         self.save_raw = save_raw
         self.log = log
         self.workers = max(1, int(workers))
+        self._sem = threading.Semaphore(self.workers)
         # 输入字段白名单: 只把标注真正需要的字段塞进 prompt, 砍掉无关字段省 token。
         # None = 整行全传(旧行为, 测试/兼容用); 给定则只传这些字段(缺的字段用空串占位)。
         self.input_fields = [str(f) for f in input_fields] if input_fields else None
@@ -342,7 +344,9 @@ class CallableProducer(Producer):
         for rid, missing in (missing_map or {}).items():
             if missing and isinstance(out.get(rid), Mapping) and str(rid) in input_rows:
                 groups.setdefault(tuple(sorted(set(missing))), []).append(rid)
+        from concurrent.futures import ThreadPoolExecutor
         prefetched = {}
+        batch_jobs = []
         for missing, rids in groups.items():
             for start in range(0, len(rids), min(self.chunk, 8)):
                 part = rids[start:start + min(self.chunk, 8)]
@@ -361,40 +365,57 @@ class CallableProducer(Producer):
                     "已有值：" + json.dumps(verify, ensure_ascii=False, separators=(",", ":")),
                     "返回JSON：{\"rows\":[{\"xl_row\":行号,\"attributes\":{属性名:值, 属性名_来源:来源, 属性名_依据:原文}}]}；不得输出其他属性。",
                     "## 输入（本次要标注的行）", "```json", json.dumps({"rows": payloads}, ensure_ascii=False, separators=(",", ":")), "```"])
-                try:
-                    got = self.fn(prompt)
-                    result = got if isinstance(got, list) else (got or {}).get("rows", [])
-                    if not isinstance(result, list):
-                        continue
-                    counts = {}
-                    for item in result:
-                        if isinstance(item, Mapping):
-                            key = str(item.get("xl_row", item.get("row_id", "")))
-                            counts[key] = counts.get(key, 0) + 1
-                    for item in result:
-                        if isinstance(item, Mapping):
-                            key = str(item.get("xl_row", item.get("row_id", "")))
-                            if key in {str(r) for r in part} and counts[key] == 1 and isinstance(item.get("attributes"), Mapping):
-                                original_id = next(r for r in part if str(r) == key)
-                                prior = out[original_id].get("attributes") or {}
-                                returned = item["attributes"]
-                                required = {n + suffix for n in missing for suffix in ("", "_来源", "_依据")
-                                            if n + suffix not in prior or (suffix in ("", "_依据") and not str(prior.get(n + suffix) or "").strip())}
-                                required.update(n for n in missing if n in prior and not str(prior.get(n + "_依据") or "").strip())
-                                if required <= set(returned):
-                                    prefetched[key] = item
-                except Exception as exc:
-                    if self.log:
-                        self.log("      补漏 %s 批量失败，回退逐行: %s" % (run_tag, str(exc)[:90]))
-        dirty = 0
+                batch_jobs.append((missing, part, prompt))
+
+        def _run_batch_job(job):
+            missing, part, prompt = job
+            try:
+                return missing, part, self._call_fn(prompt), None
+            except Exception as exc:  # noqa: BLE001
+                return missing, part, None, exc
+
+        if self.workers > 1 and len(batch_jobs) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(batch_jobs))) as pool:
+                batch_results = list(pool.map(_run_batch_job, batch_jobs))
+        else:
+            batch_results = [_run_batch_job(j) for j in batch_jobs]
+
+        for missing, part, got, exc in batch_results:
+            if exc is not None:
+                if self.log:
+                    self.log("      补漏 %s 批量失败，回退逐行: %s" % (run_tag, str(exc)[:90]))
+                continue
+            result = got if isinstance(got, list) else (got or {}).get("rows", [])
+            if not isinstance(result, list):
+                continue
+            counts = {}
+            for item in result:
+                if isinstance(item, Mapping):
+                    key = str(item.get("xl_row", item.get("row_id", "")))
+                    counts[key] = counts.get(key, 0) + 1
+            for item in result:
+                if isinstance(item, Mapping):
+                    key = str(item.get("xl_row", item.get("row_id", "")))
+                    if key in {str(r) for r in part} and counts[key] == 1 and isinstance(item.get("attributes"), Mapping):
+                        original_id = next(r for r in part if str(r) == key)
+                        prior = out[original_id].get("attributes") or {}
+                        returned = item["attributes"]
+                        required = {n + suffix for n in missing for suffix in ("", "_来源", "_依据")
+                                    if n + suffix not in prior or (suffix in ("", "_依据") and not str(prior.get(n + suffix) or "").strip())}
+                        required.update(n for n in missing if n in prior and not str(prior.get(n + "_依据") or "").strip())
+                        if required <= set(returned):
+                            prefetched[key] = item
+
+        # 并发跑未命中批量预取的单行补漏，结果按确定顺序回写 out
+        single_jobs = []
         for rid, missing in (missing_map or {}).items():
             row = out.get(rid)
             if not isinstance(row, Mapping) or not missing:
                 continue
             original = input_rows.get(str(rid))
             if not isinstance(original, Mapping):
-                if self.log:
-                    self.log("      补漏 %s 行 %s 找不到原始输入，保留原结果" % (run_tag, rid))
+                continue
+            if prefetched.get(str(rid)) is not None:
                 continue
             if self.input_fields is not None:
                 payload = {f: original.get(f, "") for f in self.input_fields}
@@ -416,13 +437,44 @@ class CallableProducer(Producer):
                 json.dumps({"rows": [payload]}, ensure_ascii=False, indent=2),
                 "```", "",
             ])
+            single_jobs.append((rid, prompt))
+
+        def _run_single_job(job):
+            rid, prompt = job
             try:
-                cached = prefetched.get(str(rid))
-                got = {"rows": [cached]} if cached is not None else self.fn(prompt)
-            except Exception as exc:  # noqa: BLE001 — 补漏失败不炸整份运行
-                if self.log:
-                    self.log("      补漏 %s 行 %s 失败(跳过): %s" % (run_tag, rid, str(exc)[:90]))
+                return rid, self._call_fn(prompt), None
+            except Exception as exc:  # noqa: BLE001
+                return rid, None, exc
+
+        single_results = {}
+        if self.workers > 1 and len(single_jobs) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(single_jobs))) as pool:
+                for rid, got, exc in pool.map(_run_single_job, single_jobs):
+                    single_results[str(rid)] = (got, exc)
+        else:
+            for job in single_jobs:
+                rid, got, exc = _run_single_job(job)
+                single_results[str(rid)] = (got, exc)
+
+        dirty = 0
+        for rid, missing in (missing_map or {}).items():
+            row = out.get(rid)
+            if not isinstance(row, Mapping) or not missing:
                 continue
+            original = input_rows.get(str(rid))
+            if not isinstance(original, Mapping):
+                if self.log:
+                    self.log("      补漏 %s 行 %s 找不到原始输入，保留原结果" % (run_tag, rid))
+                continue
+            cached = prefetched.get(str(rid))
+            if cached is not None:
+                got = {"rows": [cached]}
+            else:
+                got, exc = single_results.get(str(rid), (None, None))
+                if exc is not None:
+                    if self.log:
+                        self.log("      补漏 %s 行 %s 失败(跳过): %s" % (run_tag, rid, str(exc)[:90]))
+                    continue
             got_rows = got if isinstance(got, list) else (got or {}).get("rows", [])
             if not isinstance(got_rows, list) or not got_rows:
                 continue
@@ -608,6 +660,13 @@ class CallableProducer(Producer):
         return (name == "LLMTruncatedError" or "finish_reason=length" in msg
                 or "无法解析 LLM JSON" in msg)
 
+    def _call_fn(self, prompt: str) -> Any:
+        sem = getattr(self, "_sem", None)
+        if sem is None:
+            return self.fn(prompt)
+        with sem:
+            return self.fn(prompt)
+
     def _produce_chunk(self, chunk, run_tag: str,
                        retry_brief: Optional[str]) -> dict[int, Mapping[str, Any]]:
         """产出一个 chunk; 输出被截断时**自动拆成两半递归重试**(直到单行或成功)。"""
@@ -615,7 +674,7 @@ class CallableProducer(Producer):
             return {}
         prompt = self.build_prompt(chunk, retry_brief)
         try:
-            got = self.fn(prompt)
+            got = self._call_fn(prompt)
         except Exception as exc:  # noqa: BLE001 — 截断才拆批, 其余原样抛出
             if self._is_truncation(exc) and len(chunk) > 1:
                 mid = len(chunk) // 2
@@ -633,7 +692,7 @@ class CallableProducer(Producer):
             except ValueError as exc:
                 if self.log:
                     self.log("   %s 压缩输出格式无效，回退普通格式重试: %s" % (run_tag, exc))
-                fallback = self.fn(self.build_prompt(chunk, retry_brief, compact=False))
+                fallback = self._call_fn(self.build_prompt(chunk, retry_brief, compact=False))
                 got_rows = fallback if isinstance(fallback, list) else (fallback or {}).get("rows", [])
                 if not isinstance(got_rows, list):
                     raise ValueError("普通格式回退返回结构异常")
@@ -1340,8 +1399,13 @@ def run_round(
         return _normalize(t, rows), None
 
     log("【1】产出 %d 份运行并过结构闸门" % len(tags))
-    for t in tags:
-        rows, err = _produce(t)
+    if len(tags) > 1 and isinstance(producer, CallableProducer) and getattr(producer, "workers", 1) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(tags)) as _run_pool:
+            _produced_list = list(_run_pool.map(_produce, tags))
+    else:
+        _produced_list = [_produce(t) for t in tags]
+    for t, (rows, err) in zip(tags, _produced_list):
         if err:
             log("   %-6s 产出失败(%s) → 标 REJECT, 进入重跑档" % (t, err))
             res.gates[t] = GateResult(tag=t, rows=0, errors=1,

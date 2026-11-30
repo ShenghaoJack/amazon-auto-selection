@@ -330,7 +330,7 @@ def test_step16_price_band_extraction_runs_concurrently_and_deterministically(tm
     monkeypatch.setattr(step16, "_backfill_band_data", lambda *a, **k: {})
     monkeypatch.setattr(step16, "_keyword_targeted_check", lambda *a, **k: [])
 
-    attrs = step16._extract_spec_attrs_by_price_band(ctx, df)
+    attrs = step16._extract_spec_attrs_by_price_band_legacy(ctx, df)
     assert max_active >= 2, f"应并发执行多个抽取任务, 实际最大并发={max_active}"
     assert merge_max_active >= 2, f"应并发执行多段归并任务, 实际最大并发={merge_max_active}"
     assert len(thread_ids) >= 2
@@ -345,7 +345,7 @@ def test_step16_price_band_extraction_runs_concurrently_and_deterministically(tm
     monkeypatch.setattr(step16_seq, "_extract_attrs_retry", fake_extract)
     monkeypatch.setattr(step16_seq, "_backfill_band_data", lambda *a, **k: {})
     monkeypatch.setattr(step16_seq, "_keyword_targeted_check", lambda *a, **k: [])
-    attrs_seq = step16_seq._extract_spec_attrs_by_price_band(ctx_seq, df)
+    attrs_seq = step16_seq._extract_spec_attrs_by_price_band_legacy(ctx_seq, df)
     assert [(a["name"], a.get("runs")) for a in attrs] == [
         (a["name"], a.get("runs")) for a in attrs_seq
     ]

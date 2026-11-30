@@ -1141,7 +1141,7 @@
         <div class="frow"><label>目标步骤</label>
           <div class="row" style="display:flex;align-items:center;gap:10px">
             <select id="stepSel" style="width:80px"></select>
-            <span class="tiny" style="color:var(--dim);font-size:11.5px">用于“从 N 开始 / 仅运行 N / 重置 N 及下游”</span>
+            <span class="tiny" style="color:var(--dim);font-size:11.5px">用于“仅运行 N / 重置 N 及下游”</span>
           </div>
         </div>
       </div>
@@ -1150,7 +1150,6 @@
 
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
         <button id="btnRun" class="btn-run shine">▶ 全流程运行 / 断点续跑</button>
-        <button id="btnFrom" class="shine">从第 <span id="fromLabel">0</span> 步开始</button>
         <button id="btnStep" class="shine">仅运行步骤 <span id="stepLabel">0</span></button>
         <button id="btnStop" class="btn-danger" disabled>⏹ 中断当前运行</button>
         <span style="width:1px;height:24px;background:var(--line)"></span>
@@ -1393,6 +1392,15 @@
           <span id="attrMinRateHint" style="color:var(--dim)"></span>
         </div>
         <button id="btnSaveAttrTuning" class="btn-sm btn-ok">保存</button>
+      </div>
+      <div id="step16ModeBar" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:rgba(122,162,255,.05)">
+        <b class="tiny" style="white-space:nowrap">步骤16 执行模式</b>
+        <select id="step16RunMode" style="flex:1;min-width:260px;max-width:460px">
+          <option value="rolling">长期任务 · 沿用已有属性集滚动锚定（V2，默认）</option>
+          <option value="cold">临时任务 / 新类目冷启动（全新 V2 提取）</option>
+          <option value="reuse">长期任务 · 复用已确认属性集（跳过步骤16，直接跑步骤17）</option>
+        </select>
+        <button id="btnStep16RunMode" class="btn-sm btn-ok shine" type="button">执行下一步</button>
       </div>
       <div id="attrSummary" class="tiny" style="color:var(--dim);margin-bottom:6px"></div>
       <div id="attrBandLegend" class="attr-band-legend" style="display:none"></div>
@@ -1684,7 +1692,7 @@ const HINTS = {
  WECOM_WEBHOOK:"未配置则告警推送静默",
 ATTR_SPEC_RUNS:"步骤16 属性集提取: 抽取遍数已在代码中固定为 3（每价格段 3 轮），配置不可修改",
 ATTR_STAB_CHUNK:"步骤17 标注: 单次 LLM 调用送几行(默认12; 调大输出易被截断)",
-ATTR_STAB_WORKERS:"步骤17 标注: 同一遍内同时发几个 LLM 请求(默认3; 撞限流自动退避重试)",
+ATTR_STAB_WORKERS:"步骤17 标注: 已固定并发 8 线程(历史配置项不再覆盖; 撞限流自动退避重试)",
 ATTR_STAB_MAX_ALONE:"步骤17 表决: 某遍与众数不同的格占比超过此% 视为语义离群、不纳入交付(默认10)",
 ATTR_STAB_MAX_RETRY:"步骤17 标注: 被结构闸门拒绝后最多重跑几轮(默认2)",
 ATTR_STAB_MIN_RATE:"步骤17 交付值一致率提示门槛已在代码中固定为 0（只提示、不阻断；0 = 不打提示），配置不可修改",
@@ -1943,7 +1951,6 @@ function wire() {
   $("btnRefreshCfg").onclick = async () => { await loadConfig(); toast("已重新读取 " + selFile, "ok"); };
   $("btnReconn").onclick = () => location.reload();
   $("btnRun").onclick = () => startRun("resume");
-  $("btnFrom").onclick = () => startRun("from");
   $("btnStep").onclick = () => startRun("step");
   $("btnStop").onclick = stopRun;
   $("btnResetStep").onclick = resetStep;
@@ -2015,6 +2022,8 @@ function wire() {
     }
   }));
   $("btnReloadAttr").onclick = () => loadAttrSpec(true);
+  if ($("btnStep16RunMode")) $("btnStep16RunMode").onclick = runStep16ByMode;
+  if ($("step16RunMode")) $("step16RunMode").onchange = (ev) => { ev.target.dataset.userTouched = "1"; };
   $("btnSaveAttrTuning").onclick = () => saveAttrTuning();   // ★ 属性流调参：一个按钮存两项
   $("btnSaveAttr").onclick = saveAttrSpec;
   $("btnConfirmAttr").onclick = confirmAttrSpec;
@@ -2209,7 +2218,7 @@ async function resumeHistoryRun(file, cat) {
 }
 function syncStepLabels() {
   const v = $("stepSel").value;
-  $("fromLabel").textContent = v; $("stepLabel").textContent = v;
+  $("stepLabel").textContent = v;
 }
 /* ============ 配置下拉"记住的值失效"时的回退(2026-09-15 修) ============
    现象(用户报障"不运行的时候运行控制里的配置文件会变成别的名称"):
@@ -4741,21 +4750,24 @@ function attrDimension(name) {
   return "产品特性";
 }
 
-function attrRow(name, hint, idx, bandHtml, isNew, bands, susp, children) {
+function attrRow(name, hint, idx, bandHtml, isNew, bands, susp, children, innovative) {
   const dn = (isNew === true) ? "1" : (isNew === false ? "0" : "");
   const bj = esc(JSON.stringify(bands || []));
   const grouped = Array.isArray(children) && children.length > 0;
   const gj = esc(JSON.stringify(grouped ? children : []));
   const childPanel = grouped ? `<details style="margin-top:8px"><summary>查看和编辑 ${children.length} 个独立子项</summary>`
-    + children.map((c, i) => `<label style="display:block;margin-top:8px">${esc(c.name)}${c.is_new === true ? "（新增）" : ""}<textarea class="attr-group-hint attr-hint" data-child-index="${i}" rows="2" aria-label="${esc(c.name)}的说明">${esc(c.hint || "")}</textarea></label>`).join("")
+    + children.map((c, i) => `<label style="display:block;margin-top:8px">${esc(c.name)}${c.is_new === true ? "（新增）" : ""}${c.innovative === true ? " ⚡新技术" : ""}<textarea class="attr-group-hint attr-hint" data-child-index="${i}" rows="2" aria-label="${esc(c.name)}的说明">${esc(c.hint || "")}</textarea></label>`).join("")
     + `</details><small>子项分别标注和标准化，状态与依据独立保留。</small>` : "";
   // ★ 2026-10-26: 疑似幻觉（高价段文案提及率 0%）—— 只标记，不自动删
   const suspBadge = susp
     ? `<span class="attr-susp" title="高价段文案提及率 0%：可能是模型凭空补充、原文并未出现的维度。请人工确认是否真实存在（系统不会自动删）">⚠ 疑似幻觉</span>`
     : "";
-  return `<tr class="attr-row${susp ? " is-susp" : ""}" data-is-new="${dn}" data-bands="${bj}" data-group="${gj}" data-susp="${susp ? "1" : "0"}">
+  const innovBadge = innovative
+    ? `<span class="attr-innov" style="display:inline-block;margin-top:4px;margin-right:4px;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:600;color:#d8b4fe;background:rgba(168,85,247,.18);border:1px solid rgba(168,85,247,.42)" title="高价/新品专扫识别的前沿技术或高差异化功能">⚡ 高价/新品新技术</span>`
+    : "";
+  return `<tr class="attr-row${susp ? " is-susp" : ""}${innovative ? " is-innov" : ""}" data-is-new="${dn}" data-bands="${bj}" data-group="${gj}" data-susp="${susp ? "1" : "0"}" data-innovative="${innovative ? "1" : "0"}">
     <td class="attr-idx" style="color:var(--txt-2)">${idx}</td>
-    <td><input class="attr-name" value="${esc(name)}" placeholder="属性名(中文)" ${grouped ? "readonly title=功能组名称暂不可编辑" : ""}>${suspBadge}</td>
+    <td><input class="attr-name" value="${esc(name)}" placeholder="属性名(中文)" ${grouped ? "readonly title=功能组名称暂不可编辑" : ""}>${innovBadge}${suspBadge}</td>
     <td class="attr-band-cell">${bandHtml || ""}</td>
     <td><textarea class="attr-hint" rows="2" placeholder="判定依据/典型取值/易混区分/未明确" ${grouped ? "readonly" : ""}>${esc(hint)}</textarea>${childPanel}</td>
     <td>
@@ -4869,7 +4881,7 @@ function renderAttrRows(attrs) {
       (groups[d] = groups[d] || []).push(a);
     });
     const html = [];
-    const rowOf = (a) => attrRow(a.name, a.hint, 0, hasBand ? bandStrip(a) : "", a.is_new, a.bands, a.疑似幻觉 === true, a.group_members);
+    const rowOf = (a) => attrRow(a.name, a.hint, 0, hasBand ? bandStrip(a) : "", a.is_new, a.bands, a.疑似幻觉 === true, a.group_members, a.innovative === true);
     ATTR_DIM_ORDER.forEach(d => {
       const l = groups[d];
       if (!l || !l.length) return;
@@ -4986,8 +4998,54 @@ function renderAttrMergeReview() {
     + (merges.length > 60 || dels.length > 60 || definitions.length > 60 ? `<div class="tiny" style="color:var(--dim);margin-top:6px">各类仅显示前 60 条，完整清单见 16_产品属性标注/属性合并与删除审查.json</div>` : "");
 }
 
+async function runStep16ByMode() {
+  if (!selFile) { toast("请先选择类目", "err"); return; }
+  const modeSel = $("step16RunMode");
+  const mode = (modeSel && modeSel.value) ? modeSel.value : "rolling";
+  if (mode === "reuse") {
+    if (!attrData || !attrData.exists) {
+      toast("尚未生成可复用的属性集，请先选「冷启动」或「滚动锚定」", "err");
+      return;
+    }
+    if (attrData.status !== "confirmed") {
+      toast("当前属性集尚未确认，请先点右上角「确认属性集」后再执行步骤17", "err");
+      return;
+    }
+    const btn = $("btnStep16RunMode");
+    if (btn) btn.disabled = true;
+    try {
+      const d = await api("/api/run", {
+        method: "POST",
+        body: { config_file: selFile, mode: "step", step: 17, overrides: { STEP16_RUN_MODE: "reuse" } },
+      });
+      lastLogId = -1; logMode = null; clearLogPanel();
+      toast("已复用属性集并启动步骤17: " + ((d.run && d.run.label) || "step 17"), "ok");
+      pollNow();
+    } catch (e) { toast("启动失败: " + e.message, "err"); }
+    if (btn) btn.disabled = false;
+    return;
+  }
+  const label = mode === "cold" ? "全新 V2 冷启动提取" : "沿用已有属性集 V2 滚动锚定";
+  if (!confirm(`确定按【${label}】执行步骤16？`)) return;
+  const btn = $("btnStep16RunMode");
+  if (btn) btn.disabled = true;
+  try {
+    const d = await api("/api/run", {
+      method: "POST",
+      body: { config_file: selFile, mode: "step", step: 16, overrides: { STEP16_RUN_MODE: mode } },
+    });
+    lastLogId = -1; logMode = null; clearLogPanel();
+    toast("已启动步骤16（" + label + "）: " + ((d.run && d.run.label) || "step 16"), "ok");
+    pollNow();
+  } catch (e) { toast("启动失败: " + e.message, "err"); }
+  if (btn) btn.disabled = false;
+}
+
 function updateAttrStatus() {
-  const hint = $("attrStatusHint"), summary = $("attrSummary");
+  const hint = $("attrStatusHint"), summary = $("attrSummary"), modeSel = $("step16RunMode");
+  if (modeSel && attrData && attrData.step16_run_mode && !modeSel.dataset.userTouched) {
+    modeSel.value = attrData.step16_run_mode;
+  }
   if (!attrData || !attrData.exists) {
     if (hint) hint.textContent = "尚未生成属性集规格";
     if (summary) summary.textContent = "请先运行步骤16(或手动添加属性), 再在此核对/确认。";
@@ -4998,10 +5056,12 @@ function updateAttrStatus() {
   const n = attrs.length;
   const newN = attrs.filter(a => a.is_new === true).length;
   const oldN = n - newN;
+  const innovN = attrs.filter(a => a.innovative === true).length;
   const confirmed = attrData.status === "confirmed";
   // ★ 2026-10-21: 冷启动/全部为新时只显示总数, 不显示"🟢新增 N · ⚪老 0"这种没意义的分项。
   const _split = oldN > 0 ? `（🟢新增 ${newN} · ⚪老 ${oldN}）` : "";
-  if (hint) hint.textContent = `${confirmed ? "已确认" : "待人工确认"} · ${n} 个属性${_split}`;
+  const _innov = innovN > 0 ? ` · ⚡高价/新品新技术 ${innovN} 个` : "";
+  if (hint) hint.textContent = `${confirmed ? "已确认" : "待人工确认"} · ${n} 个属性${_split}${_innov}`;
   if (summary) summary.textContent = confirmed
     ? "已确认: 步骤17(属性标注)将复用该属性集。若再改动并保存, 状态会回落到待确认。"
     : "请核对/增删/改名/改说明后点「保存属性集」, 再点「确认属性集」以进入步骤17。";
@@ -5510,19 +5570,15 @@ async function startRun(mode) {
   if (!effCat) { toast("本次运行的类目名为空, 无法运行 —— 请到 ⑤ 配置中心填写 CAT 或在本框覆盖 CAT", "err"); return; }
   if (!urls.length) { toast("本次运行的榜单 URL 为空, 无法运行 —— 请到 ⑤ 配置中心填写 LIST_URLS 或在本框覆盖", "err"); return; }
   const body = { config_file: selFile, mode, overrides: ov };
-  if (mode === "from") body.from_step = parseInt($("stepSel").value, 10);
   if (mode === "step") body.step = parseInt($("stepSel").value, 10);
   const dry = ov.DRY_RUN !== undefined ? !!ov.DRY_RUN : !!v.DRY_RUN;
   // ---- 运行前核对: 类目名与榜单 URL 是否填充准确 ----
   const actionLabel = mode === "step" ? `仅运行步骤 ${body.step}` :
-                      mode === "from" ? `从第 ${body.from_step} 步开始(续跑到最后)` :
                       "全流程运行 / 断点续跑";
   let msg = `开始前请核对以下信息:\n\n`;
   msg += `◆ 动作: ${actionLabel}\n`;
   if (mode === "step") {
     msg += `　【范围】仅运行步骤 ${body.step}, 结束后即停 —— 不会运行后续步骤(16/17/18/19 不会跑)\n`;
-  } else if (mode === "from") {
-    msg += `　【范围】从第 ${body.from_step} 步连续运行到流程末尾 —— 会依次执行后续步骤(含 16/17/18/19)\n`;
   } else {
     msg += `　【范围】断点续跑: 从第一个未完成步骤跑到流程末尾\n`;
   }
@@ -5590,7 +5646,7 @@ async function archiveNow() {
   busy = false; disableCtl(false);
 }
 function disableCtl(dis) {
-  ["btnRun","btnFrom","btnStep","btnResetStep","btnArchive","btnSaveCfg","cfgSel"].forEach(id => { const el = $(id); if (el) el.disabled = dis; });
+  ["btnRun","btnStep","btnResetStep","btnArchive","btnSaveCfg","cfgSel"].forEach(id => { const el = $(id); if (el) el.disabled = dis; });
 }
 
 /* ============ 步骤产物弹窗(点击②步骤卡片打开; 原"产物下载"列表已并入此弹窗) ============ */
@@ -5752,6 +5808,17 @@ function renderRunBanner(data) {
   // 外部/孤儿运行没有 RUNNER 记录 → pid 与开始时刻取服务端探测到的锁信息
   const liveStart = run.started_at || (external ? (data.cat_live_started || "") : "");
   const livePid = (run.pid ?? null) !== null ? run.pid : (external ? (data.cat_pid ?? "—") : "—");
+  window.__runBannerStart = liveStart;
+  const _fmtRunClock = (stStr) => {
+    if (!stStr) return "—";
+    const start = new Date(stStr.replace(/-/g, "/"));
+    if (Number.isNaN(start.getTime())) return "—";
+    const s = Math.max(0, Math.floor((Date.now() - start.getTime()) / 1000));
+    return `已运行 <b>${Math.floor(s / 60)}m ${pad(s % 60)}s</b>`;
+  };
+  const otherRow = otherTxt
+    ? `<div class="r1" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.06)">${otherTxt}</div>`
+    : "";
   b.innerHTML = `
     <div class="r1">
       ${active ? '<span class="pill run" style="padding:4px 11px"><span class="pd"></span>RUNNING</span>'
@@ -5763,15 +5830,12 @@ function renderRunBanner(data) {
       ${run.user ? `<span class="mini-stat">操作人 <b style="color:#93c5fd">${esc(run.user)}</b></span>` : ""}
       ${run.ended_at ? `<span class="mini-stat">结束 <b>${esc(run.ended_at)}</b></span>` : ""}
       ${codeTxt}
-      ${running ? `<span class="mini-stat" id="runClock">—</span>` : ""}
-      ${otherTxt}
-    </div>`;
+      ${running ? `<span class="mini-stat" id="runClock" style="display:inline-block;min-width:118px;font-variant-numeric:tabular-nums">${_fmtRunClock(liveStart)}</span>` : ""}
+    </div>${otherRow}`;
   if (running && !metaTimer) metaTimer = setInterval(() => {
     const el = $("runClock");
-    if (el && liveStart) {
-      const start = new Date(liveStart.replace(/-/g, "/"));
-      const s = Math.max(0, Math.floor((Date.now() - start) / 1000));
-      el.innerHTML = `已运行 <b>${Math.floor(s / 60)}m ${pad(s % 60)}s</b>`;
+    if (el && window.__runBannerStart) {
+      el.innerHTML = _fmtRunClock(window.__runBannerStart);
     }
   }, 1000);
   if (!running && metaTimer) { clearInterval(metaTimer); metaTimer = null; }

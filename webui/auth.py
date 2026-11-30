@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / '.webui' / 'auth.sqlite3'
 ROLES = ('admin', 'operator', 'viewer')
 SESSION_SECONDS = 8 * 60 * 60
+SESSION_RENEW_INTERVAL = 5 * 60  # 活跃操作自动续期节流：距上次续期满 5 分钟才写库，避免轮询频繁写锁
 WINDOW = 15 * 60
 MAX_FAILURES = 5
 USERNAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$')
@@ -165,9 +166,12 @@ def login(name, password, *, client_ip: str = ''):
 def session(token):
     if not token or len(token) > 128: return None
     key = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
     with connect() as db:
         row = db.execute('SELECT u.name,u.role,u.enabled,u.categories,s.csrf,s.expires FROM sessions s JOIN users u ON u.name=s.username WHERE s.token_hash=?', (key,)).fetchone()
-        if not row or not row['enabled'] or row['expires'] <= time.time(): return None
+        if not row or not row['enabled'] or row['expires'] <= now: return None
+        if row['expires'] - now < SESSION_SECONDS - SESSION_RENEW_INTERVAL:
+            db.execute('UPDATE sessions SET expires=? WHERE token_hash=?', (now + SESSION_SECONDS, key))
         return {'name':row['name'], 'role':row['role'], 'csrf':row['csrf'],
                 'categories': _cats(row['categories'])}
 

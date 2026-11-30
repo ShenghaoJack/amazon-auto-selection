@@ -57,11 +57,17 @@ def adjudicate(cells, runs, producer, rules, log=print):
     fingerprint = hashlib.sha256((producer._input_key() + contract_hash + json.dumps(entries, ensure_ascii=False, sort_keys=True, default=str)).encode()).hexdigest()
     cache_dir = Path(producer.out_dir) / "a3_conflicts" / fingerprint
     cache_dir.mkdir(parents=True, exist_ok=True)
+    from concurrent.futures import ThreadPoolExecutor
+
     hints = getattr(producer, "adjudication_hints", {})
     completed, resolved, calls = 0, 0, 0
     ids = list(conflict)
-    for start in range(0, len(ids), 4):
-        batch = ids[start:start + 4]
+    batches = [(start, ids[start:start + 4]) for start in range(0, len(ids), 4)]
+    call_fn = getattr(producer, "_call_fn", None) or producer.fn
+    workers = max(1, int(getattr(producer, "workers", 1) or 1))
+
+    def _run_batch(item):
+        start, batch = item
         path = cache_dir / ("%06d.json" % (start // 4))
         cached = {}
         try:
@@ -82,8 +88,10 @@ def adjudicate(cells, runs, producer, rules, log=print):
             if names:
                 tasks.append({"xl_row": rid, "待复核属性": names,
                               "资料": {f: inputs[rid].get(f, "") for f in FIELDS}})
+        batch_calls = 0
+        err_msg = None
         if tasks:
-            requested = {n for item in tasks for n in item["待复核属性"]}
+            requested = {n for item_t in tasks for n in item_t["待复核属性"]}
             definitions = {n: {"hint": hints.get(n, ""), "values": list(rules.attrs[n].values or [])}
                            for n in sorted(requested)}
             prompt = ("对每行指定属性独立重判，只根据本行标题、五点、参数、SKU和属性定义；"
@@ -93,8 +101,8 @@ def adjudicate(cells, runs, producer, rules, log=print):
                       "\n商品资料：" + json.dumps(tasks, ensure_ascii=False, separators=(",", ":")) +
                       '\n严格返回JSON：{"rows":[{"xl_row":1,"attributes":{"属性名":{"value":"值","source":"标题","basis":"原文"}}}]}')
             try:
-                calls += 1
-                result = producer.fn(prompt)
+                batch_calls = 1
+                result = call_fn(prompt)
                 rows = result.get("rows") if isinstance(result, dict) else None
                 if not isinstance(rows, list):
                     raise ValueError("未返回 rows 列表")
@@ -118,8 +126,20 @@ def adjudicate(cells, runs, producer, rules, log=print):
                             cached.setdefault(rid_s, {})[name] = accepted
                 if cached:
                     write_json_atomic(path, {"fingerprint": fingerprint, "answers": cached})
-            except Exception as exc:
-                log("   冲突复核批次 %d 失败，保留原提名待复核: %s" % (start // 4 + 1, str(exc)[:120]))
+            except Exception as exc:  # noqa: BLE001
+                err_msg = str(exc)[:120]
+        return start, batch, cached, batch_calls, err_msg
+
+    if workers > 1 and len(batches) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
+            batch_outputs = list(pool.map(_run_batch, batches))
+    else:
+        batch_outputs = [_run_batch(b) for b in batches]
+
+    for start, batch, cached, batch_calls, err_msg in batch_outputs:
+        calls += batch_calls
+        if err_msg is not None and log:
+            log("   冲突复核批次 %d 失败，保留原提名待复核: %s" % (start // 4 + 1, err_msg))
         for rid in batch:
             for name in conflict[rid]:
                 answer = (cached.get(str(rid)) or {}).get(name)

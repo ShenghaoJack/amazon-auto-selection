@@ -3325,8 +3325,6 @@ class Handler(BaseHTTPRequestHandler):
             parts.append("模式=%s" % (b.get("mode") or "resume"))
             if b.get("step") is not None:
                 parts.append("步骤=%s" % b.get("step"))
-            if b.get("from_step"):
-                parts.append("起始步骤=%s" % b.get("from_step"))
         elif path == "/api/stop":
             parts.append("范围=%s" % (b.get("cat") or b.get("config_file") or "全部在跑"))
         elif path == "/api/reset-step":
@@ -4393,14 +4391,18 @@ class Handler(BaseHTTPRequestHandler):
                     "modified": bool(a.get("modified")),
                     "runs": a.get("runs"),
                     "is_new": bool(a.get("is_new")),
+                    "innovative": bool(a.get("innovative")),
                     # ★ 2026-10-26: 疑似幻觉（高价段文案提及率 0%）——只标记，不自动删
                     "疑似幻觉": bool(a.get("疑似幻觉")),
                     "疑似幻觉原因": str(a.get("疑似幻觉原因") or ""),
                 })
                 if isinstance(a.get("group_members"), list):
                     attrs[-1]["group_members"] = [{"name": c.get("name", ""), "hint": c.get("hint", ""),
-                                                     "is_new": c.get("is_new") is True}
+                                                     "is_new": c.get("is_new") is True,
+                                                     "innovative": bool(c.get("innovative"))}
                                                     for c in a["group_members"] if isinstance(c, dict)]
+                    if any(c.get("innovative") for c in attrs[-1]["group_members"]):
+                        attrs[-1]["innovative"] = True
                     attrs[-1]["group_reason"] = str(a.get("group_reason") or "")
         # ★ 属性 → 出现过的价格段(供前端按「维度 + 价格段」二次分组), 无清单则不返回
         bands_map: dict[str, list] = {}
@@ -4476,7 +4478,12 @@ class Handler(BaseHTTPRequestHandler):
             "stab_min_rate": self._stab_min_rate_info(q.get("file", [None])[0]),
             # ★ 2026-11-12: 属性「合并 / 删除」审查清单（步骤16 运行时生成）
             "review": self._merge_review(path),
+            "step16_run_mode": self._step16_run_mode(q.get("file", [None])[0]),
         }
+
+    def _step16_run_mode(self, file_q: str | None) -> str:
+        from steps.step16_attribute_annotation import normalize_step16_run_mode
+        return normalize_step16_run_mode(self._cat_cfg_values(file_q).get("STEP16_RUN_MODE"))
 
     @staticmethod
     def _merge_review(spec_path: Path) -> dict:
@@ -6462,7 +6469,9 @@ class Handler(BaseHTTPRequestHandler):
     def _api_run_locked(self, body: dict) -> dict:
         file = str(body.get("config_file") or "config.yaml")
         base = safe_config_path(file)
-        mode = str(body.get("mode") or "resume")  # resume | from | step
+        mode = str(body.get("mode") or "resume")  # resume | step | confirm-keywords
+        if mode == "from":
+            raise ValueError("已移除「从第 N 步开始」模式，请使用「全流程运行 / 断点续跑」或「仅运行步骤 N」")
         overrides = body.get("overrides") or {}
         if not isinstance(overrides, dict):
             raise ValueError("overrides 必须是对象")
@@ -6470,7 +6479,7 @@ class Handler(BaseHTTPRequestHandler):
         # A closed report dialog is not confirmation. Reject before starting a
         # process or allocating a browser; permit rerunning step 15 to repair a
         # missing/old report and permit earlier steps to run independently.
-        target_after = mode == "resume" or (mode == "step" and int(body.get("step", 0)) > 15) or (mode == "from" and int(body.get("from_step", 0)) > 15)
+        target_after = mode == "resume" or (mode == "step" and int(body.get("step", 0)) > 15)
         if target_after:
             from core.step15_review import pending as report_pending, rejected as report_rejected
             gate_cfg = self._status_cfg(file)
@@ -6581,12 +6590,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError(f"单步执行步骤号必须在 0-{STEP_COUNT - 1}")
             cmd = py + ["step", str(step)] + dry_flag + ["--config", str(conf)]
             label = f"单步执行 步骤{step}"
-        elif mode == "from":
-            n = int(body.get("from_step", 0))
-            if not 0 <= n < STEP_COUNT:
-                raise ValueError(f"起始步骤必须在 0-{STEP_COUNT - 1}")
-            cmd = py + ["run", "--from", str(n)] + dry_flag + ["--config", str(conf)]
-            label = f"从步骤{n}开始(断点续跑)"
         else:  # resume / run
             cmd = py + ["run"] + dry_flag + ["--config", str(conf)]
             label = "全流程运行(自动断点续跑)"

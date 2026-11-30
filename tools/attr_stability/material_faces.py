@@ -246,7 +246,7 @@ class MaterialRefiner:
         self.ctx = ctx
         self._log = log or (lambda msg: None)
         cfg = ctx.config
-        self.workers = int(cfg.get("MATERIAL_WORKERS") or cfg.get("ATTR_STAB_WORKERS") or 6)
+        self.workers = int(cfg.get("MATERIAL_WORKERS") or 8)
         self.detail = str(cfg.get("MATERIAL_VISION_DETAIL") or "high").strip().lower()
         self.max_images = int(cfg.get("MATERIAL_MAX_IMAGES") or 4)
         self.aplus_images = int(cfg.get("MATERIAL_APLUS_IMAGES") or 2)

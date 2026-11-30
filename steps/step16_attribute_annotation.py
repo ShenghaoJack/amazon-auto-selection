@@ -121,6 +121,15 @@ def spec_min_runs_default(n: int) -> int:
     return max(2, int(math.ceil(max(1, int(n)) * ATTR_SPEC_MIN_RUNS_RATIO)))
 
 
+STEP16_RUN_MODES = ("rolling", "cold", "reuse")
+
+
+def normalize_step16_run_mode(raw) -> str:
+    """规范化步骤16执行模式：rolling(长期滚动锚定, 默认) | cold(临时/新类目全新V2) | reuse(复用已有属性集跳过抽取)。"""
+    s = str(raw or "").strip().lower()
+    return s if s in STEP16_RUN_MODES else "rolling"
+
+
 def spec_extraction_settings(config) -> dict:
     """执行端与面板共用参数（价格段抽样，旧均匀抽样已移除 2026-10-19）。"""
     def number(primary, legacy, default):
@@ -1067,42 +1076,29 @@ class Step16AttributeAnnotation(BaseStep):
         except ValueError as exc:
             raise StepDataError(str(exc)) from exc
         previous_revision = spec_revision(previous)
-        self.log(ctx, f"开始属性集提取: CAT={cat}")
+        run_mode = normalize_step16_run_mode(ctx.config.get("STEP16_RUN_MODE"))
+        self.log(ctx, f"开始属性集提取: CAT={cat} (模式={run_mode})")
+        if run_mode == "reuse":
+            prev_attrs = (previous or {}).get("attributes") or []
+            if not prev_attrs:
+                raise StepDataError("当前模式为「直接复用已有属性集(reuse)」，但尚未生成属性集，请改选「冷启动(cold)」或「滚动锚定(rolling)」")
+            self.log(ctx, f"步骤16 模式=reuse：直接复用已有属性集（{len(prev_attrs)} 项，跳过 LLM 抽取）")
+            return
         df = self._read_split(ctx)
-        # ★ 冷启动两段式(2026-10-20 用户口径): 新类目(无旧属性集)一次运行内自动跑
-        #   「冷启动 → 热启动」两段: 第 1 段产出初始属性集并落盘当锚点; 第 2 段以它为
-        #   旧 spec 重跑, 归并时同组含旧名就沿用旧名 → 名字稳定下来。
-        #   代价: 新类目多跑一遍抽取(约 +0.3~0.5 元), 且只发生一次。
-        if previous is None or not (previous.get("attributes") or []):
-            self.log(ctx, "冷启动第 1 段: 无旧属性集, 先跑一遍冷启动提取...")
-            # ★ 2026-10-22 优化: 第 1 段**只需要属性名**当锚点, 它的价格段归属**根本不会进最终产物**
-            #   (第 2 段会整份覆盖侧车 `属性-价格段.json`)。所以第 1 段跳过归属核对
-            #   (反向复核 + 定向核对 + 兜底 + 写侧车), 实测冷启动费用 6.42 → 约 3.3 元、耗时 26 → 15 分钟。
-            self._anchor_only = True
-            try:
-                _cold_attrs = self._extract_spec_attrs(ctx, df)
-            finally:
-                self._anchor_only = False
-            try:
-                write_json_atomic(previous_path, {
-                    "cat": cat, "status": SPEC_STATUS_PENDING,
-                    "attributes": _cold_attrs,
-                })
-                self.log(ctx, "冷启动第 1 段: 已写入 %d 个属性作为热启动锚点" % len(_cold_attrs))
-                # ★ 刚写了盘 → 必须刷新 previous / revision, 否则最终 commit 会因
-                #   "属性集已被其他操作更新" 失败(实测踩过)。
-                previous = load_attr_spec(previous_path, allow_empty=True)
-                previous_revision = spec_revision(previous)
-            except Exception as exc:  # noqa: BLE001
-                self.log(ctx, "⚠ 冷启动第 1 段写盘失败(第 2 段退化为无锚点): %s" % exc)
-            self.log(ctx, "冷启动第 2 段: 以第 1 段结果为锚点, 跑热启动锚定...")
-            # ★ 2026-10-22 修: 第 2 段的"旧 spec"是**本轮第 1 段刚写的锚点**, 不是"上一轮确认过的属性集"。
-            #   若不告诉 `_merge_prev_spec`, 它会把第 1 段的属性全标成 `is_new=False`(老),
-            #   Web 上的「🟢 新增 / ⚪ 老属性」就会在**全新类目**里也出现"老属性"——误导。
-            #   置位后: 名字仍按锚点沿用(冷启动命名稳定), 但 `is_new` 一律保持 True。
-            self._cold_anchor = True
-        attrs = self._extract_spec_attrs(ctx, df)
-        self._cold_anchor = False          # 两段跑完立刻复位, 不影响后续逻辑
+        self._ignore_prev_spec = (run_mode == "cold")
+        try:
+            if self._ignore_prev_spec:
+                self.log(ctx, "步骤16 模式=cold：忽略旧属性集，执行全新 V2 冷启动提取...")
+                attrs = self._extract_spec_attrs(ctx, df)
+            else:
+                if previous is None or not (previous.get("attributes") or []):
+                    self.log(ctx, "步骤16 模式=rolling：当前无历史属性集，执行 V2 首次提取...")
+                else:
+                    self.log(ctx, "步骤16 模式=rolling：沿用历史属性集做 V2 暖启动锚定 + 增量发现...")
+                attrs = self._extract_spec_attrs(ctx, df)
+        finally:
+            self._ignore_prev_spec = False
+            self._cold_anchor = False
         # ★ 2026-10-14 修: `ATTR_ROUND_MAX` 原来只作用在**单轮抽取提示词**里(`keys[:ATTR_ROUND_MAX]`),
         #   并集/池合并/同义归并/并入上一份 spec 之后**没有任何上限** —— 实测冷启动
         #   产出 33 个属性(>25)。这里统一截断; **人工确认过的上一份属性优先保留**,
@@ -1717,44 +1713,76 @@ class Step16AttributeAnnotation(BaseStep):
                             per_round: int) -> dict[str, list]:
         """价格段"核对/回填": 用属性的 name+hint 去每个价格段核对是否出现。
 
-        传入的 `attrs_to_check` 决定核对范围:
-          · 只传"无 band"的 → 回填模式(省 token);
-          · 传全部属性       → 反向复核模式(校验抽取记录 + 回填空缺)。
-        每段 1 次调用:
-          输入 = 属性清单(名+判定依据) + 该段 ~20 行商品样本
-          输出 = {"present": [本段真实出现的属性名]}
-        失败/异常 → 该段跳过(保持原数据, 不猜)。
+        优化(2026-11-29):
+          1. 按价格段并发核对(最多 12 线程), 提速 5x+;
+          2. 段内早停短路: 每段第 1 块已证实的属性不再在后续块重问, 全部证实直接跳过剩余块;
+          3. 核对阶段使用精简样本(五点截断 500 字, 上限 24000 字符), 省 50%+ 输入 Token。
         """
         if not attrs_to_check or not groups:
             return {}
-        attr_lines = []
+        hint_by_name: dict[str, str] = {}
         for a in attrs_to_check:
             nm = str(a.get("name") or "").strip()
             hint = str(a.get("hint") or "").strip()
             if nm:
-                attr_lines.append("- %s || %s" % (nm, hint[:140]))
-        if not attr_lines:
+                hint_by_name[nm] = hint[:140]
+        if not hint_by_name:
             return {}
-        attr_text = "\n".join(attr_lines)
-        out: dict[str, list] = {}
-        for band_id, band_label, group in groups:
-            # 分块核对(2026-10-21 方案 A): 每段按 50 行分块, 逐块核对 → 结果取**并集**。
-            # 覆盖 100%, 成本随行数线性增长。
-            # 注: 曾试过"用多属性关键词并集预筛候选行", 但并集太宽(几百个词)→ 所有行都命中,
-            #     等于没筛; 低频属性的问题改用 `_keyword_targeted_check`(单属性、单关键词)解决。
+
+        all_names = list(hint_by_name.keys())
+        chunk = max(1, int(ATTR_VERIFY_CHUNK))   # 固定 50 行/块
+        verify_field_max = {"标题": 200, "亮点": 250, "五点": 500, "详细参数": 400, "SKU": 200}
+
+        def _compact_sample(sub_df: pd.DataFrame) -> str:
+            col_map = []
+            for label, cands in ATTR_SAMPLE_COLS:
+                for c in cands:
+                    if c in sub_df.columns:
+                        col_map.append((label, c))
+                        break
+            if not col_map:
+                return self._build_attr_sample(sub_df)
+            lines = []
+            total = 0
+            for idx, (_, row) in enumerate(sub_df.iterrows(), 1):
+                parts = [f"#{idx}"]
+                for label, col in col_map:
+                    val = str(row.get(col) or "").strip()
+                    if not val or val.lower() in ("nan", "none"):
+                        continue
+                    lim = verify_field_max.get(label, 300)
+                    if len(val) > lim:
+                        val = val[:lim] + "…"
+                    parts.append(f"{label}:{val}")
+                line = " | ".join(parts)
+                if total + len(line) > 24000 and lines:
+                    break
+                lines.append(line)
+                total += len(line) + 1
+            return "\n".join(lines)
+
+        def _check_one_band(item):
+            band_id, band_label, group = item
             n = len(group)
-            chunk = max(1, int(ATTR_VERIFY_CHUNK))   # 固定 50 行/块
             n_chunks = (n + chunk - 1) // chunk if n else 0
             if n_chunks > 1:
-                self.log(ctx, "  核对 %s: %d 行 → %d 块 × %d 行" % (band_id, n, n_chunks, chunk))
+                self.log(ctx, "  核对 %s: %d 行 → %d 块 × %d 行(并发+早停)" % (band_id, n, n_chunks, chunk))
+            remaining = set(all_names)
+            found: list[str] = []
             for start in range(0, n, chunk):
+                if not remaining:
+                    break  # 本段所有待核对属性已全部证实，早停跳过剩余块
                 try:
                     sub = group.iloc[start:start + chunk]
-                    sample = self._build_attr_sample(sub)
+                    sample = _compact_sample(sub)
                     if not sample.strip():
                         continue
+                    attr_text = "\n".join(
+                        "- %s || %s" % (nm, hint_by_name[nm])
+                        for nm in all_names if nm in remaining
+                    )
                     prompt = (
-                        "你是商品属性核对器。下面是**一批商品样本**，以及**一组属性名（附判定依据/典型取值）**。\n"
+                        "你是商品属性核对器。下面是**一批商品样本**，以及**一组待核对属性（附判定依据/典型取值）**。\n"
                         "请判断：这些属性中，哪些**在本批商品里真实出现**（能被样本文字证实）？\n\n"
                         "属性清单（格式：属性名 || 判定依据/典型取值）：\n"
                         + attr_text + "\n\n商品样本：\n" + sample + "\n\n"
@@ -1767,12 +1795,27 @@ class Step16AttributeAnnotation(BaseStep):
                         continue
                     for nm in present:
                         nm = str(nm).strip()
-                        if nm:
-                            out.setdefault(nm, []).append(band_label)
+                        if nm in remaining:
+                            found.append(nm)
+                            remaining.remove(nm)
                 except Exception as exc:  # noqa: BLE001
                     self.log(ctx, "  核对 %s 块%d 失败(跳过): %s"
                              % (band_id, start // chunk + 1, str(exc)[:80]))
                     continue
+            return band_label, found
+
+        out: dict[str, list] = {}
+        workers = 1 if ctx.dry_run else max(1, min(12, len(groups)))
+        if workers > 1 and len(groups) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for band_label, found in pool.map(_check_one_band, groups):
+                    for nm in found:
+                        out.setdefault(nm, []).append(band_label)
+        else:
+            for item in groups:
+                band_label, found = _check_one_band(item)
+                for nm in found:
+                    out.setdefault(nm, []).append(band_label)
         return out
 
     def _keyword_targeted_check(self, ctx: StepContext, groups, attr: dict) -> list:
@@ -1821,20 +1864,295 @@ class Step16AttributeAnnotation(BaseStep):
                 continue
         return out
 
-    def _extract_spec_attrs_by_price_band(self, ctx: StepContext, df: pd.DataFrame) -> list[dict]:
-        """每段随机抽样 N 轮 → 全局归并 → 段×轮内去重计票 → 门槛 + 功能性保护。
+    def _extract_spec_attrs_v2(
+        self,
+        ctx: StepContext,
+        pool: pd.DataFrame,
+        groups: list[tuple[str, str, pd.DataFrame]],
+        per_round: int,
+    ) -> list[dict]:
+        """Step 16 V2：父体去重 + 高价/新品Top35专扫 + 5维并行归并 + 主题聚类终审 + Hint标准化。"""
+        from collections import Counter, defaultdict
+        from tools.attr_stability.v2_pipeline import (
+            EXTRACT_STATIC_PREFIX,
+            V2_EXTRACT_LIMITS,
+            build_v2_sample,
+            chat_json_retry,
+            dedupe_parents_df,
+            v2_lex_norm,
+            v2_merge_pipeline,
+        )
 
-        N/门槛与面板共用 spec_extraction_settings；默认 N=3、门槛=3。
-        归并用**全局归并**(全部原始名一次性交给 LLM), 不是均匀路径的单次 `_dedupe_merge`。
-        """
-        settings = spec_extraction_settings(ctx.config)
-        n_rounds = settings["runs"]
-        per_round = max(1, self._cfg_num(ctx, "ATTR_BAND_PER_ROUND", ATTR_BAND_PER_ROUND_DEFAULT))
-        min_runs = settings["min_runs"]
-        if settings["too_loose"]:
-            self.log(ctx, "⚠ 票数门槛偏松: 每段 %d 轮、门槛 %d；两键应一起调"
-                     % (n_rounds, min_runs))
+        df_parents = dedupe_parents_df(pool)
+        groups_parents: list[tuple[str, str, pd.DataFrame]] = []
+        for bid, blabel, g_all in groups:
+            g_p = dedupe_parents_df(g_all)
+            groups_parents.append((bid, blabel, g_p if not g_p.empty else g_all))
 
+        band_per_round = max(1, min(int(per_round or 30), 30))
+        tasks: list[tuple[str, str, int, pd.DataFrame, bool]] = []
+        for bid, blabel, g_p in groups_parents:
+            n_r = 1 if len(g_p) <= band_per_round else 2
+            for r in range(n_r):
+                sub = g_p if len(g_p) <= band_per_round else g_p.sample(
+                    n=band_per_round, replace=False, random_state=1000 + r
+                )
+                tasks.append((bid, blabel, r, sub, False))
+
+        # 高价 Top 35 父体 + 近 180 天最新上架 Top 35 父体专扫
+        prices_p = pd.to_numeric(df_parents["__price"], errors="coerce")
+        p80 = float(prices_p.quantile(0.80)) if prices_p.notna().any() else 0.0
+        rev_col = next((c for c in ("月销售额($)", "月销额($)", "近30天销售额($)", "销售额", "月销量") if c in df_parents.columns), None)
+        parent_col = next((c for c in ("父ASIN", "父体ASIN", "parent_asin", "Parent ASIN", "ASIN", "asin") if c in df_parents.columns), None)
+        high_df = df_parents.loc[prices_p.ge(p80)].copy()
+        if not high_df.empty:
+            if rev_col:
+                high_df = high_df.assign(__sort=pd.to_numeric(high_df[rev_col], errors="coerce").fillna(-1.0)).sort_values("__sort", ascending=False)
+            else:
+                high_df = high_df.sort_values("__price", ascending=False)
+            sub_hi = high_df.head(35)
+            seen_innov_pa = set(sub_hi[parent_col].astype(str).str.strip().tolist()) if parent_col else set()
+            tasks.append(("INNOV_HI", f"高价Top{len(sub_hi)}父体专扫", 0, sub_hi, True))
+        else:
+            seen_innov_pa = set()
+
+        days_col = _find_col(df_parents, ["上架天数", "days_since_launch"])
+        if days_col:
+            days_p = pd.to_numeric(df_parents[days_col], errors="coerce")
+            new_df = df_parents.loc[days_p.le(180)].copy()
+            if parent_col and seen_innov_pa:
+                new_df = new_df.loc[~new_df[parent_col].astype(str).str.strip().isin(seen_innov_pa)]
+            if not new_df.empty:
+                new_df = new_df.assign(__d=pd.to_numeric(new_df[days_col], errors="coerce")).sort_values("__d")
+                sub_new = new_df.head(35)
+                tasks.append(("INNOV_NEW", f"最新上架Top{len(sub_new)}父体专扫", 0, sub_new, True))
+
+        raw_workers = ctx.config.get("STEP16_EXTRACT_WORKERS")
+        if raw_workers is not None and str(raw_workers).strip() != "":
+            extract_workers = max(1, int(raw_workers))
+        elif ctx.dry_run:
+            extract_workers = 1
+        else:
+            extract_workers = 8
+
+        self.log(
+            ctx,
+            "Step16 V2 抽取: %d 行 → %d 父体 | %d 段 + 高价/新品专扫共 %d 轮 (并发 %d)"
+            % (len(pool), len(df_parents), len(groups_parents), len(tasks), min(extract_workers, max(1, len(tasks)))),
+        )
+
+        llm = ctx.llm()
+        _llm_cfg = llm.config
+        _old_timeout = _llm_cfg.get("LLM_TIMEOUT", 300)
+        _llm_cfg.set("LLM_TIMEOUT", ATTR_EXTRACT_TIMEOUT)
+        cat_name = str(ctx.config.cat or "")
+
+        def _run_extract(task):
+            bid, lbl, r_idx, sub_df, is_innov = task
+            sample = build_v2_sample(sub_df, V2_EXTRACT_LIMITS, max_chars=34000)
+            extra = (
+                "\n【本轮为高价/新品专扫】：重点挖掘少数高价/新品独有的前沿技术与创新功能，"
+                "严禁把单个材料/技术取值单独开列，收进主属性取值即可！\n"
+                if is_innov else ""
+            )
+            prompt = EXTRACT_STATIC_PREFIX + f"类目：{cat_name} | 样本段：{lbl}{extra}\n商品样本：\n{sample}"
+            try:
+                res = chat_json_retry(
+                    llm, prompt, temperature=0.0, max_tokens=3072, purpose=f"s16v2_ext_{bid}_{r_idx}"
+                )
+            except Exception as exc:  # noqa: BLE001 — 单轮重试耗尽后隔离失败，不炸整步
+                self.log(ctx, f"⚠ Step16 V2 抽取 {bid}({lbl}) 第{r_idx + 1}轮失败(跳过): {str(exc)[:120]}")
+                return bid, lbl, is_innov, []
+            attrs_list = (res.get("attrs") or res.get("attributes") or []) if isinstance(res, dict) else []
+            return bid, lbl, is_innov, (attrs_list if isinstance(attrs_list, list) else [])
+
+        try:
+            if extract_workers > 1 and len(tasks) > 1:
+                raw_results = [_run_extract(tasks[0])]
+                with ThreadPoolExecutor(max_workers=min(extract_workers, len(tasks) - 1)) as ex:
+                    raw_results.extend(list(ex.map(_run_extract, tasks[1:])))
+            else:
+                raw_results = [_run_extract(t) for t in tasks]
+        finally:
+            _llm_cfg.set("LLM_TIMEOUT", _old_timeout)
+
+        agg: dict[str, dict] = defaultdict(lambda: {"runs": 0, "bands": set(), "dims": Counter(), "innov": False, "hints": []})
+        band_attrs: dict[str, set] = {}
+        for _bid, lbl, is_innov, attrs_list in raw_results:
+            seen: set[str] = set()
+            for a in attrs_list:
+                if not isinstance(a, dict):
+                    continue
+                nm = v2_lex_norm(a.get("name", ""))
+                if not nm or nm in seen:
+                    continue
+                seen.add(nm)
+                st = agg[nm]
+                st["runs"] += 1
+                if not is_innov:
+                    st["bands"].add(lbl)
+                    band_attrs.setdefault(lbl, set()).add(nm)
+                st["dims"][str(a.get("dim") or "核心功能").strip()] += 1
+                if a.get("innovative") is True:
+                    st["innov"] = True
+                h = str(a.get("hint") or "").strip()
+                if h and len(st["hints"]) < 3 and h not in st["hints"]:
+                    st["hints"].append(h)
+
+        if not agg:
+            raise StepFailedError("Step16 V2 价格段抽样全部失败(多为 LLM 密钥/网络问题), 拒绝用内置默认属性集顶替")
+
+        # 读取旧 spec 用于暖启动锚定（cold 模式跳过旧锚点）
+        old_names: set[str] = set()
+        if not getattr(self, "_ignore_prev_spec", False):
+            try:
+                _old_path = ctx.resolve_artifact(self.artifacts[0])
+                if os.path.exists(_old_path):
+                    _old = load_attr_spec(_old_path, allow_empty=True)
+                    from tools.attr_stability.feature_groups import expand_attributes
+                    for a in expand_attributes(_old.get("attributes") or []):
+                        nm = str(a.get("name") or "").strip()
+                        if nm:
+                            old_names.add(nm)
+            except Exception:  # noqa: BLE001
+                pass
+
+        core_attrs, innov_candidates, mapping, stats = v2_merge_pipeline(
+            llm, agg, cat_name=cat_name, old_names=old_names, log=lambda m: self.log(ctx, m)
+        )
+        self.log(
+            ctx,
+            "Step16 V2 收敛完成: 原始 %d → 5维合并 %d · 预折叠 %d · 跨维聚类 %d · 裁判驳回 %d · 锚定 %d · 终审 %d → 核心 %d 个 · 新技术候选 %d 个"
+            % (stats["raw"], stats["dim_m"], stats["lex_m"], stats["cross_m"],
+               stats["judge_rej"], stats["anchored"], stats["polish_m"],
+               stats["core"], stats["innov_cand"]),
+        )
+        # 记录归并审计
+        grp_audit: dict[str, list] = {}
+        for _raw, _c in mapping.items():
+            if _raw != _c:
+                grp_audit.setdefault(_c, []).append(_raw)
+        for _c, _members in grp_audit.items():
+            self.__dict__.setdefault("_merge_audit", []).append({
+                "规范名": _c, "并入": sorted(_members),
+                "依据": "Step16 V2 (5维并行+主题聚类+终审)", "票数": None,
+            })
+
+        # 高价/新品新技术候选已完成终审去重与 hint 标准化，直接并入属性表供人工在步骤16面板统一筛选/保留/删除
+        try:
+            self._write_attr_pending(ctx, [], 2)
+        except Exception as exc:  # noqa: BLE001
+            self.log(ctx, f"⚠ 清空旧待确认清单失败(忽略): {exc}")
+
+        attrs = list(core_attrs) + list(innov_candidates)
+        exclude = self._parse_attr_exclude(ctx)
+        if exclude:
+            dropped = [a["name"] for a in attrs if a["name"] in exclude]
+            if dropped:
+                attrs = [a for a in attrs if a["name"] not in exclude]
+                self.log(ctx, "排除清单生效: 丢弃 %s" % dropped)
+                try:
+                    self._write_attr_excluded(ctx, dropped)
+                except Exception as exc:  # noqa: BLE001
+                    self.log(ctx, f"⚠ 被排除属性清单写入失败(忽略): {exc}")
+        if not getattr(self, "_ignore_prev_spec", False):
+            attrs = self._merge_prev_spec(ctx, attrs, exclude)
+        for a in attrs:
+            nm = str(a.get("name") or "")
+            canon = mapping.get(nm)
+            if canon and canon != nm:
+                a["name"] = canon
+        try:
+            _syn_layer = _syn_load_layer(ctx.paths.cat_root)
+        except Exception:  # noqa: BLE001
+            _syn_layer = None
+        attrs = _merge_synonym_duplicates(attrs, layer=_syn_layer)
+        _fix_bare_names(attrs, log=lambda m: self.log(ctx, m))
+
+        # 属性 → 价格段归属（先由抽取期聚合，再用并行早停反向核对替换）
+        raw_to_bands: dict[str, set] = {}
+        for lbl, names in band_attrs.items():
+            for n in names:
+                raw_to_bands.setdefault(n, set()).add(lbl)
+        canon_to_bands: dict[str, set] = {}
+        for raw, bset in raw_to_bands.items():
+            canon_to_bands.setdefault(mapping.get(raw, raw), set()).update(bset)
+        attr_bands: dict[str, list] = {}
+        for a in attrs:
+            nm = str(a.get("name") or "")
+            bands = set(canon_to_bands.get(nm, set()))
+            for alias in a.get("aliases") or []:
+                bands.update(canon_to_bands.get(alias, set()))
+                bands.update(raw_to_bands.get(alias, set()))
+            if bands:
+                attr_bands[nm] = sorted(bands, key=_band_sort_key)
+
+        if getattr(self, "_anchor_only", False):
+            self.log(ctx, "锚点段(冷启动第 1 段): 跳过价格段归属核对")
+            return attrs
+
+        if attrs:
+            try:
+                _verified = self._backfill_band_data(ctx, groups_parents, attrs, band_per_round)
+                _diff = 0
+                for a in attrs:
+                    nm = str(a.get("name") or "")
+                    old = set(attr_bands.get(nm) or [])
+                    new = set(_verified.get(nm) or [])
+                    final = new if new else old
+                    if old != final:
+                        _diff += 1
+                    if final:
+                        attr_bands[nm] = sorted(final, key=_band_sort_key)
+                self.log(ctx, "Step16 V2 反向复核(并行早停): %d 个属性, %d 个归属更新" % (len(attrs), _diff))
+            except Exception as exc:  # noqa: BLE001
+                self.log(ctx, "⚠ 反向复核失败(忽略, 保持抽取数据): %s" % exc)
+
+        # 0-LLM 覆盖率矩阵 + 落盘 属性-价格段.json
+        _coverage: dict = {}
+        _cov_meta: dict = {}
+        try:
+            if groups and attrs:
+                _kw_by = {}
+                for _a in attrs:
+                    _kws = _hint_keywords(_a.get("hint"))
+                    _pat = _unit_pattern(_a.get("hint"))
+                    if _kws or _pat:
+                        _kw_by[str(_a.get("name") or "")] = (_kws, _pat)
+                if _kw_by:
+                    for _bid, _blabel, _group in groups:
+                        _tot = max(1, len(_group))
+                        _blobs = [_row_text_blob(_r) for _, _r in _group.iterrows()]
+                        _cov = {}
+                        for _nm, (_kws, _pat) in _kw_by.items():
+                            _hit = sum(
+                                1 for _b in _blobs
+                                if any(_k in _b for _k in _kws)
+                                or (_pat is not None and _pat.search(_b) is not None)
+                            )
+                            _cov[_nm] = {"命中": _hit, "总行": _tot, "覆盖率": round(_hit / _tot, 3)}
+                        _coverage[_blabel] = _cov
+        except Exception as exc:  # noqa: BLE001
+            self.log(ctx, "⚠ 覆盖率统计失败(忽略): %s" % exc)
+
+        if attr_bands:
+            try:
+                from tools.attr_stability.spec_io import write_json_atomic as _write_json_atomic
+                out_dir = str(ctx.resolve_artifact("16_产品属性标注"))
+                os.makedirs(out_dir, exist_ok=True)
+                _write_json_atomic(
+                    os.path.join(out_dir, "属性-价格段.json"),
+                    {"属性价格段": attr_bands,
+                     "价格段顺序": sorted({lbl for _, lbl, _ in groups}, key=_band_sort_key),
+                     "覆盖率": _coverage,
+                     "文案提及率": _cov_meta},
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.log(ctx, f"⚠ 属性-价格段清单写入失败(忽略): {exc}")
+        return attrs
+
+    def _build_price_band_groups(self, df: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, str, pd.DataFrame]]]:
+        """按有效正价格划分价格段，返回 (pool, groups)。"""
         price_col = _find_col(df, ["价格($)", "价格", "售价", "单价", "均价", "price", "current_price"])
         if price_col is None:
             raise StepFailedError("价格段抽样需要价格列, 但拆分表里未找到")
@@ -1863,6 +2181,26 @@ class Step16AttributeAnnotation(BaseStep):
                 groups.append((f"L{number:02d}", _band_label(band), g))
         if not groups:
             raise StepFailedError("价格段划分为空, 不能执行价格段抽样")
+        return pool, groups
+
+    def _extract_spec_attrs_by_price_band(self, ctx: StepContext, df: pd.DataFrame) -> list[dict]:
+        """步骤16 唯一生产路径：按价格段划分后执行 Step16 V2 全链路收敛（旧版已摒弃，仅保留在 _legacy 供测试对比）。"""
+        per_round = max(1, self._cfg_num(ctx, "ATTR_BAND_PER_ROUND", ATTR_BAND_PER_ROUND_DEFAULT))
+        pool, groups = self._build_price_band_groups(df)
+        return self._extract_spec_attrs_v2(ctx, pool, groups, per_round)
+
+    def _extract_spec_attrs_by_price_band_legacy(self, ctx: StepContext, df: pd.DataFrame) -> list[dict]:
+        """[已摒弃 · 仅保留供测试/历史对比] 旧版每段3轮抽样 → 全局归并 → 频率门槛路径。"""
+        settings = spec_extraction_settings(ctx.config)
+        n_rounds = settings["runs"]
+        per_round = max(1, self._cfg_num(ctx, "ATTR_BAND_PER_ROUND", ATTR_BAND_PER_ROUND_DEFAULT))
+        min_runs = settings["min_runs"]
+        if settings["too_loose"]:
+            self.log(ctx, "⚠ 票数门槛偏松: 每段 %d 轮、门槛 %d；两键应一起调"
+                     % (n_rounds, min_runs))
+
+        pool, groups = self._build_price_band_groups(df)
+
         self.log(ctx, "价格段抽样: %d 段 × %d 轮 × 每段≤%d 行 = 最多 %d 次抽取; 频率门槛 runs≥%d"
                  % (len(groups), n_rounds, per_round, len(groups) * n_rounds, min_runs))
 
@@ -1940,21 +2278,22 @@ class Step16AttributeAnnotation(BaseStep):
         elif ctx.dry_run:
             extract_workers = 1
         else:
-            extract_workers = max(1, min(6, int(ctx.config.get("ATTR_STAB_WORKERS", 4) or 4)))
+            extract_workers = 8
 
+        self._innovative_names = set()
         try:
             extractions: list[list[dict]] = []
             band_attrs: dict[str, set] = {}          # 价格段标签 -> 该段出现的规范名集合(段内归并后)
-            round_tasks = [
-                (
-                    band_idx,
-                    r,
-                    band_id,
-                    group.sample(n=min(per_round, len(group)), replace=False, random_state=1000 + r),
-                )
-                for band_idx, (band_id, _band_label, group) in enumerate(groups)
-                for r in range(n_rounds)
-            ]
+            round_tasks = []
+            band_round_counts: dict[int, int] = {}
+            for band_idx, (band_id, _band_label, group) in enumerate(groups):
+                b_rounds = n_rounds
+                band_round_counts[band_idx] = b_rounds
+                for r in range(b_rounds):
+                    sub = group if len(group) <= per_round else group.sample(
+                        n=per_round, replace=False, random_state=1000 + r
+                    )
+                    round_tasks.append((band_idx, r, band_id, sub))
             round_results: dict[tuple[int, int], tuple[list, dict]] = {}
             if extract_workers > 1 and len(round_tasks) > 1:
                 self.log(ctx, f"价格段抽取并发执行: {len(round_tasks)} 轮, 并发 {min(extract_workers, len(round_tasks))} 线程")
@@ -1975,18 +2314,20 @@ class Step16AttributeAnnotation(BaseStep):
                 band_names: set = set()
                 band_hints: dict[str, str] = {}
                 band_rounds: list[list[dict]] = []
-                for r in range(n_rounds):
+                b_rounds = band_round_counts.get(band_idx, n_rounds)
+                for r in range(b_rounds):
                     keys, desc = round_results[(band_idx, r)]
                     items = []
                     for k in keys:
                         d = str(desc.get(k, k) or k)
                         name, hint = self._split_name_hint(d, k)
+                        is_inv = (name in self._innovative_names) or (k in self._innovative_names)
                         items.append({"name": name, "hint": hint, "source": "llm",
-                                      "modified": False, "runs": 1})
+                                      "modified": False, "runs": 1, "innovative": is_inv})
                         band_names.add(name)
                         band_hints[name] = combine_merge_hints(band_hints.get(name, ""), hint)
                     band_rounds.append(items)
-                    self.log(ctx, "  %s 第%d/%d 轮: %d 个" % (band_id, r + 1, n_rounds, len(items)))
+                    self.log(ctx, "  %s 第%d/%d 轮: %d 个" % (band_id, r + 1, b_rounds, len(items)))
                 band_records.append((band_id, band_label, band_names, band_hints, band_rounds))
 
             # ★ 段内归并(2026-10-19; 2026-11-22 并发化): 把每段 3 轮里的同义写法先归并
@@ -2106,6 +2447,7 @@ class Step16AttributeAnnotation(BaseStep):
         # 按**规范名**累加频率(runs = 在多少个「轮」里出现; 轮内去重), 同义名票数累加。
         freq: dict[str, int] = {}
         hint_pool: dict[str, list] = {}
+        innov_canon: set[str] = set()
         for batch in extractions:
             canon = {mapping.get(str(it["name"]), str(it["name"])) for it in batch}
             for c in canon:
@@ -2113,6 +2455,8 @@ class Step16AttributeAnnotation(BaseStep):
             for it in batch:
                 c = mapping.get(str(it["name"]), str(it["name"]))
                 hint_pool.setdefault(c, []).append(str(it.get("hint") or ""))
+                if it.get("innovative"):
+                    innov_canon.add(c)
         # 每个规范名收集到的**原始别名**(供全局词库沉淀, 确认后成为跨类目可复用的同义映射)
         _alias_map: dict[str, set] = {}
         for _raw, _c in mapping.items():
@@ -2120,19 +2464,20 @@ class Step16AttributeAnnotation(BaseStep):
                 _alias_map.setdefault(_c, set()).add(_raw)
         attrs = [{"name": c, "hint": (max(hint_pool.get(c, [""]), key=len) or ""),
                   "source": "llm", "modified": False, "runs": freq[c],
+                  "innovative": c in innov_canon,
                   "aliases": sorted(_alias_map.get(c, []))} for c in freq]
 
         # ★ 2026-10-20 用户口径(A): 功能性属性(是否X 等) `runs>=2` 豁免, 其余 `runs>=3`。
-        #   为什么恢复豁免: 实测 runs=2 的属性高度稳定(同一批 ==== 可充电/带蒸汽/激光指示/多色可选
-        #   ==== 在 14~16 个运行里反复出现), 它们是真实但低频的差异化功能, 不是随机噪声;
-        #   一刀切 runs>2 会把选品最有价值的差异化维度砍掉。
+        # ★ 2026-11-29 升级: 高差异化/前沿新技术(innovative=True, 如 AI视觉/云台追踪/半导体制冷)
+        #   豁免高票门槛(runs>=1 即保送进入人工确认), 防止少数头部高价/新品的创新功能被票数门槛误杀。
         effective_min = max(int(min_runs), 3)
         stable = [a for a in attrs
                   if int(a.get("runs") or 1) >= effective_min
-                  or (int(a.get("runs") or 1) >= 2 and is_functional_attr(a.get("name")))]
+                  or (int(a.get("runs") or 1) >= 2 and is_functional_attr(a.get("name")))
+                  or bool(a.get("innovative"))]
         flaky = [a for a in attrs if a not in stable]
         if flaky:
-            self.log(ctx, "频率门槛(runs>=%d, 功能性 runs>=2 豁免): 采纳 %d · 忽略 %d 个低于门槛的属性"
+            self.log(ctx, "频率门槛(runs>=%d, 功能性 runs>=2 / 新技术 runs>=1 豁免): 采纳 %d · 忽略 %d 个低于门槛的属性"
                      % (effective_min, len(stable), len(flaky)))
         # runs==1 只出现过一次 = 噪声, 清空候选清单(避免旧清单残留/误导)
         try:
@@ -2156,7 +2501,8 @@ class Step16AttributeAnnotation(BaseStep):
                     self._write_attr_excluded(ctx, dropped)
                 except Exception as exc:  # noqa: BLE001
                     self.log(ctx, f"⚠ 被排除属性清单写入失败(忽略): {exc}")
-        attrs = self._merge_prev_spec(ctx, attrs, exclude)
+        if not getattr(self, "_ignore_prev_spec", False):
+            attrs = self._merge_prev_spec(ctx, attrs, exclude)
         # ★ 用全局归并映射把旧名也归到规范名(如 风嘴数量→喷嘴数量), 否则 _merge_prev_spec 按精确名匹配
         #   会漏掉"LLM 已判同义但名字仍不同"的新旧对 —— 典型取值判同义的成果没落到旧名上。
         for a in attrs:
@@ -2190,7 +2536,8 @@ class Step16AttributeAnnotation(BaseStep):
         _kept_rule = [a for a in attrs
                       if str(a.get("source") or "") == "manual"
                       or int(a.get("runs") or 0) > 2
-                      or (int(a.get("runs") or 0) >= 2 and is_functional_attr(a.get("name")))]
+                      or (int(a.get("runs") or 0) >= 2 and is_functional_attr(a.get("name")))
+                      or bool(a.get("innovative"))]
         _dropped_rule = [a for a in attrs if a not in _kept_rule]
         attrs = _kept_rule
         if len(attrs) != before_rule:
@@ -2613,7 +2960,8 @@ class Step16AttributeAnnotation(BaseStep):
         # ★★ **以「上一份 spec」为基底合并**（2026-10-12 用户口径，方案 C）：
         #   把「属性集的增/改」从 config 的 `ATTR_KEYS`/`ATTR_DESC` 两个隐式通道
         #   改为**直接以 spec 为准** —— 见 `_merge_prev_spec` 的说明。
-        attrs = self._merge_prev_spec(ctx, attrs, exclude)
+        if not getattr(self, "_ignore_prev_spec", False):
+            attrs = self._merge_prev_spec(ctx, attrs, exclude)
 
         # 说明补齐(缺 hint 的用 LLM 补; 失败保留空, 交人工在 Web 填)
         missing = [a["name"] for a in attrs if not str(a.get("hint") or "").strip()]
@@ -2702,6 +3050,8 @@ class Step16AttributeAnnotation(BaseStep):
                     item["source"] = f["source"]
                 if not str(a.get("hint") or "").strip() and str(f.get("hint") or "").strip():
                     item["hint"] = f["hint"]     # 空 → 补上（不算覆盖）
+                if f.get("innovative"):
+                    item["innovative"] = True
             else:
                 kept += 1
             out.append(item)
@@ -3057,7 +3407,10 @@ class Step16AttributeAnnotation(BaseStep):
    品牌 / 卖家 / 店铺 / 价格 / 促销价 / Coupon / BSR / 排名 / 评分 / 评论数 /
    上架时间 / 上架天数 / 配送方式 / 运费 / Prime / 库存 / 发货地 / 类目路径 /
    ASIN / 商品链接 / 图片链接 / 月销量 / 月销售额。
-   只提取**描述商品本身**的属性（材质、尺寸、功能、功率、适用对象、结构…）。
+   只提取**描述商品本身**的属性，请按以下 **5 大维度** 逐一扫描确保不遗漏：
+   ① 核心功能  ② 结构形态（如一体/分体、锁盖、可拆洗、防倾倒等）  ③ 材料材质（支持复合材质）
+   ④ 技术方案（联网频段、识别技术如RFID/微芯片/AI视觉、制冷/保鲜/传感/驱动技术等）  ⑤ 规格与适配。
+   **高差异化/前沿新技术绿色保送**：哪怕只在 1~2 个高价或新品样本里出现，只要属于前沿差异化技术或创新功能（如 AI视觉识别、云台追踪、半导体制冷、雷达感应等），**必须提取**，并在该项 JSON 里加 `"innovative": true`（常规通用属性写 `false` 或省略）；若同类互斥技术已收进主属性（如 `识别方式` 典型取值含 `AI视觉识别`），则把该主属性标为 `"innovative": true`。
 1. 属性必须在该类目商品中真实存在且有区分度(如研磨类目可能含 grind_type 研磨方式/手动电动, burr_material 磨芯材质等);
    尽量把"能靠{_cols_txt}区分开"的维度都提出来, 但不要为凑数编造空泛属性(所有商品都一样、无法区分的维度),
    同一维度**只提取一次、只用一个最规范的写法**, 不要把同一含义拆成多个 key。
@@ -3112,13 +3465,12 @@ class Step16AttributeAnnotation(BaseStep):
       ⚠ **不能把「没提到」当 `否`** —— 那是把缺失当否定, 会让"否"的统计虚高;
       「没有 / 不是 / 仅 / 只」这类**明确否定** → 写 `否`；全文无相关描述 → 写 `未明确`。
       示例写法: 「找 cordless / 无线 即写 是；详细参数写 Corded Electric 的写 否；全文都没提写 未明确」;
-   ②b **数值类属性必须锁定"统一单位"**（通用原则, 与类目无关）:
-      hint 开头先写明「本属性统一用 X 单位」——功率用 **W**、噪音用 **dB**、
-      重量用 **kg**、风速用 **m/s**、容量用 **L**、温度用 **℃**（长度类不要用 inch 当主单位）。
-      **典型取值一律用这个单位**；原文出现其它单位时，在 hint 里写明换算规则
-      （1 inch = 2.54 cm / 1 lb = 0.454 kg / 1 fl oz = 29.6 mL / 1 HP ≈ 746 W）。
-      **严禁同一属性混用 inch / cm / mm** —— 原文写 inch 就先换算成 cm 再写，
-      并在典型取值里给出换算后的值（如原文 `17" x 13"` → 典型取值写 `43x33cm`）。
+   ②b **数值类属性必须锁定"单一主单位"**（通用原则, 与类目无关）:
+      hint 开头先写明「本属性统一用 X 单位（保留 N 位小数）」——
+      **主单位选择原则：优先采用当前类目样本中出现频率最高的原生主单位**（例如美国站长度大多写 **inch** 就统一用 **inch**，大多写 **cm** 就统一用 **cm**；容量大多写 **L** 就统一用 **L** 保留 1 位小数，大多写 **fl oz** 就统一用 **fl oz**；时长必须锁定单一单位，如统一用 **小时** 或统一用 **天**，严禁写"小时或天"）。
+      **同一属性严禁混用两套单位**（如不能同时出现 inch 和 cm、不能同时出现 °F 和 ℃、不能同时出现 小时 和 天）；
+      原文出现其他单位时，在 hint 里写明换算公式
+      （1 inch = 2.54 cm / 1 lb = 0.454 kg / 1 fl oz = 29.6 mL / 1 HP ≈ 746 W / ℃ = (°F-32)×5/9），并在典型取值里统一成主单位写法。
       为什么必须统一: 步骤18 标准化要按词表归并 + 单位换算复查，混单位会让同一维度被拆成多个值。
       **⚠ 唯一例外：`尺寸`（外形三围）——不换算、不拆列（2026-10-26 用户口径）**:
         · hint 里写「**原样抄原始值，含原单位，不要换算**」;
@@ -3157,7 +3509,7 @@ class Step16AttributeAnnotation(BaseStep):
    {{"name": "是否可洗碗机清洗", "hint": "在 五点/详细参数 找 dishwasher safe / spülmaschinenfest; "
      "典型取值 是 / 否 / 未明确(明确写 hand wash only / 仅手洗 时写 否); 只写 dishwasher safe 而未说可否机洗时写 未明确"}}
 严格输出 JSON, 不要输出其他任何文字:
-{{"attributes": [{{"name": "...", "hint": "..."}}]}}
+{{"attributes": [{{"name": "...", "hint": "...", "innovative": false}}]}}
 """
             # ★ 2026-10-26 用户口径: 属性提取的 temperature **降到 0**。
             #   为什么: 实测同一份数据两次跑出来属性名漂移严重（63→71 个、14 处同义改名：
@@ -3184,6 +3536,8 @@ class Step16AttributeAnnotation(BaseStep):
                 hint = str(item.get("hint") or "").strip()
                 # desc 存"显示名(hint)"; 显示名就是列名, 规范化后的 key 是 JSON 键
                 desc[key] = f"{display}({hint})" if hint else display
+                if item.get("innovative") is True:
+                    self.__dict__.setdefault("_innovative_names", set()).update({display, key})
             if not keys:
                 return [], {}
             # 2026-09-17: 上限由写死的 25 改为常量 ATTR_ROUND_MAX(当前仍是 25)。**同时提示下限**:

@@ -524,7 +524,7 @@ class Step17AttrAnnotation(BaseStep):
             rows=rows, out_dir=os.path.join(out_dir, "runs"), prefix="a",
             prompt_text=prompt,
             chunk=chunk, log=ctx.log.info,
-            workers=_cfg_num(ctx.config, "ATTR_STAB_WORKERS", 3, int),
+            workers=8,  # 固定 8 并发（历史 config 中的 ATTR_STAB_WORKERS 不再覆盖）
             cache_context=self._annotation_cache_context(ctx),
             input_fields=["xl_row", *TEXT_ANNOTATION_FIELDS],
             compact_attributes=list(rules.attrs), compact_prompt_text=compact_prompt,
@@ -2590,7 +2590,7 @@ class Step17AttrAnnotation(BaseStep):
             except OSError:
                 pass
 
-        workers = _cfg_num(ctx.config, "ATTR_STAB_WORKERS", 3, int)
+        workers = 8  # 固定 8 并发（与文本标注一致，历史 ATTR_STAB_WORKERS 不再覆盖）
         # ---- 主跑: 并发补剩余行(每完成一行写检查点) ----
         todo = [it for it in plan.items if it["xl_row"] not in done]
         if todo:
