@@ -2,13 +2,13 @@
 
 卖家精灵 MCP v1(https://mcp.sellersprite.com/mcp) 已弃用，统一使用 v2
 (https://mcp.sellersprite.com/v2/mcp):
-- keyword_miner     -> keyword.related.list(根词扩展) / keyword.batch.info(批量验证, <=20词/批)
-- keyword_trend     -> keyword.trend: 关键词历史月度趋势(searchVolume/purchaseVolume/
+- keyword_miner     -> keyword_related_list(根词扩展) / keyword_batch_info(批量验证, <=20词/批)
+- keyword_trend     -> keyword_trend: 关键词历史月度趋势(searchVolume/purchaseVolume/
                        purchaseRate/yearlyGrowth/chainGrowth/threeMonthGrowth)
-- aba_weekly_bid    -> keyword.aba.trend(granularity=WEEK): ABA 排名+周搜索量
-                       + keyword.batch.info: CPC/bidMin/bidMax
-- google_trend      -> keyword.google.trend(gprop=WEB): 周度指数(按月均值聚合/周度透传)
-- competitor_lookup -> asin.list: 竞品配送方式/上架时间(cursor 分页)
+- aba_weekly_bid    -> keyword_aba_trend(granularity=WEEK): ABA 排名+周搜索量
+                       + keyword_batch_info: CPC/bidMin/bidMax
+- google_trend      -> keyword_google_trend(gprop=WEB): 周度指数(按月均值聚合/周度透传)
+- competitor_lookup -> asin_list: 竞品配送方式/上架时间(cursor 分页)
 
 协议: 标准 MCP Streamable HTTP (2025-03-26), 必须先 initialize 握手再 tools/call;
 请求头 secret-key 鉴权; v2 tools/list 与 tools/call 返回 SSE(text/event-stream) 帧,
@@ -446,11 +446,11 @@ class MCPClient:
         """校验密钥并返回可用工具列表(卖家精灵 MCP v2)。"""
         if self._mock is not None:
             return [
-                "keyword.trend",
-                "keyword.aba.trend",
-                "keyword.google.trend",
-                "keyword.related.list",
-                "keyword.batch.info",
+                "keyword_trend",
+                "keyword_aba_trend",
+                "keyword_google_trend",
+                "keyword_related_list",
+                "keyword_batch_info",
             ]
         self._initialize()
         body = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
@@ -559,7 +559,7 @@ class MCPClient:
 
         与 `_call` 的差别: 不做 code 判定(把业务错误交给调用方判断, 便于识别"额度耗尽"等
         可恢复情形), 也不剥离 data。返回 {} 表示 dry_run。
-        卖家精灵 v1 的 `review` 调用会自动转译为 v2 `asin.review.list` 并保持信封兼容。
+        卖家精灵 v1 的 `review` 调用会自动转译为 v2 `asin_review_list` 并保持信封兼容。
         """
         if self._mock is not None:
             return {}
@@ -575,7 +575,7 @@ class MCPClient:
             stars = req_args.get("starList") or req_args.get("star")
             if stars:
                 v2_args["star"] = [int(s) for s in stars]
-            v2_payload = self.call_raw("asin.review.list", v2_args, retries=retries)
+            v2_payload = self.call_raw("asin_review_list", v2_args, retries=retries)
             if not isinstance(v2_payload, dict):
                 return {"code": "OK", "message": "成功", "pointCost": 0, "data": {"items": [], "total": 0}}
             if v2_payload.get("error"):
@@ -653,13 +653,13 @@ class MCPClient:
         raise RuntimeError(f"MCP {tool} 重试 {retries} 次仍失败: {last_err}")
 
     def keyword_miner(self, request: dict) -> dict:
-        """关键词召回 / 批量验证(V2 keyword.related.list / keyword.batch.info)。"""
+        """关键词召回 / 批量验证(V2 keyword_related_list / keyword_batch_info)。"""
         if self._mock is not None:
             return {"items": []}
         req = dict(request or {})
         mp = _marketplace(str(req.get("marketplace") or self.config.get("SITE", "")))
         month = _month_yyyymm(req.get("historyDate") or req.get("month") or "")
-        # 1) 批量精准验证模式: keywordList -> V2 keyword.batch.info (每批最多 20 词)
+        # 1) 批量精准验证模式: keywordList -> V2 keyword_batch_info (每批最多 20 词)
         if "keywordList" in req:
             raw_words = []
             seen_words = set()
@@ -676,10 +676,10 @@ class MCPClient:
                 args: dict[str, Any] = {"marketplace": mp, "keywords": chunk}
                 if month:
                     args["month"] = month
-                resp = self._call("keyword.batch.info", args)
+                resp = self._call("keyword_batch_info", args)
                 items = resp.get("items") if isinstance(resp, dict) else []
                 if not isinstance(items, list):
-                    raise ValueError("keyword.batch.info response lacks items list")
+                    raise ValueError("keyword_batch_info response lacks items list")
                 for it in items:
                     if not isinstance(it, dict):
                         continue
@@ -692,7 +692,7 @@ class MCPClient:
                         row["bid"] = row.get("ppcBid")
                     out_items.append(row)
             return {"items": out_items}
-        # 2) 根词扩展召回模式: keyword -> V2 keyword.related.list
+        # 2) 根词扩展召回模式: keyword -> V2 keyword_related_list
         seed = str(req.get("keyword") or req.get("seedKeyword") or "").strip()
         size = max(1, min(100, int(req.get("size", 100) or 100)))
         page_num = max(1, int(req.get("page", 1) or 1))
@@ -703,10 +703,10 @@ class MCPClient:
         }
         if req.get("filterRootWord") and seed:
             args["includeKeywords"] = [seed]
-        resp = self._call("keyword.related.list", args)
+        resp = self._call("keyword_related_list", args)
         items = resp.get("items") if isinstance(resp, dict) else None
         if not isinstance(items, list):
-            raise ValueError("keyword.related.list response lacks items list")
+            raise ValueError("keyword_related_list response lacks items list")
         norm_items = []
         for it in items:
             if not isinstance(it, dict):
@@ -725,12 +725,12 @@ class MCPClient:
         }
 
     def keyword_trend(self, keyword: str, month: str) -> dict:
-        """接口A: 关键词趋势(V2 keyword.trend, 完整历史月度序列)。"""
+        """接口A: 关键词趋势(V2 keyword_trend, 完整历史月度序列)。"""
         if self._mock is not None:
             return self._mock.keyword_trend(keyword, month)
         mp = _marketplace(str(self.config.get("SITE", "")))
         data = self._call(
-            "keyword.trend",
+            "keyword_trend",
             {
                 "marketplace": mp,
                 "keyword": keyword,
@@ -748,18 +748,18 @@ class MCPClient:
         return _normalize_trend(_v2_trend_to_rows(data), keyword, month)
 
     def aba_weekly_raw(self, keyword: str, site: str = "") -> list[dict]:
-        """ABA 周度原始序列([{label:'YYYYMMDD', rank, searches}, ...], V2 keyword.aba.trend)。"""
+        """ABA 周度原始序列([{label:'YYYYMMDD', rank, searches}, ...], V2 keyword_aba_trend)。"""
         if self._mock is not None:
             return []
         mp = _marketplace(str(site or self.config.get("SITE", "")))
         data = self._call(
-            "keyword.aba.trend",
+            "keyword_aba_trend",
             {"marketplace": mp, "keyword": keyword, "granularity": "WEEK"},
         )
         return _v2_aba_to_rows(data)
 
     def aba_weekly_bid(self, keyword: str, month: str) -> dict:
-        """接口B: ABA 周度竞价(V2 keyword.aba.trend + keyword.batch.info CPC)。"""
+        """接口B: ABA 周度竞价(V2 keyword_aba_trend + keyword_batch_info CPC)。"""
         if self._mock is not None:
             return self._mock.aba_weekly_bid(keyword, month)
         data = self.aba_weekly_raw(keyword)
@@ -767,42 +767,42 @@ class MCPClient:
         return _normalize_aba(data, keyword, month, cpc)
 
     def _cpc_of(self, keyword: str, month: str) -> dict:
-        """从 V2 keyword.batch.info 取 CPC/下限/上限(月级)。"""
+        """从 V2 keyword_batch_info 取 CPC/下限/上限(月级)。"""
         mp = _marketplace(str(self.config.get("SITE", "")))
         try:
             args: dict[str, Any] = {"marketplace": mp, "keywords": [keyword]}
             ym = _month_yyyymm(month)
             if ym:
                 args["month"] = ym
-            data = self._call("keyword.batch.info", args)
+            data = self._call("keyword_batch_info", args)
             return _extract_cpc(data)
         except Exception:
             return {}
 
     def google_trend(self, keyword: str, years: int = 5) -> dict:
-        """接口C: Google 趋势(V2 keyword.google.trend 按月均值聚合)。"""
+        """接口C: Google 趋势(V2 keyword_google_trend 按月均值聚合)。"""
         if self._mock is not None:
             return self._mock.google_trend(keyword, years)
         mp = _marketplace(str(self.config.get("SITE", "")))
         data = self._call(
-            "keyword.google.trend",
+            "keyword_google_trend",
             {"marketplace": mp, "keyword": keyword, "gprop": "WEB"},
         )
         return _normalize_google_v2_monthly(data, keyword)
 
     def google_trend_weekly(self, keyword: str) -> dict:
-        """Fetch the provider's weekly index, indexed by UTC week start (V2 keyword.google.trend)."""
+        """Fetch the provider's weekly index, indexed by UTC week start (V2 keyword_google_trend)."""
         if self._mock is not None:
             return {"keyword": keyword, "google_weekly_index": {}, "status": "ok"}
         mp = _marketplace(str(self.config.get("SITE", "")))
         data = self._call(
-            "keyword.google.trend",
+            "keyword_google_trend",
             {"marketplace": mp, "keyword": keyword, "gprop": "WEB"},
         )
         return _normalize_google_v2_weekly(data, keyword)
 
     def competitor_lookup(self, month: str, asins: list[str]) -> list[dict]:
-        """查竞品批量查询(V2 asin.list, FR-14 物流/上架时间补齐用)。
+        """查竞品批量查询(V2 asin_list, FR-14 物流/上架时间补齐用)。
 
         每批最多 40 个 ASIN; 按 cursor 自动翻页拉全, 命中全部请求 ASIN 或到末页即停;
         availableDate(ISO 日期字符串)统一归一为毫秒时间戳, 保持下游兼容。
@@ -826,7 +826,7 @@ class MCPClient:
             }
             if month:
                 args["dataMonth"] = month
-            data = self._call("asin.list", args)
+            data = self._call("asin_list", args)
             items = data.get("items") if isinstance(data, dict) else []
             if not isinstance(items, list):
                 break

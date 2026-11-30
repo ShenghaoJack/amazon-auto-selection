@@ -94,20 +94,20 @@ def test_mcp_call_logger_records_success_and_failure_without_leaking_key(tmp_pat
     ])
     client._client = SimpleNamespace(post=lambda *a, **k: next(responses), close=lambda: None)
 
-    out = client._call("keyword.batch.info", {"keywords": ["a"]}, retries=1)
+    out = client._call("keyword_batch_info", {"keywords": ["a"]}, retries=1)
     assert out == {"n": 1}
 
     with pytest.raises(MCPBusinessError):
-        client._call("asin.list", {"asins": ["B000000001"]}, retries=1)
+        client._call("asin_list", {"asins": ["B000000001"]}, retries=1)
 
     raw_text = log_file.read_text(encoding="utf-8")
     assert secret not in raw_text
     entries = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
     assert len(entries) == 2
-    assert entries[0]["tool"] == "keyword.batch.info"
+    assert entries[0]["tool"] == "keyword_batch_info"
     assert entries[0]["ok"] is True
     assert entries[0]["cat"] == "TestCat-US-202611"
     assert entries[0]["status_code"] == 200
-    assert entries[1]["tool"] == "asin.list"
+    assert entries[1]["tool"] == "asin_list"
     assert entries[1]["ok"] is False
     assert "quota exceeded" in entries[1]["error"]

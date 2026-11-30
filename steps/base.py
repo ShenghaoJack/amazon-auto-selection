@@ -358,6 +358,9 @@ class BaseStep(ABC):
         except Exception as exc:
             raise StepFailedError(f"卖家精灵 MCP 连接失败: {exc}")
         required = {
+            "keyword_trend", "keyword_aba_trend",
+            "keyword_google_trend", "keyword_related_list",
+            "keyword_batch_info",
             "keyword.trend", "keyword.aba.trend",
             "keyword.google.trend", "keyword.related.list",
             "keyword.batch.info",

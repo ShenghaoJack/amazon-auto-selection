@@ -62,7 +62,7 @@ def test_keyword_miner_v2_recall_and_verify(monkeypatch):
 
     def fake_call(tool, args, retries=3):
         calls.append((tool, args))
-        if tool == "keyword.related.list":
+        if tool == "keyword_related_list":
             return {
                 "dataMonth": "202610",
                 "total": 1372,
@@ -71,7 +71,7 @@ def test_keyword_miner_v2_recall_and_verify(monkeypatch):
                     {"keyword": "air fryer", "searchVolume": 2718141, "ppcBid": 0.63},
                 ],
             }
-        if tool == "keyword.batch.info":
+        if tool == "keyword_batch_info":
             out = []
             for kw in args["keywords"]:
                 if kw == "kw_missing":
@@ -85,7 +85,7 @@ def test_keyword_miner_v2_recall_and_verify(monkeypatch):
 
     # 1) 根词扩展召回
     rec = client.keyword_miner({"marketplace": "US", "keyword": "air fryer", "filterRootWord": True, "size": 100, "page": 2})
-    assert calls[0][0] == "keyword.related.list"
+    assert calls[0][0] == "keyword_related_list"
     assert calls[0][1] == {
         "marketplace": "US",
         "seedKeyword": "air fryer",
@@ -100,7 +100,7 @@ def test_keyword_miner_v2_recall_and_verify(monkeypatch):
     # 2) 批量精准验证(25 词拆成 20 + 5，过滤 no_data)
     words = [f"kw_{i}" for i in range(24)] + ["kw_missing"]
     ver = client.keyword_miner({"marketplace": "US", "historyDate": "2026-10", "keywordList": words})
-    batch_calls = [c for c in calls if c[0] == "keyword.batch.info"]
+    batch_calls = [c for c in calls if c[0] == "keyword_batch_info"]
     assert len(batch_calls) == 2
     assert len(batch_calls[0][1]["keywords"]) == 20
     assert len(batch_calls[1][1]["keywords"]) == 5
@@ -143,7 +143,7 @@ def test_keyword_trend_v2_normalization(monkeypatch):
 
     monkeypatch.setattr(client, "_call", fake_call)
     res = client.keyword_trend("air fryer", "202610")
-    assert seen["tool"] == "keyword.trend"
+    assert seen["tool"] == "keyword_trend"
     assert seen["args"]["granularity"] == "MONTH"
     assert res["month"] == "202610"
     assert res["search_volume"] == 2500.0
@@ -159,7 +159,7 @@ def test_aba_weekly_bid_and_raw_v2(monkeypatch):
     client = _v2_client()
 
     def fake_call(tool, args, retries=3):
-        if tool == "keyword.aba.trend":
+        if tool == "keyword_aba_trend":
             assert args == {"marketplace": "US", "keyword": "air fryer", "granularity": "WEEK"}
             return {
                 "series": {
@@ -173,7 +173,7 @@ def test_aba_weekly_bid_and_raw_v2(monkeypatch):
                     ],
                 }
             }
-        if tool == "keyword.batch.info":
+        if tool == "keyword_batch_info":
             assert args == {"marketplace": "US", "keywords": ["air fryer"], "month": "202610"}
             return {"items": [{"keyword": "air fryer", "bid": 0.63, "bidMin": 0.49, "bidMax": 0.79}]}
         raise AssertionError(tool)
@@ -226,7 +226,7 @@ def test_competitor_lookup_v2_cursor_pagination_and_iso_date(monkeypatch):
     cursors = []
 
     def fake_call(tool, args, retries=3):
-        assert tool == "asin.list"
+        assert tool == "asin_list"
         assert args["dataMonth"] == "202610"
         c = args["page"]["cursor"]
         cursors.append(c)
@@ -293,7 +293,7 @@ def test_call_v2_retryable_and_non_retryable_errors(monkeypatch):
 
     fake_http = _FakeHttp(responses)
     monkeypatch.setattr(client, "_http", lambda: fake_http)
-    out = client._call("keyword.related.list", {"marketplace": "US", "seedKeyword": "ok"}, retries=2)
+    out = client._call("keyword_related_list", {"marketplace": "US", "seedKeyword": "ok"}, retries=2)
     assert out == {"items": [{"keyword": "ok"}]}
 
     # Non-retryable error raises MCPBusinessError immediately
@@ -310,7 +310,7 @@ def test_call_v2_retryable_and_non_retryable_errors(monkeypatch):
     fake_err_http = _FakeHttp(err_resp)
     monkeypatch.setattr(client, "_http", lambda: fake_err_http)
     with pytest.raises(MCPBusinessError) as exc_info:
-        client._call("keyword.trend", {"marketplace": "US", "keyword": "x"}, retries=2)
+        client._call("keyword_trend", {"marketplace": "US", "keyword": "x"}, retries=2)
     assert exc_info.value.code == "INVALID_KEY"
 
 
@@ -319,7 +319,7 @@ def test_check_mcp_key_requires_v2_tools(tmp_path, monkeypatch):
     ctx = StepContext(cfg, Paths(cfg))
     step = _DummyStep()
 
-    monkeypatch.setattr(ctx, "mcp", lambda: SimpleNamespace(check=lambda: ["keyword.trend", "asin.list"]))
+    monkeypatch.setattr(ctx, "mcp", lambda: SimpleNamespace(check=lambda: ["keyword_trend", "asin_list"]))
     step.check_mcp_key(ctx)
 
     monkeypatch.setattr(ctx, "mcp", lambda: SimpleNamespace(check=lambda: ["keyword_research_trends"]))
@@ -332,7 +332,7 @@ def test_call_raw_review_translates_to_v2_asin_review_list(monkeypatch):
     seen = {}
 
     def fake_call_raw(tool, args, retries=3):
-        if tool == "asin.review.list":
+        if tool == "asin_review_list":
             seen["args"] = args
             return {
                 "items": [{"title": f"r{i}"} for i in range(4)],
@@ -388,3 +388,39 @@ def test_kwgen_glue_uses_mcp_v2_methods(tmp_path, monkeypatch):
     assert found["air fryer"] == 400
     assert meta["source"] == "卖家精灵"
     assert ("aba", "air fryer", "US") in called
+
+
+def test_mcp_key_gate_serializes_concurrent_categories(tmp_path, monkeypatch):
+    """三个类目并发调用同一 SS_MCP_KEY 时，_mcp_key_gate 自动跨线程/跨进程串行化并遵守最小间隔。"""
+    import threading
+    import time as _time
+    from core.mcp import _mcp_key_gate
+
+    monkeypatch.setenv("PIPELINE_MCP_LOCK_DIR", str(tmp_path / "mcp_locks"))
+    timestamps: list[float] = []
+    active = 0
+    max_active = 0
+    guard = threading.Lock()
+
+    def worker():
+        nonlocal active, max_active
+        for _ in range(3):
+            with _mcp_key_gate(SS_MCP_V2_URL, "shared-secret-key", min_interval=0.06):
+                with guard:
+                    active += 1
+                    max_active = max(max_active, active)
+                    timestamps.append(_time.monotonic())
+                _time.sleep(0.01)
+                with guard:
+                    active -= 1
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert max_active == 1
+    assert len(timestamps) == 9
+    gaps = [b - a for a, b in zip(timestamps, timestamps[1:])]
+    assert all(g >= 0.045 for g in gaps)
