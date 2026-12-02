@@ -71,6 +71,9 @@ class MockLLM:
                     judgments.append({"index": i, "keep": False, "reason": "标题命中硬排除词"})
                 else:
                     judgments.append({"index": i, "keep": True, "reason": "命中相关词"})
+            if "unit_scope" in p:
+                for item in judgments:
+                    item["unit_scope"] = "target" if item["keep"] else "other"
             return {"judgments": judgments}
         if "过滤" in p and "硬排除" in p:
             return {
@@ -305,15 +308,20 @@ class MockSellersprite:
     def download_export(self, task_names: list[str], target_dir: str) -> list[str]:
         """生成含真实清单 ASIN 的模拟竞品导出文件, 保证步骤13清单校验保留。"""
         files = []
-        variants = self._load_variant_list()
+        groups: dict[str, list[str]] = {}
+        submitted = os.path.join(self.ctx.paths.step_dir(12), f"{self.ctx.config.cat}-submitted.json")
+        if os.path.isfile(submitted):
+            with open(submitted, encoding="utf-8-sig") as fh:
+                groups = {g["task_name"]: g["asins"] for g in json.load(fh).get("groups", []) if g.get("task_name")}
+        variants = [] if groups else self._load_variant_list()
         for name in task_names:
-            row_asins = variants[:3] or ["B0MOCK0001"]
+            row_asins = groups.get(name) or variants[:3] or ["B0MOCK0001"]
             rows = []
             for a in row_asins:
                 rows.append(
                     {
                         "ASIN": a,
-                        "父ASIN": variants[0] if variants else a,
+                        "父ASIN": a if name in groups else (variants[0] if variants else a),
                         "月销量": 300,
                         "评分": 4.5,
                         "商品标题": f"Mock Product {a}",

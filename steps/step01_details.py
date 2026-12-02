@@ -21,7 +21,7 @@ from datetime import datetime
 from core.amazon_variation import url_candidates
 from core.errors import StepDataError
 from core.http_client import parse_product_html
-from core.io_utils import append_jsonl, atomic_write_text, read_json, read_jsonl
+from core.io_utils import write_json, append_jsonl, atomic_write_text, read_json, read_jsonl
 from core.validation import require_file
 from steps.base import BaseStep, StepContext
 
@@ -45,6 +45,10 @@ class Step01Details(BaseStep):
     def artifacts(self) -> list[str]:
         return [f"{self._cat}-dual-details.jsonl"]
 
+    @property
+    def extra_archive_files(self) -> list[str]:
+        return [f"{self._cat}-detail-failures.json"]
+
     def run(self, ctx: StepContext) -> None:
         union = self._read_union()
         jsonl_path = ctx.resolve_artifact(self.artifacts[0])
@@ -56,6 +60,7 @@ class Step01Details(BaseStep):
         self.log(ctx, f"待抓取: {len(pending)} 已完成: {len(done)}")
         if not pending:
             append_jsonl(jsonl_path, [], dedup_key="request_asin")
+            self._write_failures(ctx, union, existing)
             self.log(ctx, "无待抓取 ASIN, 跳过")
             return
 
@@ -222,7 +227,22 @@ class Step01Details(BaseStep):
             finally:
                 self._run_crawl_slot = None
                 self._close_shared_browser()
+        self._write_failures(ctx, union, read_jsonl(jsonl_path))
         self.log(ctx, f"榜单详情抓取完成: 处理{len(pending)}条 追加{appended_total}条")
+
+    def _write_failures(self, ctx, union, records):
+        by_asin = {r.get("request_asin"): r for r in records}
+        failures = []
+        for asin in union:
+            record = by_asin.get(asin, {})
+            if not record.get("ok"):
+                failures.append({"asin": asin, "status": record.get("status", "missing"),
+                                 "source": record.get("source", "http"),
+                                 "http_status": record.get("http_status")})
+        write_json(ctx.resolve_artifact(f"{self._cat}-detail-failures.json"),
+                   {"requested": len(union), "failed": len(failures), "items": failures})
+        if failures:
+            self.log(ctx, f"仍有 {len(failures)} 个 ASIN 缺详情，可单独重跑步骤01补抓")
 
     def _read_union(self) -> list[str]:
         data = read_json(self._union_path, default=None)

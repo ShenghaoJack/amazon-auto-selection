@@ -109,3 +109,46 @@ def test_extract_attrs_records_innovative_and_uses_native_dominant_unit_rule():
     assert keys == ["宠物识别方式", "储粮容量"]
     assert "宠物识别方式" in step._innovative_names
     assert "储粮容量" not in step._innovative_names
+
+
+def test_v2_extraction_only_schedules_price_bands(tmp_path, monkeypatch):
+    from tools.attr_stability import v2_pipeline
+
+    step = Step16AttributeAnnotation()
+    step._cat = "CatFeeders"
+    step._ignore_prev_spec = True
+    step._anchor_only = True
+    monkeypatch.setattr(step, "_write_attr_pending", lambda *args: None)
+    monkeypatch.setattr(step, "_parse_attr_exclude", lambda *args: set())
+    seen = []
+    cfg = Config({"CAT": "CatFeeders", "STEP16_EXTRACT_WORKERS": 1})
+
+    class Model:
+        config = cfg
+
+        def chat_json(self, prompt, **kwargs):
+            seen.append(kwargs.get("purpose"))
+            return {"attrs": [{"name": "容量", "hint": "容量", "dim": "规格适配"}]}
+
+    def merge(llm, agg, **kwargs):
+        assert agg["容量"]["bands"] == {"low", "high"}
+        assert agg["容量"]["runs"] == 2
+        item = {"name": "容量", "hint": "容量", "runs": 2, "innovative": False}
+        stats = dict(raw=1, dim_m=0, lex_m=0, cross_m=0, judge_rej=0,
+                     anchored=0, polish_m=0, core=1, innov_cand=0)
+        return [item], [], {"容量": "容量"}, stats
+
+    monkeypatch.setattr(v2_pipeline, "v2_merge_pipeline", merge)
+    model = Model()
+    ctx = _make_ctx(model, dry_run=True)
+    ctx.config = cfg
+    ctx.paths = SimpleNamespace(cat_root=str(tmp_path))
+    df = pd.DataFrame({"父ASIN": ["P1", "P2"], "__price": [10, 100],
+                       "上架天数": [1, 300], "月销量": [1, 99], "标题": ["a", "b"]})
+    groups = [("L01", "low", df.iloc[:1]), ("L02", "high", df.iloc[1:])]
+    attrs = step._extract_spec_attrs_v2(ctx, df, groups, 30)
+    assert [a["name"] for a in attrs] == ["容量"]
+    assert "innovative" not in attrs[0]
+    assert seen == ["s16v2_ext_L01_0", "s16v2_ext_L02_0"]
+
+

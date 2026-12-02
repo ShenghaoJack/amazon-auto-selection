@@ -67,6 +67,28 @@ def _visible_guest_marker(page) -> bool:
     return False
 
 
+# 反查页"无数据"空态(逐个检查: Playwright 不支持把 CSS 与 text= 混在一个逗号列表里)。
+# 2026-12-01: 新版页面无数据时显示「未能找到近30天或对应月份进入过关键词搜索结果前3页的
+# 产品或ASIN对应的流量来源」, 不再是表格空态。
+_EMPTY_RESULT_SELECTORS = (
+    ".el-table__empty-text",
+    "text=暂无数据",
+    "text=暂无相关数据",
+    "text=未能找到近30天或对应月份",
+)
+
+
+def _empty_result_visible(page) -> bool:
+    """任一空态提示可见即视为本次查询无数据；读取失败按不可见处理。"""
+    for selector in _EMPTY_RESULT_SELECTORS:
+        try:
+            if page.locator(selector).first.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _valid_xlsx(path: str) -> bool:
     """仅把非空、压缩包完整且可解析的 XLSX 当作已下载。"""
     try:
@@ -460,7 +482,9 @@ class Step11TrafficSource(BaseStep):
             pass
 
     def _ensure_login_for(self, ctx: StepContext, browser, page, acct: dict) -> None:
-        return login_as_account(browser, page, acct)
+        return login_as_account(
+            browser, page, acct, force_relogin=bool(getattr(self, "_force_relogin", False))
+        )
 
     def _ensure_tool_session(self, ctx: StepContext, browser, page, acct: dict) -> None:
         """查询页明确显示游客时，清除进程缓存并重新检查实际登录态。"""
@@ -474,6 +498,7 @@ class Step11TrafficSource(BaseStep):
         if profile is not None:
             BrowserAutomation.reset_login_verified(profile)
         self.log(ctx, f"账号[{acct.get('note', '?')}] 查询页显示未登录，重新核验该浏览器会话")
+        self._force_relogin = True
         try:
             page = self._ensure_login_for(ctx, browser, page, acct) or page
             browser.goto(page, _REVERSING_URL)
@@ -482,6 +507,8 @@ class Step11TrafficSource(BaseStep):
             raise SellerSpriteSessionError(
                 f"卖家精灵账号[{acct.get('note', '?')}] 登录态失效或无法验证，请检查该浏览器的登录状态"
             ) from exc
+        finally:
+            self._force_relogin = False
         if _visible_guest_marker(page):
             raise SellerSpriteSessionError(
                 f"卖家精灵账号[{acct.get('note', '?')}] 查询页仍显示未登录；"
@@ -533,16 +560,16 @@ class Step11TrafficSource(BaseStep):
         if result == "error":
             raise BrowserError(f"第{gi}组查询出现平台错误提示，未取得可确认结果")
         if result == "empty":
+            # 仅在平台明确显示整组无结果时跳过；不推断单个 ASIN 的流量为零。
+            # 此前空导出组经过重新查询也可据此收尾，避免断点在次日被误判为未完成。
+            self._mark_empty_skip(download_dir, gi, group, site=site, month=month)
             if state == 'first_empty':
-                raise EmptyExportPause(f'步骤11第{gi}组此前导出为空，重查时平台返回无数据', hint='核对平台结果后再处理')
-            # 空结果(2026-09-08): 平台对该组父体无流量来源数据 → 提醒并跳过,
-            # 不导出不重试; 写 .no-content 标记, 断点续跑时按"已处理"跳过
+                checkpoint.save(status='no_data')
             self.log(
                 ctx,
-                f"第{gi}组查询无内容(平台未返回流量来源数据, 父体 {len(group)} 个, "
-                f"首 ASIN={group[0] if group else '?'})——跳过该组, 继续后续组",
+                f"第{gi}组查询无流量来源数据，站点={site}，周期={month or '最近30天'}，"
+                f"查询 ASIN（{len(group)}个）：{', '.join(group)}；跳过该组，继续后续组",
             )
-            self._mark_empty_skip(download_dir, gi, group, site=site, month=month)
             return page
         dismiss_sellersprite_promotions(page, lambda m: self.log(ctx, m))
         attempts = 1 if state == 'first_empty' else 0
@@ -1000,6 +1027,18 @@ class Step11TrafficSource(BaseStep):
                 return "ok"
             except Exception:
                 pass
+            # 空结果(2026-09-08): 空态提示可见 → 该组 ASIN 平台无流量来源数据;
+            # 需**连续 2 次轮询确认**(防加载间隙误判), 满足才返回 'empty' 由调用方跳过。
+            # 2026-12-01: 新版反查页无数据时显示「未能找到近30天或对应月份…的流量来源」,
+            # 旧选择器认不到 → 一直等到超时、3 次重试后整步失败。空态检查放在导出按钮之前,
+            # 避免宽泛的 [class*=export] 在空结果页误判为 'ok'。
+            if _empty_result_visible(page):
+                empty_seen += 1
+                if empty_seen >= 2:
+                    return "empty"
+                time.sleep(1)
+                continue
+            empty_seen = 0
             try:
                 page.locator(
                     "button:has-text('导出'):not([disabled]), "
@@ -1008,20 +1047,6 @@ class Step11TrafficSource(BaseStep):
                 return "ok"
             except Exception:
                 pass
-            # 空结果(2026-09-08): 表格空态提示可见 → 疑似"该组父体平台无流量来源数据";
-            # 需**连续 2 次轮询确认**(防加载间隙误判), 满足才返回 'empty' 由调用方跳过
-            try:
-                empty = page.locator(
-                    ".el-table__empty-text, text=暂无数据, text=暂无相关数据"
-                ).first
-                if empty.is_visible():
-                    empty_seen += 1
-                    if empty_seen >= 2:
-                        return "empty"
-                else:
-                    empty_seen = 0
-            except Exception:
-                empty_seen = 0
             time.sleep(1)
         raise BrowserError(f"查询等待超时({timeout}s), 未出现结果表格或可用的导出按钮")
 

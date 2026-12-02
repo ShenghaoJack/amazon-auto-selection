@@ -119,3 +119,65 @@ def test_check_sellersprite_login_re_raises_other_errors(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="ERR_CONNECTION_TIMED_OUT"):
         br.check_sellersprite_login(page)
+
+
+def test_server_identity_treats_guest_page_401_and_login_redirect_as_logged_out():
+    import base64
+    import json
+    import time
+    from unittest.mock import MagicMock
+    from steps import _ss_accounts as accounts
+
+    def _encode(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+    token = "header." + _encode({"em": "alice@example.com", "exp": int(time.time()) + 600}) + ".signature"
+    page = MagicMock()
+    page.context.cookies.return_value = [{"name": "Sprite-X-Token", "value": token}]
+
+    # 1) HTTP 200 guest page (no logout marker, shows 立即登录) -> False (not None)
+    resp = MagicMock(status=200, url="https://www.sellersprite.com/v2/export-log")
+    resp.text.return_value = "<html>未登录 请立即登录</html>"
+    page.context.request.get.return_value = resp
+    assert accounts._server_identity_verified(page, "alice@example.com") is False
+
+    # 2) HTTP 401 -> False
+    resp401 = MagicMock(status=401, url="https://www.sellersprite.com/v2/export-log")
+    page.context.request.get.return_value = resp401
+    assert accounts._server_identity_verified(page, "alice@example.com") is False
+
+    # 3) Redirect to any /login path -> False
+    resp_login = MagicMock(status=200, url="https://www.sellersprite.com/v2/user/login")
+    page.context.request.get.return_value = resp_login
+    assert accounts._server_identity_verified(page, "alice@example.com") is False
+
+
+def test_force_relogin_clears_stale_cookies_even_when_precheck_would_be_none(monkeypatch):
+    from unittest.mock import MagicMock
+    from steps import _ss_accounts as accounts
+
+    browser = MagicMock(profile_dir="profile", cdp_url="http://127.0.0.1:9222")
+    page = MagicMock()
+    page.url = "https://www.sellersprite.com/v2/welcome"
+    page.locator.return_value.first.is_visible.return_value = False
+    browser._first_visible.return_value = object()
+    browser._fill_sellersprite_form.return_value = True
+
+    monkeypatch.setattr(BrowserAutomation, "reset_login_verified", lambda _: None)
+    monkeypatch.setattr(BrowserAutomation, "mark_login_verified", lambda _: None)
+    monkeypatch.setattr(accounts, "_remember_session", lambda *a: None)
+    calls = []
+
+    def fake_verify(*_a):
+        calls.append("checked")
+        return True
+
+    monkeypatch.setattr(accounts, "_server_identity_verified", fake_verify)
+    out = accounts.login_as_account(
+        browser, page, {"account": "alice@example.com", "password": "secret"}, force_relogin=True
+    )
+    assert out is page
+    assert len(calls) == 1  # skipped precheck, only verified after form login
+    page.context.clear_cookies.assert_called_once()
+    browser._fill_sellersprite_form.assert_called_once_with(page, "alice@example.com", "secret")
+

@@ -1126,7 +1126,7 @@ def _normalize_google(data, keyword: str) -> dict:
 
 
 def _v2_trend_to_rows(data) -> list[dict]:
-    """把 V2 keyword.trend 的 {series: {metric: [{date, value}]}} 转成 _normalize_trend 所需行列表。"""
+    """把 V2 keyword_trend 的 {series: {metric: [{date, value}]}} 转成 _normalize_trend 所需行列表。"""
     if isinstance(data, list):
         return data
     series = data.get("series") if isinstance(data, dict) else None
@@ -1158,7 +1158,7 @@ def _v2_trend_to_rows(data) -> list[dict]:
 
 
 def _v2_aba_to_rows(data) -> list[dict]:
-    """把 V2 keyword.aba.trend 的 {series: {abaRank, abaSearchVolume}} 转成 [{label:'YYYYMMDD', rank, searches}]。"""
+    """把 V2 keyword_aba_trend 的 {series: {abaRank, abaSearchVolume}} 转成 [{label:'YYYYMMDD', rank, searches}]。"""
     if isinstance(data, list):
         return data
     series = data.get("series") if isinstance(data, dict) else None
@@ -1183,7 +1183,7 @@ def _v2_aba_to_rows(data) -> list[dict]:
 
 
 def _normalize_google_v2_monthly(data, keyword: str) -> dict:
-    """V2 keyword.google.trend 周度序列 -> 按 YYYY-MM 均值聚合为 {month: index}。"""
+    """V2 keyword_google_trend 周度序列 -> 按 YYYY-MM 均值聚合为 {month: index}。"""
     series_obj = data.get("series") if isinstance(data, dict) else None
     points = series_obj.get("interest") if isinstance(series_obj, dict) else None
     buckets: dict[str, list[float]] = {}
@@ -1203,7 +1203,7 @@ def _normalize_google_v2_monthly(data, keyword: str) -> dict:
 
 
 def _normalize_google_v2_weekly(data, keyword: str) -> dict:
-    """V2 keyword.google.trend 周度序列 -> {YYYY-MM-DD: index}。"""
+    """V2 keyword_google_trend 周度序列 -> {YYYY-MM-DD: index}。"""
     series_obj = data.get("series") if isinstance(data, dict) else None
     points = series_obj.get("interest") if isinstance(series_obj, dict) else None
     if not isinstance(points, list):

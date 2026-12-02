@@ -1650,7 +1650,9 @@ const HIDDEN_KEYS = new Set(["CANDIDATE_LIMIT","CORE_KEYWORD_COUNT","LONGTAIL_CO
  // 在步骤16的「已排除属性」管理，不在高级配置重复显示。
  "ATTR_EXCLUDE",
  // 亚马逊登录态已由管理员在「亚马逊共享登录态管理」按站点统一维护，类目配置不再展示。
- "AMZ_PROFILE","COOKIE"]);
+ "AMZ_PROFILE","COOKIE",
+ // 卖家精灵主账号已与 SS_ACCOUNTS 列表(勾选「主账号」)合并维护，保存时自动同步 SS_ACCOUNT/SS_PASSWORD，避免双处配置互相覆盖。
+ "SS_ACCOUNT","SS_PASSWORD"]);
 // 有**专属编辑器**的键(不参与通用表单, 也不进"其他参数"兜底组; 2026-09-11)
 //   SS_ACCOUNTS: 账号列表由 ◈ 专用编辑器维护(见 renderSsAccounts) —— 曾被通用渲染当成普通文本,
 //   保存时会把数组串成字符串写回 YAML, 必须显式排除。
@@ -1662,7 +1664,7 @@ const GROUPS = [
  {id:"LLM 视觉接口(可选)", keys:["VISION_BASE_URL","VISION_MODEL"]},
  {id:"业务参数(过滤/筛选/门槛)", keys:["FILTER_REQUIREMENT","SCREEN_REQUIREMENT","BATCH_FILTER","FILTER_JUDGE_TRIES","FILTER_JUDGE_FALLBACK","FILTER_JUDGE_WORKERS","LLM_TIMEOUT","GATE_MIN_QUALIFIED","GATE_NEW_SELLERS","LONGTAIL_PER_DIM","MONTHLY_SALES_MIN"]},
  {id:"卖家精灵 MCP", keys:["SS_MCP_URL"]},
- {id:"卖家精灵账号/浏览器", keys:["SS_ACCOUNT","SS_PASSWORD","SS_PROFILE","SS_QUOTA_WINDOW_START","SS_QUOTA_WINDOW_END","SS_ACTIVE_ACCOUNT","SS_FORCE_RESUBMIT"]},
+ {id:"卖家精灵账号/浏览器", keys:["SS_PROFILE","SS_QUOTA_WINDOW_START","SS_QUOTA_WINDOW_END","SS_ACTIVE_ACCOUNT","SS_FORCE_RESUBMIT"]},
  {id:"兜底(浏览器补抓)", keys:["FALLBACK"]},
  {id:"抓取与复核调优", keys:["REQUEST_MIN_INTERVAL","REQUEST_MAX_INTERVAL","FETCH_WORKERS","FETCH_LONG_EVERY","FETCH_LONG_MIN","FETCH_LONG_MAX","REVIEW_LIMIT","REVIEW_AUTO","REVIEW_MIN_RATE","REVIEW_POLICY","EXPORT_STATUS_WAIT","EXPORT_STATUS_INTERVAL","QUERY_WAIT_TIMEOUT","CORE_SEARCH_PAGES","LONGTAIL_SEARCH_PAGES"]},
  {id:"推送与其他", keys:["WECOM_WEBHOOK","DATA_ROOT","DRY_RUN"]}
@@ -3795,11 +3797,12 @@ async function loadConfig(force) {
   if (rc) rc.textContent = cfgValues.CAT || selFile;
   scopeCfgDropdown();   // 下拉收窄到当前类目相关
   window.__ssAbsent = !(d.lists && d.lists.SS_ACCOUNTS !== null && d.lists.SS_ACCOUNTS !== undefined);
-  window.__ssJson = JSON.stringify(d.lists && d.lists.SS_ACCOUNTS || []);
+  const effAccts = effectiveSsAccounts(d.lists && d.lists.SS_ACCOUNTS, cfgValues);
+  window.__ssJson = JSON.stringify(effAccts);
   $("rawBox").value = d.raw || "";
   renderChips(cfgValues);
   renderConfigForm(cfgValues);
-  renderSsAccounts(d.lists && d.lists.SS_ACCOUNTS);
+  renderSsAccounts(effAccts);
   renderStatusEmptyHint();
   refreshStepFilesIfOpen();     // 类目切换后: 产物弹窗开着才刷新(2026-09-15 取代产物列表)
   // 2026-10-09 性能: 这三张是**运行台**面板; 类目中心看不到它们, 却在打开时白拉
@@ -4756,18 +4759,15 @@ function attrRow(name, hint, idx, bandHtml, isNew, bands, susp, children, innova
   const grouped = Array.isArray(children) && children.length > 0;
   const gj = esc(JSON.stringify(grouped ? children : []));
   const childPanel = grouped ? `<details style="margin-top:8px"><summary>查看和编辑 ${children.length} 个独立子项</summary>`
-    + children.map((c, i) => `<label style="display:block;margin-top:8px">${esc(c.name)}${c.is_new === true ? "（新增）" : ""}${c.innovative === true ? " ⚡新技术" : ""}<textarea class="attr-group-hint attr-hint" data-child-index="${i}" rows="2" aria-label="${esc(c.name)}的说明">${esc(c.hint || "")}</textarea></label>`).join("")
+    + children.map((c, i) => `<label style="display:block;margin-top:8px">${esc(c.name)}${c.is_new === true ? "（新增）" : ""}<textarea class="attr-group-hint attr-hint" data-child-index="${i}" rows="2" aria-label="${esc(c.name)}的说明">${esc(c.hint || "")}</textarea></label>`).join("")
     + `</details><small>子项分别标注和标准化，状态与依据独立保留。</small>` : "";
   // ★ 2026-10-26: 疑似幻觉（高价段文案提及率 0%）—— 只标记，不自动删
   const suspBadge = susp
     ? `<span class="attr-susp" title="高价段文案提及率 0%：可能是模型凭空补充、原文并未出现的维度。请人工确认是否真实存在（系统不会自动删）">⚠ 疑似幻觉</span>`
     : "";
-  const innovBadge = innovative
-    ? `<span class="attr-innov" style="display:inline-block;margin-top:4px;margin-right:4px;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:600;color:#d8b4fe;background:rgba(168,85,247,.18);border:1px solid rgba(168,85,247,.42)" title="高价/新品专扫识别的前沿技术或高差异化功能">⚡ 高价/新品新技术</span>`
-    : "";
-  return `<tr class="attr-row${susp ? " is-susp" : ""}${innovative ? " is-innov" : ""}" data-is-new="${dn}" data-bands="${bj}" data-group="${gj}" data-susp="${susp ? "1" : "0"}" data-innovative="${innovative ? "1" : "0"}">
+  return `<tr class="attr-row${susp ? " is-susp" : ""}" data-is-new="${dn}" data-bands="${bj}" data-group="${gj}" data-susp="${susp ? "1" : "0"}">
     <td class="attr-idx" style="color:var(--txt-2)">${idx}</td>
-    <td><input class="attr-name" value="${esc(name)}" placeholder="属性名(中文)" ${grouped ? "readonly title=功能组名称暂不可编辑" : ""}>${innovBadge}${suspBadge}</td>
+    <td><input class="attr-name" value="${esc(name)}" placeholder="属性名(中文)" ${grouped ? "readonly title=功能组名称暂不可编辑" : ""}>${suspBadge}</td>
     <td class="attr-band-cell">${bandHtml || ""}</td>
     <td><textarea class="attr-hint" rows="2" placeholder="判定依据/典型取值/易混区分/未明确" ${grouped ? "readonly" : ""}>${esc(hint)}</textarea>${childPanel}</td>
     <td>
@@ -5056,12 +5056,10 @@ function updateAttrStatus() {
   const n = attrs.length;
   const newN = attrs.filter(a => a.is_new === true).length;
   const oldN = n - newN;
-  const innovN = attrs.filter(a => a.innovative === true).length;
   const confirmed = attrData.status === "confirmed";
   // ★ 2026-10-21: 冷启动/全部为新时只显示总数, 不显示"🟢新增 N · ⚪老 0"这种没意义的分项。
   const _split = oldN > 0 ? `（🟢新增 ${newN} · ⚪老 ${oldN}）` : "";
-  const _innov = innovN > 0 ? ` · ⚡高价/新品新技术 ${innovN} 个` : "";
-  if (hint) hint.textContent = `${confirmed ? "已确认" : "待人工确认"} · ${n} 个属性${_split}${_innov}`;
+  if (hint) hint.textContent = `${confirmed ? "已确认" : "待人工确认"} · ${n} 个属性${_split}`;
   if (summary) summary.textContent = confirmed
     ? "已确认: 步骤17(属性标注)将复用该属性集。若再改动并保存, 状态会回落到待确认。"
     : "请核对/增删/改名/改说明后点「保存属性集」, 再点「确认属性集」以进入步骤17。";
@@ -5482,6 +5480,23 @@ function watchStdRefresh(d) {
   }
 }
 
+function effectiveSsAccounts(list, values) {
+  const arr = Array.isArray(list) ? list.map(a => ({...a})) : [];
+  if (!arr.some(a => a && a.is_main)) {
+    const acc = String((values && values.SS_ACCOUNT) || "").trim();
+    const pwd = String((values && values.SS_PASSWORD) || "");
+    if (acc) {
+      const hit = arr.find(a => String((a && a.account) || "").trim().toLowerCase() === acc.toLowerCase());
+      if (hit) {
+        hit.is_main = true;
+        if (!hit.password && pwd) hit.password = pwd;
+      } else {
+        arr.unshift({account: acc, password: pwd, note: "主账号", is_main: true});
+      }
+    }
+  }
+  return arr;
+}
 /* SS_ACCOUNTS 账号列表编辑器(挂在"卖家精灵账号/浏览器"组内) */
 function renderSsAccounts(items) {
   const group = [...document.querySelectorAll("#cfgForm .fgroup")].find(g =>
@@ -5491,14 +5506,15 @@ function renderSsAccounts(items) {
   const box = document.createElement("div");
   box.className = "ssacct";
   box.innerHTML = `
-    <div class="fh">◈ SS_ACCOUNTS · 卖家精灵账号列表(主账号 + 备用)</div>
+    <div class="fh">◈ 卖家精灵账号（唯一主账号 + 备用账号）</div>
     <div class="hint" style="margin-bottom:9px">
-      勾选"主账号"= is_main: true(随时可用); 未勾选= 备用账号(仅 SS_QUOTA_WINDOW_START(默认20:00)之后可导出, 配额耗尽自动换号)。
+      勾选「主账号」即为唯一主账号（随时可用，最多勾选 1 个，保存时自动同步 SS_ACCOUNT）；未勾选为备用账号（仅 SS_QUOTA_WINDOW_START ~ END 窗口内可用，主账号配额耗尽后自动切换）。
       ${window.__ssAbsent ? '<b style="color:#fbbf24">当前配置文件没有 SS_ACCOUNTS 键, 保存后将新增。</b>' : ""}
     </div>
     <div id="ssrows"></div>
     <div style="margin-top:4px"><button id="btnAddAcct" class="btn-sm" type="button">＋ 添加账号</button></div>`;
-  group.appendChild(box);
+  const fh = group.querySelector(".fh");
+  if (fh) fh.after(box); else group.prepend(box);
   const rows = box.querySelector("#ssrows");
   const list = (items && items.length) ? items : [{}];
   list.forEach(it => rows.appendChild(ssRow(it)));
@@ -5515,6 +5531,13 @@ function ssRow(it) {
     <label style="display:inline-flex;align-items:center;gap:4px;color:var(--txt-2);font-size:12px;white-space:nowrap">
       <input type="checkbox" class="sa-main" ${it.is_main ? "checked" : ""} style="accent-color:#f59e0b"> 主账号</label>
     <button class="sa-del btn-sm" type="button" title="删除该账号">✕</button>`;
+  const mainChk = r.querySelector(".sa-main");
+  mainChk.onchange = () => {
+    if (!mainChk.checked) return;
+    document.querySelectorAll(".ssrow .sa-main").forEach(other => {
+      if (other !== mainChk) other.checked = false;
+    });
+  };
   r.querySelector(".sa-del").onclick = () => {
     const acc = (r.querySelector(".sa-acc").value || "").trim();
     const tip = acc ? `：${acc}` : "";
@@ -6640,13 +6663,17 @@ function renderConfigForm(values) {
   const opts = [{v: "auto", t: "auto — 自动(主账号优先)"}, {v: "main", t: "main — 主账号"}];
   const seen = new Set(["auto", "main"]);
   const pushOpt = (v, t) => { if (v && !seen.has(v)) { seen.add(v); opts.push({v, t}); } };
-  if (values.SS_ACCOUNT) pushOpt(values.SS_ACCOUNT, values.SS_ACCOUNT + " — 主账号(SS_ACCOUNT)");
+  let parsedAccts = [];
   try {
-    (JSON.parse(window.__ssJson || "[]") || []).forEach((a, i) => {
+    parsedAccts = JSON.parse(window.__ssJson || "[]") || [];
+    parsedAccts.forEach((a, i) => {
       const tag = a.is_main ? "[主] " : "[备用" + (i + 1) + "] ";
       pushOpt(a.account, a.account + " — " + tag + (a.note || ""));
     });
   } catch (e) { /* ignore */ }
+  if (!parsedAccts.some(a => a && a.is_main) && values.SS_ACCOUNT) {
+    pushOpt(values.SS_ACCOUNT, values.SS_ACCOUNT + " — 主账号(SS_ACCOUNT)");
+  }
   window.__activeOptions = opts;
   let html = "";
   GROUPS.forEach(g => {

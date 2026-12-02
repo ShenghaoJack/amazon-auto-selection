@@ -296,3 +296,11 @@ def sync_rules_from_spec(rules_path: str, spec_attrs: Sequence[Mapping[str, Any]
         json.dump(rules, fh, ensure_ascii=False, indent=2)
     return {"added": added, "removed": removed, "kept": len(spec_names) - len(added),
             "path": rules_path}
+
+
+def innovative_after_band_review(innovative, bands, band_order):
+    """Remove the innovation mark when an attribute appears in a majority of price bands."""
+    known = set(band_order or [])
+    if innovative and known and len(set(bands or []) & known) * 2 > len(known):
+        return False
+    return bool(innovative)

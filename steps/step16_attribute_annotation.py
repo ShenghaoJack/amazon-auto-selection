@@ -1152,6 +1152,11 @@ class Step16AttributeAnnotation(BaseStep):
         except Exception as exc:  # noqa: BLE001
             self.log(ctx, "⚠ 功能分组失败，保留独立属性: %s" % exc)
             _feature_groups = []
+        for attr in attrs:
+            attr.pop("innovative", None)
+            for child in attr.get("group_members") or []:
+                if isinstance(child, dict):
+                    child.pop("innovative", None)
         _n_bool = sum(str(a.get("name") or "").startswith("是否") for a in attrs)
         self.log(ctx, "功能分组 %d 组；顶层是否属性 %d/%d (%.1f%%)，独立子项保留"
                  % (len(_feature_groups), _n_bool, len(attrs), 100 * _n_bool / len(attrs) if attrs else 0))
@@ -1871,7 +1876,7 @@ class Step16AttributeAnnotation(BaseStep):
         groups: list[tuple[str, str, pd.DataFrame]],
         per_round: int,
     ) -> list[dict]:
-        """Step 16 V2：父体去重 + 高价/新品Top35专扫 + 5维并行归并 + 主题聚类终审 + Hint标准化。"""
+        """Step 16 V2：按价格段抽样、归并、复核与 Hint 标准化。"""
         from collections import Counter, defaultdict
         from tools.attr_stability.v2_pipeline import (
             EXTRACT_STATIC_PREFIX,
@@ -1890,42 +1895,14 @@ class Step16AttributeAnnotation(BaseStep):
             groups_parents.append((bid, blabel, g_p if not g_p.empty else g_all))
 
         band_per_round = max(1, min(int(per_round or 30), 30))
-        tasks: list[tuple[str, str, int, pd.DataFrame, bool]] = []
+        tasks: list[tuple[str, str, int, pd.DataFrame]] = []
         for bid, blabel, g_p in groups_parents:
             n_r = 1 if len(g_p) <= band_per_round else 2
             for r in range(n_r):
                 sub = g_p if len(g_p) <= band_per_round else g_p.sample(
                     n=band_per_round, replace=False, random_state=1000 + r
                 )
-                tasks.append((bid, blabel, r, sub, False))
-
-        # 高价 Top 35 父体 + 近 180 天最新上架 Top 35 父体专扫
-        prices_p = pd.to_numeric(df_parents["__price"], errors="coerce")
-        p80 = float(prices_p.quantile(0.80)) if prices_p.notna().any() else 0.0
-        rev_col = next((c for c in ("月销售额($)", "月销额($)", "近30天销售额($)", "销售额", "月销量") if c in df_parents.columns), None)
-        parent_col = next((c for c in ("父ASIN", "父体ASIN", "parent_asin", "Parent ASIN", "ASIN", "asin") if c in df_parents.columns), None)
-        high_df = df_parents.loc[prices_p.ge(p80)].copy()
-        if not high_df.empty:
-            if rev_col:
-                high_df = high_df.assign(__sort=pd.to_numeric(high_df[rev_col], errors="coerce").fillna(-1.0)).sort_values("__sort", ascending=False)
-            else:
-                high_df = high_df.sort_values("__price", ascending=False)
-            sub_hi = high_df.head(35)
-            seen_innov_pa = set(sub_hi[parent_col].astype(str).str.strip().tolist()) if parent_col else set()
-            tasks.append(("INNOV_HI", f"高价Top{len(sub_hi)}父体专扫", 0, sub_hi, True))
-        else:
-            seen_innov_pa = set()
-
-        days_col = _find_col(df_parents, ["上架天数", "days_since_launch"])
-        if days_col:
-            days_p = pd.to_numeric(df_parents[days_col], errors="coerce")
-            new_df = df_parents.loc[days_p.le(180)].copy()
-            if parent_col and seen_innov_pa:
-                new_df = new_df.loc[~new_df[parent_col].astype(str).str.strip().isin(seen_innov_pa)]
-            if not new_df.empty:
-                new_df = new_df.assign(__d=pd.to_numeric(new_df[days_col], errors="coerce")).sort_values("__d")
-                sub_new = new_df.head(35)
-                tasks.append(("INNOV_NEW", f"最新上架Top{len(sub_new)}父体专扫", 0, sub_new, True))
+                tasks.append((bid, blabel, r, sub))
 
         raw_workers = ctx.config.get("STEP16_EXTRACT_WORKERS")
         if raw_workers is not None and str(raw_workers).strip() != "":
@@ -1937,7 +1914,7 @@ class Step16AttributeAnnotation(BaseStep):
 
         self.log(
             ctx,
-            "Step16 V2 抽取: %d 行 → %d 父体 | %d 段 + 高价/新品专扫共 %d 轮 (并发 %d)"
+            "Step16 V2 抽取: %d 行 → %d 父体 | %d 个价格段共 %d 轮 (并发 %d)"
             % (len(pool), len(df_parents), len(groups_parents), len(tasks), min(extract_workers, max(1, len(tasks)))),
         )
 
@@ -1948,23 +1925,18 @@ class Step16AttributeAnnotation(BaseStep):
         cat_name = str(ctx.config.cat or "")
 
         def _run_extract(task):
-            bid, lbl, r_idx, sub_df, is_innov = task
+            bid, lbl, r_idx, sub_df = task
             sample = build_v2_sample(sub_df, V2_EXTRACT_LIMITS, max_chars=34000)
-            extra = (
-                "\n【本轮为高价/新品专扫】：重点挖掘少数高价/新品独有的前沿技术与创新功能，"
-                "严禁把单个材料/技术取值单独开列，收进主属性取值即可！\n"
-                if is_innov else ""
-            )
-            prompt = EXTRACT_STATIC_PREFIX + f"类目：{cat_name} | 样本段：{lbl}{extra}\n商品样本：\n{sample}"
+            prompt = EXTRACT_STATIC_PREFIX + f"类目：{cat_name} | 样本段：{lbl}\n商品样本：\n{sample}"
             try:
                 res = chat_json_retry(
                     llm, prompt, temperature=0.0, max_tokens=3072, purpose=f"s16v2_ext_{bid}_{r_idx}"
                 )
             except Exception as exc:  # noqa: BLE001 — 单轮重试耗尽后隔离失败，不炸整步
                 self.log(ctx, f"⚠ Step16 V2 抽取 {bid}({lbl}) 第{r_idx + 1}轮失败(跳过): {str(exc)[:120]}")
-                return bid, lbl, is_innov, []
+                return bid, lbl, []
             attrs_list = (res.get("attrs") or res.get("attributes") or []) if isinstance(res, dict) else []
-            return bid, lbl, is_innov, (attrs_list if isinstance(attrs_list, list) else [])
+            return bid, lbl, (attrs_list if isinstance(attrs_list, list) else [])
 
         try:
             if extract_workers > 1 and len(tasks) > 1:
@@ -1978,7 +1950,7 @@ class Step16AttributeAnnotation(BaseStep):
 
         agg: dict[str, dict] = defaultdict(lambda: {"runs": 0, "bands": set(), "dims": Counter(), "innov": False, "hints": []})
         band_attrs: dict[str, set] = {}
-        for _bid, lbl, is_innov, attrs_list in raw_results:
+        for _bid, lbl, attrs_list in raw_results:
             seen: set[str] = set()
             for a in attrs_list:
                 if not isinstance(a, dict):
@@ -1989,9 +1961,8 @@ class Step16AttributeAnnotation(BaseStep):
                 seen.add(nm)
                 st = agg[nm]
                 st["runs"] += 1
-                if not is_innov:
-                    st["bands"].add(lbl)
-                    band_attrs.setdefault(lbl, set()).add(nm)
+                st["bands"].add(lbl)
+                band_attrs.setdefault(lbl, set()).add(nm)
                 st["dims"][str(a.get("dim") or "核心功能").strip()] += 1
                 if a.get("innovative") is True:
                     st["innov"] = True
@@ -2068,6 +2039,8 @@ class Step16AttributeAnnotation(BaseStep):
             _syn_layer = None
         attrs = _merge_synonym_duplicates(attrs, layer=_syn_layer)
         _fix_bare_names(attrs, log=lambda m: self.log(ctx, m))
+        for attr in attrs:
+            attr.pop("innovative", None)
 
         # 属性 → 价格段归属（先由抽取期聚合，再用并行早停反向核对替换）
         raw_to_bands: dict[str, set] = {}

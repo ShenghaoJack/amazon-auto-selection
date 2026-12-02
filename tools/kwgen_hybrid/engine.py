@@ -194,13 +194,21 @@ def judgment_valid(item):
 
 
 def entity_decision_valid(item):
-    return (isinstance(item, dict) and type(item.get("id")) is int and type(item.get("keep")) is bool
+    if not (isinstance(item, dict) and type(item.get("id")) is int and type(item.get("keep")) is bool
             and type(item.get("specific")) is bool and type(item.get("standalone")) is bool
             and type(item.get("category_identity")) is bool and isinstance(item.get("role"), str)
             and item["role"] in {*ENTITY_ROLES.values(), "product_noun", "generic", "brand", "accessory", "uncertain"}
-            and isinstance(item.get("dimension"), str) and item["dimension"] in (*DIMS, "其他")
-            and isinstance(item.get("concept"), str) and bool(text(item["concept"]))
-            and isinstance(item.get("reason"), str) and bool(text(item["reason"])))
+            and isinstance(item.get("reason"), str) and bool(text(item["reason"]))):
+        return False
+    dim = item.get("dimension")
+    concept = item.get("concept")
+    if item["keep"]:
+        return (isinstance(dim, str) and dim in (*DIMS, "其他")
+                and isinstance(concept, str) and bool(text(concept)))
+    # Rejected entities are never grouped by concept, so empty/null concept or dimension is acceptable.
+    return (dim is None or (isinstance(dim, str) and dim in (*DIMS, "其他", ""))) and (
+        concept is None or isinstance(concept, str)
+    )
 
 
 def registered_entries(values):
@@ -309,6 +317,7 @@ category_identity表示片段只重复当前类目身份而没有新增细分信
 相似主题不等于同义：功能对象不同、数量/规格/材质约束不同的实体不能仅因共享修饰词就合并。
 不同语言也按含义判断，不用英语子串作为判断全部外语的依据。concept是分组键，不是替换显示词。
 role只能为scenario/audience/function/attribute/pain/product_noun/generic/brand/accessory/uncertain。
+dimension只能为场景/人群/功能/属性/痛点/其他；即使keep=false也必须返回完整JSON字段(concept可留空或填简短词，reason不能为空)。
 keep=true还必须specific=true、standalone=true、category_identity=false且role与dimension对应。
 不确定就keep=false，绝不靠高频兜底。每个id恰好一次，只返回JSON：
 {{"entity_reviews":[{{"id":1,"keep":true,"specific":true,"standalone":true,"category_identity":false,
@@ -717,14 +726,14 @@ class HybridPipeline:
                     review.update(status="pending_review", reason="missing_or_invalid_entity_review")
                 elif not decision["keep"]:
                     review.update(status="rejected", reason=text(decision["reason"]), role=decision["role"],
-                                  dimension=decision["dimension"], concept=text(decision["concept"]))
+                                  dimension=decision.get("dimension") or "其他", concept=text(decision.get("concept") or ""))
                 elif not decision["specific"] or not decision["standalone"] or decision["category_identity"] \
                         or ENTITY_ROLES.get(decision["dimension"]) != decision["role"]:
                     review.update(status="rejected", reason="not_a_specific_feature", role=decision["role"],
-                                  dimension=decision["dimension"], concept=text(decision["concept"]))
+                                  dimension=decision.get("dimension") or "其他", concept=text(decision.get("concept") or ""))
                 else:
                     review.update(status="approved", kept=True, reason=text(decision["reason"]),
-                                  role=decision["role"], dimension=decision["dimension"], concept=text(decision["concept"]))
+                                  role=decision["role"], dimension=decision["dimension"], concept=text(decision.get("concept") or ""))
                     kept.append(review)
                 if valid:
                     review.update(standalone=decision["standalone"], category_identity=decision["category_identity"],

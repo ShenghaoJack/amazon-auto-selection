@@ -117,15 +117,30 @@ def _server_identity_verified(page, account: str, allow_bound_alias: bool = Fals
                 return False
     except Exception:
         return None
+    response = None
+    for attempt in range(2):
+        try:
+            response = page.context.request.get('https://www.sellersprite.com/v2/export-log', timeout=15000)
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            return None
     try:
-        response = page.context.request.get('https://www.sellersprite.com/v2/export-log', timeout=15000)
         parsed = urlparse(response.url)
-        if parsed.hostname == 'www.sellersprite.com' and parsed.path == '/w/user/login':
+        if parsed.hostname == 'www.sellersprite.com' and ('/user/login' in parsed.path or parsed.path.rstrip('/').endswith('/login')):
+            return False
+        if response.status in (401, 403):
             return False
         if response.status != 200 or parsed.hostname != 'www.sellersprite.com' or parsed.path != '/v2/export-log':
             return None
         text = response.text().casefold()
-        if email not in text or not any(s in text for s in ('退出登录', 'log out', 'sign out')):
+        if not any(s in text for s in ('退出登录', 'log out', 'sign out')):
+            if any(g in text for g in ('未登录', '立即登录', '账号登录', '扫码登录', 'sign in', 'log in')):
+                return False
+            return None
+        if email not in text:
             return None
         if is_alias:
             # A child account may have its parent's email in the token. Require
@@ -155,7 +170,7 @@ def _log_verified_account(browser, account: str) -> None:
     logging.getLogger('pipeline').info('卖家精灵身份核验通过: 账号=%s；%s', name, where)
 
 
-def login_as_account(browser, page, acct: dict) -> None:
+def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False) -> None:
     """Replace the SellerSprite session in the leased profile, then log in explicitly.
 
     A generic 'logged in' signal cannot identify an existing account.  Discard only
@@ -169,15 +184,16 @@ def login_as_account(browser, page, acct: dict) -> None:
     password = str(acct.get('password') or '')
     if not account:
         raise BrowserError('卖家精灵账号未配置，无法核验当前账号')
-    verification = _server_identity_verified(page, account, _bound_session(browser, page, account))
-    if verification is True:
-        BrowserAutomation.mark_login_verified(browser.profile_dir)
-        import logging
-        logging.getLogger('pipeline').info('已向卖家精灵核验当前账号会话，直接复用')
-        _log_verified_account(browser, account)
-        return page
-    if verification is None:
-        raise BrowserError('卖家精灵会话暂时无法核验，已保留现有登录态，请检查网络后续跑')
+    if not force_relogin:
+        verification = _server_identity_verified(page, account, _bound_session(browser, page, account))
+        if verification is True:
+            BrowserAutomation.mark_login_verified(browser.profile_dir)
+            import logging
+            logging.getLogger('pipeline').info('已向卖家精灵核验当前账号会话，直接复用')
+            _log_verified_account(browser, account)
+            return page
+        if verification is None:
+            raise BrowserError('卖家精灵会话暂时无法核验，已保留现有登录态，请检查网络后续跑')
     if not password:
         raise BrowserError('卖家精灵密码未配置，无法自动切换账号')
     BrowserAutomation.reset_login_verified(browser.profile_dir)

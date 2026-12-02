@@ -25,7 +25,7 @@ from core import (
     warn_missing,
     write_txt_lines,
 )
-from steps._filtering import judge_batch
+from steps._filtering import STEP10_SCOPE_RULES, judge_batch
 from steps.base import BaseStep, StepContext
 
 
@@ -71,6 +71,8 @@ class Step03FilterDetails(BaseStep):
             filter_prompt = read_json(filter_path)
             if not filter_prompt:
                 self.log(ctx, "过滤提示词为空, 判定时全保留(不误杀)")
+            else:
+                filter_prompt = dict(filter_prompt, step10_scope=True, rules=STEP10_SCOPE_RULES)
 
         batch_size = max(1, int(ctx.config.get("BATCH_FILTER", 10) or 10))
         tries = max(1, int(ctx.config.get("FILTER_JUDGE_TRIES", 3) or 3))

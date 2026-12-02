@@ -4391,7 +4391,7 @@ class Handler(BaseHTTPRequestHandler):
                     "modified": bool(a.get("modified")),
                     "runs": a.get("runs"),
                     "is_new": bool(a.get("is_new")),
-                    "innovative": bool(a.get("innovative")),
+                    "innovative": False,
                     # ★ 2026-10-26: 疑似幻觉（高价段文案提及率 0%）——只标记，不自动删
                     "疑似幻觉": bool(a.get("疑似幻觉")),
                     "疑似幻觉原因": str(a.get("疑似幻觉原因") or ""),
@@ -4399,10 +4399,8 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(a.get("group_members"), list):
                     attrs[-1]["group_members"] = [{"name": c.get("name", ""), "hint": c.get("hint", ""),
                                                      "is_new": c.get("is_new") is True,
-                                                     "innovative": bool(c.get("innovative"))}
+                                                     "innovative": False}
                                                     for c in a["group_members"] if isinstance(c, dict)]
-                    if any(c.get("innovative") for c in attrs[-1]["group_members"]):
-                        attrs[-1]["innovative"] = True
                     attrs[-1]["group_reason"] = str(a.get("group_reason") or "")
         # ★ 属性 → 出现过的价格段(供前端按「维度 + 价格段」二次分组), 无清单则不返回
         bands_map: dict[str, list] = {}
@@ -6672,6 +6670,17 @@ class Handler(BaseHTTPRequestHandler):
                 for it in accts:
                     if not isinstance(it, dict) or not str(it.get("account", "") or "").strip():
                         raise ValueError("SS_ACCOUNTS 每项需包含非空 account(账号)")
+                norm_accts = parse_ss_accounts(accts) or []
+                main_items = [a for a in norm_accts if a.get("is_main")]
+                if len(main_items) > 1:
+                    raise ValueError("SS_ACCOUNTS 只能勾选一个主账号")
+                main_item = main_items[0] if main_items else None
+                sync_acc = main_item["account"] if main_item else ""
+                sync_pwd = main_item["password"] if main_item else ""
+                if main_item or "SS_ACCOUNT" in existing:
+                    coerced.setdefault("SS_ACCOUNT", sync_acc)
+                if main_item or "SS_PASSWORD" in existing:
+                    coerced.setdefault("SS_PASSWORD", sync_pwd)
 
         # 计算真正变化的键(2026-09 修复: 逐键语义比对, 不再把 POST 上来的全部键都算作"已改")
         # —— 只对比"即将写入的值"与"当前文件里解析出的值", 避免只改 1 项却提示改动 N 项。

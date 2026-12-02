@@ -18,6 +18,7 @@ batch_size<=1 = 全逐条(显式配置)。
 from __future__ import annotations
 
 import random
+import re
 from typing import Any
 
 from core.catname import display_cat
@@ -88,6 +89,20 @@ def enrich_prompt_with_keywords(filter_prompt: dict | None, keywords: list[str])
     return fp
 
 
+_PACK_COUNT = re.compile(
+    r"\b(?:pack|set) of \d+\b|\b\d+[ -]?(?:packs?|pcs|pieces|count)\b|[两二三四五六七八九十0-9]+件装",
+    re.IGNORECASE,
+)
+
+
+STEP10_SCOPE_RULES = [
+    "先判定每件实际出售的商品是否属于当前类目产品定义，输出 unit_scope：target=单件属于目标类目，other=单件明确不属于，uncertain=归属存疑。适用于电器和非电器。",
+    "同类商品的两件装、多件装都保留。包装数量不能作为剔除理由。单卖配件与包含配件的目标商品须区分。",
+    "结合本 ASIN 的标题、卖点及页面类目路径判定。路径仅作佐证，路径缺失或与文本冲突时不得仅据此剔除。",
+    "明确为不相关商品或不符合当前定义时，给出具体商品身份和依据，多件装剔除时在 exclusion_quote 中摘录标题或卖点中证明单件不相关的一段连续原文，不要拼接多段。证据不足时保留待复核。",
+]
+
+
 def build_judgment_prompt(filter_prompt: dict, records: list[dict]) -> str:
     """构造单批判定提示词(记录批 + 过滤提示词一次发给 LLM)。"""
     lines = []
@@ -98,13 +113,23 @@ def build_judgment_prompt(filter_prompt: dict, records: list[dict]) -> str:
             bullets_text = " | ".join(str(b) for b in bullets)
         else:
             bullets_text = str(bullets)
-        lines.append(f"{i}. 标题: {title}\n   卖点: {bullets_text}")
+        line = f"{i}. 标题: {title}\n   卖点: {bullets_text}"
+        if (filter_prompt or {}).get("step10_scope"):
+            line += f"\n   页面类目路径: {rec.get('category_path') or '未提供'}"
+        lines.append(line)
     record_block = "\n".join(lines)
     fp = filter_prompt or {}
     product = str(fp.get("产品") or "").strip()
     qualify = fp.get("达标关键词") or fp.get("related_title", [])
     # 达标关键词 仅步骤10 注入后存在; 步骤2/3 阶段只有 related_title(相关标题词)
     label = "达标关键词/相关标题词" if fp.get("达标关键词") is not None else "相关标题词"
+    rules = "\n".join(STEP10_SCOPE_RULES) if fp.get("step10_scope") else """判定规则(2026-09-08 修订: 先按"本类目产品"定义判整机, 相关词只作参考信号, 不再"命中即保留/其余默认保留"):
+1. 先判定是否属于本类目**整机**(严格按"本类目产品"定义; 关键词/达标词命中仅是参考信号, 不能单独作为保留依据)
+2. 标题或卖点命中"硬排除词", 或属于非本类目整机(狗用品/碗盘瓶/家用饮水设备(water cooler/boiler/milk can/非宠物 dispenser)/配件耗材/礼品卡等, 参考硬排除词+配件词+耗材词与"本类目产品"定义) -> 剔除
+3. 标题命中"配件/耗材词" -> 剔除
+4. 其余: 能按定义确认属于本类目整机 -> 保留; **无法确认(拿不准) -> 剔除, 原因注明存疑点**(不再默认保留)
+5. 每条必须给出原因(命中的参考信号/排除信号/判定依据)"""
+    scope_output = ', "unit_scope": "target/other/uncertain", "exclusion_quote": "排除证据原文"' if fp.get("step10_scope") else ""
     prompt = f"""你是亚马逊类目选品过滤判定助手。
 
 类目: {fp.get('category', '')}
@@ -118,23 +143,18 @@ def build_judgment_prompt(filter_prompt: dict, records: list[dict]) -> str:
 配件词: {fp.get('accessories', [])}
 耗材词: {fp.get('consumables', [])}
 
-判定规则(2026-09-08 修订: 先按"本类目产品"定义判整机, 相关词只作参考信号, 不再"命中即保留/其余默认保留"):
-1. 先判定是否属于本类目**整机**(严格按"本类目产品"定义; 关键词/达标词命中仅是参考信号, 不能单独作为保留依据)
-2. 标题或卖点命中"硬排除词", 或属于非本类目整机(狗用品/碗盘瓶/家用饮水设备(water cooler/boiler/milk can/非宠物 dispenser)/配件耗材/礼品卡等, 参考硬排除词+配件词+耗材词与"本类目产品"定义) -> 剔除
-3. 标题命中"配件/耗材词" -> 剔除
-4. 其余: 能按定义确认属于本类目整机 -> 保留; **无法确认(拿不准) -> 剔除, 原因注明存疑点**(不再默认保留)
-5. 每条必须给出原因(命中的参考信号/排除信号/判定依据)
+{rules}
 
 对下面每条记录判定(保留/剔除+原因):
 {record_block}
 
 严格输出 JSON(不要输出任何其他文字):
-{{"judgments": [{{"index": 序号, "keep": true/false, "reason": "原因"}}, ...]}}
+{{"judgments": [{{"index": 序号, "keep": true/false, "reason": "原因"{scope_output}}}, ...]}}
 """
     return prompt
 
 
-def parse_judgments(raw: Any, batch_size: int) -> dict[int, tuple[bool, str]]:
+def parse_judgments(raw: Any, batch_size: int, *, step10_records: list[dict] | None = None) -> dict[int, tuple[bool, str]]:
     """把 LLM 判定结果解析为 {批次内序号: (keep, reason)}。缺失默认保留。"""
     result: dict[int, tuple[bool, str]] = {}
     if isinstance(raw, dict):
@@ -163,6 +183,29 @@ def parse_judgments(raw: Any, batch_size: int) -> dict[int, tuple[bool, str]]:
             else:
                 keep = bool(raw_keep)
             reason = str(item.get("reason", "") or "").strip()
+            if step10_records is not None and not keep:
+                scope = item.get("unit_scope")
+                rec = step10_records[idx]
+                title = str(rec.get("title") or "")
+                bullets = rec.get("bullets") or rec.get("五点") or []
+                body = " ".join(map(str, bullets)) if isinstance(bullets, list) else str(bullets)
+                evidence = str(item.get("exclusion_quote") or "").strip()
+                if scope == "other" and _PACK_COUNT.search(title):
+                    # 模型可能用提示词中的分隔符拼接多个原文片段。
+                    # 每段都必须分别存在于本商品标题或卖点，避免拼接虚构证据。
+                    fields = [title] + (list(map(str, bullets)) if isinstance(bullets, list) else [body])
+                    parts = [part.strip() for part in evidence.split(" | ")]
+                    evidence_valid = (
+                        bool(parts)
+                        and all(part and any(part.casefold() in field.casefold() for field in fields)
+                                for part in parts)
+                        and any(_PACK_COUNT.sub("", part).strip(" -()[]，,。.") for part in parts)
+                    )
+                    if not evidence_valid:
+                        scope = "uncertain"
+                if scope != "other":
+                    keep = True
+                    reason = ("单件属于目标类目，保留" if scope == "target" else "商品归属未明确，保留待复核") + "。原判依据：" + reason
             result[idx] = (keep, reason)
     return result
 
@@ -219,7 +262,7 @@ def judge_batch(
             try:
                 prompt = build_judgment_prompt(filter_prompt, [rec])
                 raw = llm.chat_json(prompt, temperature=0.0, max_tokens=2000)
-                judgment = parse_judgments(raw, 1)
+                judgment = parse_judgments(raw, 1, step10_records=[rec] if filter_prompt.get("step10_scope") else None)
                 if 0 in judgment:
                     keep, reason = judgment[0]
                     ok_flag = True
@@ -272,7 +315,7 @@ def judge_batch(
         try:
             # 温度0(2026-09): 与关键词抽取一致, 降低"同题两判不一致"(原判定 vs 复核)的假噪声
             raw = llm.chat_json(prompt, temperature=0.0, max_tokens=8000)
-            return parse_judgments(raw, len(batch)), "", _now_ts() - t0
+            return parse_judgments(raw, len(batch), step10_records=batch if filter_prompt.get("step10_scope") else None), "", _now_ts() - t0
         except LLMError as exc:
             return {}, str(exc)[:150], _now_ts() - t0
 

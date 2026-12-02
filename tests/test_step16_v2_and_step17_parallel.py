@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pandas as pd
 
+from tools.attr_stability.spec import innovative_after_band_review
+
 from tools.attr_stability.attr_runner import CallableProducer, run_round
 from tools.attr_stability.conflict_adjudication import adjudicate
 from tools.attr_stability.v2_pipeline import (
@@ -259,4 +261,13 @@ def test_step16_run_modes_and_webui_selector():
     assert 'value="cold"' in html
     assert 'value="reuse"' in html
     assert 'id="btnStep16RunMode"' in html
+
+
+
+def test_innovation_review_requires_a_strict_majority_of_known_bands():
+    assert innovative_after_band_review(True, ["A", "B", "C"], ["A", "B", "C", "D"]) is False
+    assert innovative_after_band_review(True, ["A", "B", "unknown"], ["A", "B", "C", "D"]) is True
+    assert innovative_after_band_review(True, [], []) is True
+    assert innovative_after_band_review(False, ["A"], ["A"]) is False
+
 

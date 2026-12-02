@@ -593,12 +593,13 @@ class Step12CompetitorSubmit(BaseStep):
         if b.check_sellersprite_login(page):
             self.log(ctx, "卖家精灵已登录")
             return
-        account = str(ctx.config.get("SS_ACCOUNT", "") or "")
-        password = str(ctx.config.get("SS_PASSWORD", "") or "")
+        main_acct = next((a for a in account_plan(ctx.config) if a.get("kind") == "main"), {})
+        account = str(main_acct.get("account", "") or "")
+        password = str(main_acct.get("password", "") or "")
         if account and password and b.login_sellersprite(page, account, password):
             self.log(ctx, "卖家精灵自动登录成功")
             return
-        raise BrowserError("卖家精灵未登录, 请检查 SS_ACCOUNT/SS_PASSWORD 或手动登录 Profile")
+        raise BrowserError("卖家精灵未登录, 请检查卖家精灵主账号配置(SS_ACCOUNTS/SS_ACCOUNT)或手动登录 Profile")
 
     def _select_site(self, ctx: StepContext, page, site: str) -> None:
         """选站点(需求文档技术路线: 下拉选择 mousedown+click 展开 -> 文本模糊匹配)。

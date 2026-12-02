@@ -66,6 +66,7 @@ from core.keyword_lists import resolve as resolve_keywords
 from core.mock import make_asins
 from core.validation import require_file
 from steps._filtering import (
+    STEP10_SCOPE_RULES,
     apply_review_policy,
     enrich_prompt_with_keywords,
     judge_batch,
@@ -239,16 +240,13 @@ def _assemble_variants(html: str, page_asin: str, twister: dict, img_block: dict
 
 def _extract_text_fields(html: str) -> tuple[str, list[str], str]:
     """第四步: 标题 / 五点 / 主图。"""
-    title = ""
-    m = re.search(r'<span id="productTitle"[^>]*>\s*(.*?)\s*</span>', html, re.S)
-    if m:
-        title = _clean_html(m.group(1))
-    bullets: list[str] = []
-    block = html[html.find('id="feature-bullets"') : html.find('id="feature-bullets"') + 30000]
-    for m in re.finditer(r'<span class="a-list-item">\s*(.*?)\s*</span>', block, re.S):
-        text = _clean_html(m.group(1))
-        if text and len(bullets) < 5:
-            bullets.append(text)
+    parser = _ListingParser("")
+    parser.feed(html)
+    parser.close()
+    return " ".join("".join(parser.parts["title"]).split()), parser.bullets[:5], _extract_main_image(html)
+
+
+def _extract_main_image(html):
     main_img = ""
     m = re.search(r'<img[^>]+id="landingImage"[^>]*>', html)
     if m:
@@ -260,7 +258,7 @@ def _extract_text_fields(html: str) -> tuple[str, list[str], str]:
             m2 = re.search(r'src="([^"]+)"', tag)
             if m2:
                 main_img = m2.group(1)
-    return title, bullets, main_img
+    return main_img
 
 
 def _extract_variant_images(variants: list[str], img_block: dict) -> tuple[dict, dict]:
@@ -634,9 +632,69 @@ class _ProductExtraParser(HTMLParser):
                 break
 
 
+class _ListingParser(_ProductExtraParser):
+    """在同一次页面解析中读取本商品的标题、五点和类目导航。"""
+
+    def __init__(self, base_url):
+        super().__init__(base_url)
+        self.scopes = {}
+        self.parts = {"title": [], "bullet": [], "crumb": []}
+        self.bullets = []
+        self.crumbs = []
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if tag in self._VOID:
+            return
+        depth = len(self.stack)
+        element_id = dict(attrs).get("id")
+        if element_id == "productTitle":
+            self.scopes["title"] = depth
+        if element_id == "feature-bullets":
+            self.scopes["features"] = depth
+        if element_id in ("wayfinding-breadcrumbs_feature_div", "wayfinding-breadcrumbs_container"):
+            self.scopes.setdefault("navigation", depth)
+        bullet_item = tag == "li" or (tag == "span" and "a-list-item" in (dict(attrs).get("class") or "").split())
+        if bullet_item and "features" in self.scopes and "bullet" not in self.scopes:
+            self.scopes["bullet"] = depth
+        if tag == "a" and "navigation" in self.scopes:
+            self.scopes["crumb"] = depth
+
+    def handle_data(self, data):
+        super().handle_data(data)
+        if self.stack and self.stack[-1][0] in ("script", "style"):
+            return
+        for key in self.parts:
+            if key in self.scopes:
+                self.parts[key].append(data)
+
+    def handle_endtag(self, tag):
+        super().handle_endtag(tag)
+        if not self.scopes:
+            return
+        for key, depth in list(self.scopes.items()):
+            if depth <= len(self.stack):
+                continue
+            del self.scopes[key]
+            if key in ("bullet", "crumb"):
+                value = " ".join("".join(self.parts[key]).split())
+                self.parts[key].clear()
+                if value:
+                    (self.bullets if key == "bullet" else self.crumbs).append(value)
+
+
+def _has_listing_text(record):
+    return bool(str(record.get("title") or "").strip() or
+                any(str(b or "").strip() for b in record.get("bullets") or []))
+
+
 def _extract_product_extras(html: str, base_url: str) -> tuple[str, list[dict]]:
     parser = _ProductExtraParser(base_url)
     parser.feed(html or "")
+    return _product_extras(parser)
+
+
+def _product_extras(parser):
     highlight = " ".join(" ".join(parser.highlight).split())
     result, seen = [], set()
     for item in parser.links:
@@ -767,6 +825,8 @@ class Step10Variants(BaseStep):
         final_words = self._final_keywords(ctx, cat)
         before_q = len((filter_prompt or {}).get("达标关键词") or (filter_prompt or {}).get("related_title") or [])
         filter_prompt = enrich_prompt_with_keywords(filter_prompt, final_words)
+        if filter_prompt:
+            filter_prompt = dict(filter_prompt, step10_scope=True, rules=STEP10_SCOPE_RULES)
         after_q = len((filter_prompt or {}).get("达标关键词") or [])
         qualify = (filter_prompt or {}).get("达标关键词") or []
         if qualify:
@@ -1720,11 +1780,11 @@ class Step10Variants(BaseStep):
         existing = read_jsonl(results_path)
         done = {
             r.get("request_asin") for r in existing
-            if r.get("ok") or _is_terminal(r.get("status"))
+            if (r.get("ok") and (ctx.dry_run or _has_listing_text(r))) or _is_terminal(r.get("status"))
         }
         pending_fail = {
             r.get("request_asin") for r in existing
-            if not r.get("ok") and not _is_terminal(r.get("status"))
+            if r.get("request_asin") not in done
         }
         retry_keys = {a for a in asins if a in pending_fail}
         if retry_keys:
@@ -1979,10 +2039,18 @@ class Step10Variants(BaseStep):
         if pv["html_length"] < 50_000:
             return self._reject_record(asin, text, now, source_url, final_url, source,
                                        f"HTML 长度 {pv['html_length']}<50000", parent, variants, pv)
-        title, bullets, main_img = _extract_text_fields(text)
+        parser = _ListingParser(final_url or source_url)
+        parser.feed(text)
+        parser.close()
+        main_img = _extract_main_image(text)
+        title = " ".join("".join(parser.parts["title"]).split())
+        bullets = parser.bullets[:5]
+        if not title and not bullets:
+            return self._reject_record(asin, text, now, source_url, final_url, source,
+                                       "商品标题和五点均未解析到，需补抓", parent, variants, pv)
         images = _extract_gallery(text, main_img)
         aplus_images = _extract_aplus_images(text)   # A+ 内容图: 单独一列, 不混进图廊
-        highlights, product_pdfs = _extract_product_extras(text, final_url or source_url)
+        highlights, product_pdfs = _product_extras(parser)
         # 变体标签(2026-09-14): 原实现此处写死 `{}` → 即使页面有配色/规格名也永远为空
         # (历史 10k+ 条记录 variant_labels 非空 0 条); 现按页面真实映射落库。
         labels = _extract_variant_labels(text, _extract_image_block(text), variants)
@@ -2010,6 +2078,7 @@ class Step10Variants(BaseStep):
             "aplus_images": aplus_images,
             "title": title,
             "highlights": highlights,
+            "category_path": " > ".join(parser.crumbs),
             "product_pdfs": product_pdfs,
             "bullets": bullets,
             "fetched_at": now,
@@ -2132,7 +2201,7 @@ class Step10Variants(BaseStep):
         for _p in dict.fromkeys([results_path, vpath]):
             for _r in read_jsonl(_p):
                 _a = str(_r.get("request_asin") or "").strip()
-                if _a and _r.get("ok"):
+                if _a and _r.get("ok") and (ctx.dry_run or _has_listing_text(_r)):
                     existing_ok.add(_a)
         discovered: set[str] = set()
         for rec in records:
