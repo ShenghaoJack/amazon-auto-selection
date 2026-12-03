@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pandas as pd
 from core.step15_display import format_text
-from core.traffic_fields import NEW_PRODUCT_MAX_DAYS
 
 
 # section, display name, formula, default threshold, threshold expression, reserved legacy slot
@@ -31,7 +30,7 @@ SPECS = [
  ("竞争格局", "头部链接销售额占比", "样本中销额前5个变体ASIN销额 ÷ 样本总销额。", 60, "< {limit:g}%", ""),
  ("竞争格局", "头部品牌集中度", "按品牌汇总样本销额，前5品牌销额 ÷ 样本总销额。", 60, "< {limit:g}%", ""),
  ("竞争格局", "卖家集中度", "按BuyBox卖家汇总样本销额，前5卖家销额 ÷ 样本总销额。", 60, "< {limit:g}%", ""),
- ("竞争格局", "新卖家占比", f"上架≤{NEW_PRODUCT_MAX_DAYS}天商品的BuyBox卖家去重数及样本销额占比；满足任一条件。", 10, "新品卖家数 > {limit:g} 或新品销额占比 > {limit2:g}%", ""),
+ ("竞争格局", "新卖家占比", "上架≤180天商品的BuyBox卖家去重数及样本销额占比；满足任一条件。", 10, "新品卖家数 > {limit:g} 或新品销额占比 > {limit2:g}%", ""),
  ("竞争格局", "大卖占比", "评分数>1000的样本变体销额 ÷ 样本总销额。", 50, "< {limit:g}%", ""),
  ("竞争格局", "VC卖家占比", "配送方式为AMZ的样本变体销额 ÷ 样本总销额，作为自营近似口径。", 20, "< {limit:g}%", ""),
  ("竞争格局", "本土卖家占比", "卖家所属地与站点国家一致的有效样本销额 ÷ 所属地已知的样本总销额；与配送方式无关。", 20, "< {limit:g}%", ""),
@@ -41,7 +40,7 @@ SPECS = [
 ]
 
 COLUMNS = ["优先级", "指标", "原表标准", "原表备注及口径", "实际值", "判定", "证据与限制", "板块", "单位"]
-ASSESSMENT_VERSION = "2026-12-new-product-360d-v1"
+ASSESSMENT_VERSION = "2026-11-season-total-v1"
 
 
 def key(section, name):
@@ -373,7 +372,7 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
             mask = mask_for(revenue, ages, seller)
             evidence += "；" + coverage(mask)
             if mask.any() and revenue[mask].sum() > 0:
-                new = mask & (ages <= NEW_PRODUCT_MAX_DAYS)
+                new = mask & (ages <= 180)
                 cnt = int(seller[new].str.casefold().nunique())
                 share = float(revenue[new].sum() / revenue[mask].sum() * 100)
                 value = f"{cnt} 个卖家；新品销额占比 {format_text(f'{share:.12f}%')}"
