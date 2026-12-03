@@ -1333,6 +1333,7 @@ class BrowserAutomation:
             email = self._first_visible(page, (
                 "input[name=email]", "input[name=account]", "input[name=username]",
                 "input[placeholder*=邮箱]", "input[placeholder*=账号]", "input[placeholder*=帐号]",
+                "input[placeholder*=Email]", "input[placeholder*=email]",
             ))
             pwd = self._first_visible(page, (
                 "input[type=password]", "input[name=password]",
@@ -1371,6 +1372,9 @@ class BrowserAutomation:
             "text=账号登录", "text=邮箱登录", "text=手机号登录",
             "text=使用密码登录", "text=密码 登录", "text=密码",
             "text=账号", "text=邮箱",
+            "[role=tab]:has-text('Password')", "[role=tab]:has-text('Account')",
+            "[role=tab]:has-text('Email')", "text=Password Login",
+            "text=Sign in with password", "text=Account Login", "text=Email Login",
         )
         for sel in cands:
             try:
@@ -1382,6 +1386,7 @@ class BrowserAutomation:
                     if self._first_visible(page, (
                         "input[name=email]", "input[name=account]",
                         "input[placeholder*=邮箱]", "input[placeholder*=账号]",
+                        "input[placeholder*=Email]", "input[placeholder*=email]",
                         "input[type=password]",
                     )) is not None:
                         return True

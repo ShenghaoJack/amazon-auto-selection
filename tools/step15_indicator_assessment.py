@@ -487,28 +487,36 @@ def _summarize_assessment(rows: list[dict]) -> dict:
 
     # 维度 A1（核心需求底盘：规模与趋势）与 A2（经营约束：CPC/客单价/季节波动）分开定级
     core_d_pass = core_d_fail = 0
+    core_d_pass_names: list[str] = []
     core_d_fail_names: list[str] = []
+    core_d_missing_names: list[str] = []
     op_pass = op_fail = 0
+    op_pass_names: list[str] = []
     op_fail_names: list[str] = []
+    op_missing_names: list[str] = []
     for row in rows or []:
         if not isinstance(row, dict):
             continue
         rname = str(row.get("指标") or "").strip()
         rstatus = str(row.get("判定") or "").strip()
-        if rstatus not in ("达标", "不达标"):
-            continue
         if rname in _OPERATING_CONSTRAINT_METRICS:
             if rstatus == "达标":
                 op_pass += 1
-            else:
+                op_pass_names.append(_display_metric_name(rname))
+            elif rstatus == "不达标":
                 op_fail += 1
                 op_fail_names.append(_display_metric_name(rname))
+            elif rstatus == "数据不足":
+                op_missing_names.append(_display_metric_name(rname))
         elif rname in _DEMAND_CORE_METRICS:
             if rstatus == "达标":
                 core_d_pass += 1
-            else:
+                core_d_pass_names.append(_display_metric_name(rname))
+            elif rstatus == "不达标":
                 core_d_fail += 1
                 core_d_fail_names.append(_display_metric_name(rname))
+            elif rstatus == "数据不足":
+                core_d_missing_names.append(_display_metric_name(rname))
     core_d_decided = core_d_pass + core_d_fail
     op_decided = op_pass + op_fail
 
@@ -656,8 +664,20 @@ def _summarize_assessment(rows: list[dict]) -> dict:
         )
 
     dimensions = {
-        "A_需求底盘": {"评级": demand_level, "达标数": f"{core_d_pass}/{core_d_decided}", "不达标项": core_d_fail_names},
-        "A2_经营约束": {"评级": op_level, "达标数": f"{op_pass}/{op_decided}", "不达标项": op_fail_names},
+        "A_需求底盘": {
+            "评级": demand_level,
+            "达标数": f"{core_d_pass}/{core_d_decided}",
+            "达标项": core_d_pass_names,
+            "不达标项": core_d_fail_names,
+            "数据不足项": core_d_missing_names,
+        },
+        "A2_经营约束": {
+            "评级": op_level,
+            "达标数": f"{op_pass}/{op_decided}",
+            "达标项": op_pass_names,
+            "不达标项": op_fail_names,
+            "数据不足项": op_missing_names,
+        },
         "B_垄断与自营控盘": {"评级": monopoly_level, "是否极端": extreme_monopoly, "说明": monopoly_notes},
         "C_评价与冷启动壁垒": {"评级": barrier_level, "是否极端": extreme_review_barrier, "说明": barrier_notes},
         "D_新品窗口与本土身份": {
@@ -687,6 +707,8 @@ def summarize_four_dimensions(rows) -> dict:
         a_ev = f"不达标项：{'、'.join(a['不达标项'])}"
     elif a["评级"] == "数据不足":
         a_ev = "需求端有效判定指标不足"
+    elif a.get("数据不足项"):
+        a_ev = f"已达标：{'、'.join(a.get('达标项') or [])}；数据不足：{'、'.join(a['数据不足项'])}"
     else:
         a_ev = "核心词搜索量、核心词数量、月需求量、GMV 与站内外趋势均达标"
 
@@ -696,6 +718,8 @@ def summarize_four_dimensions(rows) -> dict:
         a2_ev = f"不达标项：{'、'.join(a2['不达标项'])}（属成本/毛利/备货资金门槛，独立于需求规模）"
     elif a2.get("达标数") == "0/0":
         a2_ev = "经营约束指标待确认"
+    elif a2.get("数据不足项"):
+        a2_ev = f"已达标：{'、'.join(a2.get('达标项') or [])}；数据不足：{'、'.join(a2['数据不足项'])}"
     else:
         a2_ev = "CPC竞价、平均客单价与季节波动系数均达标"
 

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pandas as pd
 from core.step15_display import format_text
+from core.traffic_fields import NEW_PRODUCT_MAX_DAYS
 
 
 # section, display name, formula, default threshold, threshold expression, reserved legacy slot
@@ -30,7 +31,7 @@ SPECS = [
  ("竞争格局", "头部链接销售额占比", "样本中销额前5个变体ASIN销额 ÷ 样本总销额。", 60, "< {limit:g}%", ""),
  ("竞争格局", "头部品牌集中度", "按品牌汇总样本销额，前5品牌销额 ÷ 样本总销额。", 60, "< {limit:g}%", ""),
  ("竞争格局", "卖家集中度", "按BuyBox卖家汇总样本销额，前5卖家销额 ÷ 样本总销额。", 60, "< {limit:g}%", ""),
- ("竞争格局", "新卖家占比", "上架≤180天商品的BuyBox卖家去重数及样本销额占比；满足任一条件。", 10, "新品卖家数 > {limit:g} 或新品销额占比 > {limit2:g}%", ""),
+ ("竞争格局", "新卖家占比", f"上架≤{NEW_PRODUCT_MAX_DAYS}天商品的BuyBox卖家去重数及样本销额占比；满足任一条件。", 10, "新品卖家数 > {limit:g} 或新品销额占比 > {limit2:g}%", ""),
  ("竞争格局", "大卖占比", "评分数>1000的样本变体销额 ÷ 样本总销额。", 50, "< {limit:g}%", ""),
  ("竞争格局", "VC卖家占比", "配送方式为AMZ的样本变体销额 ÷ 样本总销额，作为自营近似口径。", 20, "< {limit:g}%", ""),
  ("竞争格局", "本土卖家占比", "卖家所属地与站点国家一致的有效样本销额 ÷ 所属地已知的样本总销额；与配送方式无关。", 20, "< {limit:g}%", ""),
@@ -40,7 +41,7 @@ SPECS = [
 ]
 
 COLUMNS = ["优先级", "指标", "原表标准", "原表备注及口径", "实际值", "判定", "证据与限制", "板块", "单位"]
-ASSESSMENT_VERSION = "2026-11-season-total-v1"
+ASSESSMENT_VERSION = "2026-12-new-product-360d-v1"
 
 
 def key(section, name):
@@ -179,7 +180,7 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
     cpc_col = _col(kw, ["CPC"])
     volume_limit = settings[key("市场需求", "核心词搜索量")]["limit"]
     cpc_limit = settings[key("市场需求", "CPC竞价")]["limit"]
-    candidates, incomplete, seen = [], [], set()
+    active, candidates, incomplete, seen = [], [], [], set()
     if kw_name is not None:
         for _, row in kw.iterrows():
             word = str(row[kw_name] or "").strip()
@@ -189,13 +190,15 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
             rec = records.get(word.casefold(), {})
             volume = _num(row[vol_col]) if vol_col is not None else _num(rec.get("monthly_search_volume"))
             cpc = _num(row[cpc_col]) if cpc_col is not None else _num(rec.get("cpc"))
+            active.append((word, volume, cpc, rec))
             if volume is None or cpc is None:
                 incomplete.append(word)
             elif volume > volume_limit and cpc < cpc_limit:
                 candidates.append((word, volume, cpc, rec))
-    words = [x[0] for x in candidates]
+    trend_source = candidates if candidates else active
+    words = [x[0] for x in trend_source]
     station = {w: _series(monthly.get(w.casefold())) for w in words}
-    google = {w: _series(rec.get("google_monthly_index"), True) for w, _, _, rec in candidates}
+    google = {w: _series(rec.get("google_monthly_index"), True) for w, _, _, rec in trend_source}
     target = str(trend_month or "")
     if re.fullmatch(r"\d{6}", target):
         target = target[:4] + "-" + target[4:]
@@ -285,6 +288,29 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
                     value = "；".join(f"{w}: ${c:g}" for w, _, c, _ in candidates) + f"；最高 ${max(x[2] for x in candidates):g}"
                     evidence += " 已按CPC阈值预筛选，该项达标不代表未入选词CPC达标。"
                     ok = True
+            elif active:
+                if name == "核心词搜索量":
+                    with_vol = [(w, v) for w, v, _, _ in active if v is not None]
+                    if with_vol:
+                        value = "；".join(f"{w}: {v:g}" for w, v in with_vol)
+                        ok = any(v > volume_limit for _, v in with_vol)
+                        evidence += "；无同时满足搜索量与CPC阈值的词，已展示步骤8生效核心词实际搜索量并按搜索量阈值判定。"
+                    elif kw_name is not None and len(seen) > len(incomplete):
+                        value = "无符合筛选条件的核心词"
+                        ok = False
+                elif name == "核心词数量":
+                    if kw_name is not None and len(seen) > len(incomplete):
+                        value = 0
+                        ok = False
+                else:
+                    with_cpc = [(w, c) for w, _, c, _ in active if c is not None]
+                    if with_cpc:
+                        value = "；".join(f"{w}: ${c:g}" for w, c in with_cpc) + f"；最高 ${max(c for _, c in with_cpc):g}"
+                        ok = max(c for _, c in with_cpc) < cpc_limit
+                        evidence += "；无同时满足搜索量与CPC阈值的词，已按步骤8生效核心词实际CPC判定。"
+                    elif kw_name is not None and len(seen) > len(incomplete):
+                        value = "无符合筛选条件的核心词"
+                        ok = None
             elif kw_name is not None and len(seen) > len(incomplete):
                 value = 0 if name == "核心词数量" else "无符合筛选条件的核心词"
                 ok = False if name != "CPC竞价" else None
@@ -311,6 +337,8 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
         elif name in ("趋势方向（站内）", "趋势方向（Google）"):
             number, detail = (station_trend, station_detail) if "站内" in name else (google_trend, google_detail)
             evidence += "；" + detail
+            if not candidates and active:
+                evidence += "；无同时满足搜索量与CPC阈值的词，已按步骤8生效核心词计算"
             if number is not None and currency == "USD":
                 value = number
                 if "Google" in name:
@@ -319,11 +347,15 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
         elif name == "季节波动系数" and season_ratio is not None and currency == "USD":
             value = season_ratio
             evidence += "；按未取整值判定；" + season_evidence
+            if not candidates and active:
+                evidence += "；无同时满足搜索量与CPC阈值的词，已按步骤8生效核心词计算"
             ok = season_ratio <= limit
         elif name in ("旺季月份", "淡季月份") and season_ratio is not None and currency == "USD":
             value = "、".join(high if name == "旺季月份" else low) if season_ratio > settings[key("市场需求", "季节波动系数")]["limit"] else "无（未判定为季节性）"
             status = "仅展示"
             evidence += "；月份为搜索量近似，不是销量；" + season_evidence
+            if not candidates and active:
+                evidence += "；无同时满足搜索量与CPC阈值的词，已按步骤8生效核心词计算"
         elif name in ("头部链接销售额占比", "头部品牌集中度", "卖家集中度"):
             labels = brand if name == "头部品牌集中度" else seller
             mask = mask_for(revenue) if name == "头部链接销售额占比" else mask_for(revenue, labels)
@@ -341,7 +373,7 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
             mask = mask_for(revenue, ages, seller)
             evidence += "；" + coverage(mask)
             if mask.any() and revenue[mask].sum() > 0:
-                new = mask & (ages <= 180)
+                new = mask & (ages <= NEW_PRODUCT_MAX_DAYS)
                 cnt = int(seller[new].str.casefold().nunique())
                 share = float(revenue[new].sum() / revenue[mask].sum() * 100)
                 value = f"{cnt} 个卖家；新品销额占比 {format_text(f'{share:.12f}%')}"

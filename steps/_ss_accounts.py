@@ -149,6 +149,8 @@ def _server_identity_verified(page, account: str, allow_bound_alias: bool = Fals
             pattern = re.compile(r'(?<![\w])' + re.escape(wanted) + r'(?![\w])', re.I)
             if not pattern.search(text):
                 return False
+            if str(page.url) == 'about:blank':
+                page.goto('https://www.sellersprite.com/v2/export-log', wait_until='domcontentloaded', timeout=15000)
             displayed = page.inner_text('body', timeout=5000).casefold()
             if not pattern.search(displayed):
                 return False
@@ -170,7 +172,22 @@ def _log_verified_account(browser, account: str) -> None:
     logging.getLogger('pipeline').info('卖家精灵身份核验通过: 账号=%s；%s', name, where)
 
 
-def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False) -> None:
+def _check_login_challenge(page, *, include_code=True):
+    from core.errors import WaitingForHuman
+    try:
+        selectors = ['iframe[src*="hcaptcha.com"]', 'iframe[src*="recaptcha"][src*="bframe"]',
+                     'input[name="captcha"]']
+        if include_code:
+            selectors.append('input[placeholder*="验证码"]')
+        challenge = page.locator(', '.join(s + ':visible' for s in selectors)).first
+        visible = challenge.is_visible() is True
+    except Exception:
+        visible = False
+    if visible:
+        raise WaitingForHuman("卖家精灵登录页要求人工验证", hint="请在对应账号的工作台浏览器完成验证后续跑")
+
+
+def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False):
     """Replace the SellerSprite session in the leased profile, then log in explicitly.
 
     A generic 'logged in' signal cannot identify an existing account.  Discard only
@@ -178,6 +195,7 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False) 
     requested credentials. Other sites and the profile itself are left intact.
     """
     from core import BrowserError
+    from core.errors import WaitingForHuman
     from core.browser import BrowserAutomation
 
     account = str(acct.get('account') or '').strip()
@@ -197,6 +215,7 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False) 
     if not password:
         raise BrowserError('卖家精灵密码未配置，无法自动切换账号')
     BrowserAutomation.reset_login_verified(browser.profile_dir)
+    phase = '打开登录页'
     try:
         page.context.clear_cookies(domain=re.compile(r'(^|\.)sellersprite\.com$', re.I))
         try:
@@ -211,13 +230,57 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False) 
                 pass
             page = browser.new_page()
             browser.goto(page, 'https://www.sellersprite.com/w/user/login')
-        page.wait_for_selector('input[name=email]', state='attached', timeout=15000)
-        fields = ('input[name=email]', 'input[name=account]', 'input[name=username]',
-                  'input[placeholder*=账号]', 'input[placeholder*=邮箱]')
-        if browser._first_visible(page, fields) is None:
-            browser._switch_to_password_tab(page)
-        if browser._first_visible(page, fields) is None:
-            raise BrowserError('未能确认旧会话已退出，停止切换以防使用错误账号')
+        phase = '识别登录表单'
+        _check_login_challenge(page, include_code=False)
+        fields = getattr(
+            BrowserAutomation,
+            'SS_ACCOUNT_FIELDS',
+            ('input[name=email]', 'input[name=account]', 'input[name=username]',
+             'input[placeholder*=邮箱]', 'input[placeholder*=账号]', 'input[placeholder*=帐号]',
+             'input[placeholder*=Email]', 'input[placeholder*=email]'),
+        )
+        pw_fields = getattr(
+            BrowserAutomation,
+            'SS_PASSWORD_FIELDS',
+            ('input[type=password]', 'input[name=password]',
+             'input[placeholder*=密码]', 'input[placeholder*=password]'),
+        )
+
+        def password_form_visible(cur_page):
+            return (browser._first_visible(cur_page, fields) is not None
+                    and browser._first_visible(cur_page, pw_fields) is not None)
+
+        def ensure_password_form(cur_page):
+            if password_form_visible(cur_page):
+                return True, False
+            ready = [s + ':visible' for s in fields] + [
+                '[role=tab]:visible', ':text("密码登录"):visible', ':text("账号登录"):visible',
+                ':text("邮箱登录"):visible', ':text("Password Login"):visible', ':text("Sign in with password"):visible']
+            wait_failed = False
+            try:
+                cur_page.wait_for_selector(', '.join(ready), state='visible', timeout=15000)
+            except Exception:
+                wait_failed = True
+            if not password_form_visible(cur_page):
+                browser._switch_to_password_tab(cur_page)
+            return password_form_visible(cur_page), wait_failed
+
+        ready_ok, wait_failed = ensure_password_form(page)
+        if not ready_ok:
+            _check_login_challenge(page)
+            if wait_failed:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+                page = browser.new_page()
+                browser.goto(page, 'https://www.sellersprite.com/w/user/login')
+                _check_login_challenge(page, include_code=False)
+                ready_ok, _ = ensure_password_form(page)
+        if not ready_ok:
+            _check_login_challenge(page)
+            raise BrowserError('登录页未显示完整账号密码表单，无法确认旧会话已退出，请检查登录方式')
+        phase = '提交登录表单'
         # Do not navigate away while the asynchronous login is still completing.
         # login_sellersprite/check_sellersprite_login may navigate immediately and
         # interrupt the request, or treat an inconclusive page as logged in.
@@ -229,6 +292,7 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False) 
             if attempt < 2:
                 page.wait_for_timeout(1000)
         if not submitted:
+            _check_login_challenge(page)
             # The platform may finish an asynchronous login while the form
             # disappears, making _fill_sellersprite_form report False.
             if _server_identity_verified(page, account, True) is True:
@@ -237,10 +301,12 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False) 
                 _log_verified_account(browser, account)
                 return page
             raise BrowserError('无法提交卖家精灵登录表单，请检查登录页或验证码')
+        phase = '核验登录后账号'
         deadline = time.monotonic() + 60
         probe_after = time.monotonic() + 8
         probed = False
         while time.monotonic() < deadline:
+            _check_login_challenge(page)
             if _server_identity_verified(page, account, True):
                 _remember_session(browser, page, account)
                 BrowserAutomation.mark_login_verified(browser.profile_dir)
@@ -296,10 +362,11 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False) 
                     raise BrowserError('登录跳转页面卡住，重新打开后仍无法确认账号，请检查网络和页面')
             page.wait_for_timeout(500)
         raise BrowserError('自动登录后未检测到明确的已登录标识，已停止以避免误用账号')
-    except BrowserError:
+    except (BrowserError, WaitingForHuman):
         raise
     except Exception as exc:
-        raise BrowserError(f'卖家精灵账号切换失败：{type(exc).__name__}；请检查登录页或验证码') from exc
+        _check_login_challenge(page)
+        raise BrowserError(f'卖家精灵账号切换失败（{phase}）：{type(exc).__name__}') from exc
 
 
 def parse_quota(text: str) -> int | None:

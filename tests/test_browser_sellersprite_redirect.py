@@ -181,3 +181,73 @@ def test_force_relogin_clears_stale_cookies_even_when_precheck_would_be_none(mon
     page.context.clear_cookies.assert_called_once()
     browser._fill_sellersprite_form.assert_called_once_with(page, "alice@example.com", "secret")
 
+
+def test_server_identity_verified_navigates_from_about_blank_for_subaccount(tmp_path, monkeypatch):
+    import base64
+    import json
+    import time
+    from unittest.mock import MagicMock
+    from steps import _ss_accounts as accounts
+
+    def _encode(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+    token = "header." + _encode({"em": "parent@example.com", "exp": int(time.time()) + 600}) + ".signature"
+    info = _encode({"account": "Boen07", "nickname": "Boen07"})
+    browser = MagicMock(profile_dir=str(tmp_path), cdp_url="http://127.0.0.1:9227")
+    page = MagicMock()
+    page.url = "about:blank"
+    page.context.cookies.return_value = [
+        {"name": "Sprite-X-Token", "value": token},
+        {"name": "rank-login-user-info", "value": info},
+    ]
+    accounts._remember_session(browser, page, "Boen07")
+
+    resp = MagicMock(status=200, url="https://www.sellersprite.com/v2/export-log")
+    resp.text.return_value = "<html>退出登录 parent@example.com Boen07</html>"
+    page.context.request.get.return_value = resp
+
+    def fake_goto(url, **_kw):
+        page.url = url
+
+    page.goto.side_effect = fake_goto
+    page.inner_text.side_effect = lambda *_a, **_kw: "Boen07 退出登录" if page.url != "about:blank" else ""
+    monkeypatch.setattr(BrowserAutomation, "mark_login_verified", lambda _: None)
+
+    out = accounts.login_as_account(browser, page, {"account": "Boen07", "password": "secret"})
+    assert out is page
+    page.goto.assert_called_once_with(
+        "https://www.sellersprite.com/v2/export-log", wait_until="domcontentloaded", timeout=15000
+    )
+    page.context.clear_cookies.assert_not_called()
+
+
+def test_login_as_account_recovers_from_wait_for_selector_timeout_on_fresh_tab(monkeypatch):
+    from unittest.mock import MagicMock
+    from steps import _ss_accounts as accounts
+
+    browser = MagicMock(profile_dir="profile", cdp_url="http://127.0.0.1:9227")
+    page = MagicMock()
+    page.url = "https://www.sellersprite.com/w/user/login"
+    page.locator.return_value.first.is_visible.return_value = False
+    page.wait_for_selector.side_effect = TimeoutError("Timeout 15000ms exceeded")
+
+    replacement = MagicMock()
+    replacement.url = "https://www.sellersprite.com/w/user/login"
+    replacement.locator.return_value.first.is_visible.return_value = False
+    browser.new_page.return_value = replacement
+    browser._first_visible.side_effect = lambda p, _sels: object() if p is replacement else None
+    browser._fill_sellersprite_form.return_value = True
+
+    monkeypatch.setattr(BrowserAutomation, "reset_login_verified", lambda _: None)
+    monkeypatch.setattr(BrowserAutomation, "mark_login_verified", lambda _: None)
+    monkeypatch.setattr(accounts, "_remember_session", lambda *a: None)
+    checked = iter([False, True])
+    monkeypatch.setattr(accounts, "_server_identity_verified", lambda *a: next(checked))
+
+    out = accounts.login_as_account(browser, page, {"account": "Boen07", "password": "secret"})
+    assert out is replacement
+    page.close.assert_called_once()
+    browser._fill_sellersprite_form.assert_called_once_with(replacement, "Boen07", "secret")
+
+
