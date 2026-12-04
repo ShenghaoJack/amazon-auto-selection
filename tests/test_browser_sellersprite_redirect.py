@@ -2,6 +2,7 @@
 """Tests for SellerSprite ERR_TOO_MANY_REDIRECTS self-healing in BrowserAutomation."""
 from __future__ import annotations
 
+import re
 import pytest
 
 from core.browser import BrowserAutomation
@@ -9,13 +10,16 @@ from core.config import Config
 
 
 class _FakeContext:
-    def __init__(self, *, support_domain_kwarg: bool = True):
+    def __init__(self, *, support_domain_kwarg: bool = True, ignore_regex_clear: bool = False):
         self.support_domain_kwarg = support_domain_kwarg
+        self.ignore_regex_clear = ignore_regex_clear
         self._cookies = [
             {"name": "ss_sid", "value": "stale", "domain": ".sellersprite.com", "path": "/"},
+            {"name": "Sprite-X-Token", "value": "bad", "domain": "www.sellersprite.com", "path": "/"},
             {"name": "session-id", "value": "ok", "domain": ".amazon.com", "path": "/"},
+            {"name": "other", "value": "keep", "domain": "fakesellersprite.com", "path": "/"},
         ]
-        self.cleared_domains: list[str] = []
+        self.cleared_domains: list = []
 
     def cookies(self):
         return list(self._cookies)
@@ -24,9 +28,14 @@ class _FakeContext:
         if "domain" in kwargs:
             if not self.support_domain_kwarg:
                 raise TypeError("clear_cookies() got an unexpected keyword argument 'domain'")
-            dom = kwargs["domain"].lower()
+            dom = kwargs["domain"]
             self.cleared_domains.append(dom)
-            self._cookies = [c for c in self._cookies if dom not in c["domain"].lower()]
+            if isinstance(dom, re.Pattern):
+                if not self.ignore_regex_clear:
+                    self._cookies = [c for c in self._cookies if not dom.search(c["domain"])]
+            else:
+                # Match real Playwright semantics: plain str matches exact domain only!
+                self._cookies = [c for c in self._cookies if c["domain"].lower() != str(dom).lower()]
         else:
             self._cookies = []
 
@@ -70,9 +79,9 @@ def test_check_sellersprite_login_clears_ss_cookies_on_redirect_loop(tmp_path, m
     monkeypatch.setattr(br, "goto", fake_goto)
 
     assert br.check_sellersprite_login(page) is False
-    assert ctx.cleared_domains == ["sellersprite.com"]
-    # Amazon cookie must remain untouched
-    assert [c["domain"] for c in ctx.cookies()] == [".amazon.com"]
+    assert len(ctx.cleared_domains) == 1 and isinstance(ctx.cleared_domains[0], re.Pattern)
+    # Amazon and unrelated lookalike cookies must remain untouched; .sellersprite.com & www.sellersprite.com cleared
+    assert [c["domain"] for c in ctx.cookies()] == [".amazon.com", "fakesellersprite.com"]
 
 
 def test_clear_sellersprite_cookies_fallback_preserves_amazon(tmp_path, monkeypatch):
@@ -86,7 +95,16 @@ def test_clear_sellersprite_cookies_fallback_preserves_amazon(tmp_path, monkeypa
     monkeypatch.setattr(br, "goto", fake_goto)
 
     assert br.check_sellersprite_login(page) is False
-    assert [c["domain"] for c in ctx.cookies()] == [".amazon.com"]
+    assert [c["domain"] for c in ctx.cookies()] == [".amazon.com", "fakesellersprite.com"]
+
+
+def test_clear_sellersprite_cookies_falls_back_if_domain_clear_leaves_residual(tmp_path):
+    br = _make_browser(tmp_path)
+    ctx = _FakeContext(support_domain_kwarg=True, ignore_regex_clear=True)
+    page = _FakePage(ctx)
+
+    br._clear_sellersprite_cookies(page)
+    assert [c["domain"] for c in ctx.cookies()] == [".amazon.com", "fakesellersprite.com"]
 
 
 def test_login_sellersprite_retries_after_redirect_loop(tmp_path, monkeypatch):
@@ -104,7 +122,8 @@ def test_login_sellersprite_retries_after_redirect_loop(tmp_path, monkeypatch):
 
     assert br.login_sellersprite(page, "a@b.com", "pw") is True
     assert len(calls) == 2
-    assert ctx.cleared_domains == ["sellersprite.com"]
+    assert len(ctx.cleared_domains) == 1 and isinstance(ctx.cleared_domains[0], re.Pattern)
+    assert [c["domain"] for c in ctx.cookies()] == [".amazon.com", "fakesellersprite.com"]
 
 
 def test_check_sellersprite_login_re_raises_other_errors(tmp_path, monkeypatch):
@@ -168,7 +187,7 @@ def test_force_relogin_clears_stale_cookies_even_when_precheck_would_be_none(mon
     monkeypatch.setattr(accounts, "_remember_session", lambda *a: None)
     calls = []
 
-    def fake_verify(*_a):
+    def fake_verify(*_a, **_kw):
         calls.append("checked")
         return True
 
@@ -243,11 +262,108 @@ def test_login_as_account_recovers_from_wait_for_selector_timeout_on_fresh_tab(m
     monkeypatch.setattr(BrowserAutomation, "mark_login_verified", lambda _: None)
     monkeypatch.setattr(accounts, "_remember_session", lambda *a: None)
     checked = iter([False, True])
-    monkeypatch.setattr(accounts, "_server_identity_verified", lambda *a: next(checked))
+    monkeypatch.setattr(accounts, "_server_identity_verified", lambda *a, **kw: next(checked))
 
     out = accounts.login_as_account(browser, page, {"account": "Boen07", "password": "secret"})
     assert out is replacement
     page.close.assert_called_once()
     browser._fill_sellersprite_form.assert_called_once_with(replacement, "Boen07", "secret")
+
+
+def test_manual_login_wait_recovers_from_sellersprite_redirect_loop(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+    from steps.step00_bestsellers import Step00Bestsellers
+
+    br = _make_browser(tmp_path)
+    fake_ctx = _FakeContext(support_domain_kwarg=True)
+    page = _FakePage(fake_ctx)
+    page.close = MagicMock()
+    calls = []
+
+    def fake_goto(_page, url, **_kw):
+        calls.append(url)
+        if len(calls) == 1:
+            raise RuntimeError(f"Page.goto: net::ERR_TOO_MANY_REDIRECTS at {url}")
+
+    monkeypatch.setattr(br, "goto", fake_goto)
+    monkeypatch.setattr(br, "new_page", lambda: page)
+    monkeypatch.setattr(br, "check_sellersprite_login", lambda _p, navigate=False: True)
+
+    @contextmanager
+    def fake_browser(_site, headed=True):
+        yield br
+
+    step_ctx = MagicMock()
+    step_ctx.browser.side_effect = fake_browser
+    step_ctx.config = Config({"CAT": "TestCat"})
+
+    step = Step00Bestsellers()
+    monkeypatch.setattr("steps.step00_bestsellers.time.sleep", lambda _s: None)
+    assert step._manual_login_wait(step_ctx, "sellersprite", timeout=10) is True
+    assert len(calls) == 2
+    assert [c["domain"] for c in fake_ctx.cookies()] == [".amazon.com", "fakesellersprite.com"]
+
+
+def test_check_login_challenge_detects_slider_captcha():
+    from unittest.mock import MagicMock
+    from core.errors import WaitingForHuman
+    from steps import _ss_accounts as accounts
+
+    page = MagicMock()
+    page.locator.return_value.first.is_visible.return_value = True
+    with pytest.raises(WaitingForHuman, match="人工验证"):
+        accounts._check_login_challenge(page)
+    selector_arg = page.locator.call_args[0][0]
+    assert "#nc_1_n1z:visible" in selector_arg
+    assert ".geetest_panel:visible" in selector_arg
+
+
+def test_phone_account_verified_on_fresh_login_and_bound_reuse_without_plaintext_phone(tmp_path, monkeypatch):
+    import base64
+    import json
+    import time
+    from unittest.mock import MagicMock
+    from steps import _ss_accounts as accounts
+
+    def _encode(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+    token = "header." + _encode({"em": "bound@example.com", "exp": int(time.time()) + 600}) + ".signature"
+    info_masked = _encode({"account": "157****7519", "phone": "157****7519", "nickname": "卖家A"})
+    browser = MagicMock(profile_dir=str(tmp_path), cdp_url="http://127.0.0.1:9225")
+    page = MagicMock()
+    page.url = "https://www.sellersprite.com/v2/welcome"
+    page.context.cookies.return_value = [
+        {"name": "Sprite-X-Token", "value": token},
+        {"name": "rank-login-user-info", "value": info_masked},
+    ]
+
+    # /v2/export-log does NOT print raw 11-digit phone 15737937519 (masked or email only)
+    resp = MagicMock(status=200, url="https://www.sellersprite.com/v2/export-log")
+    resp.text.return_value = "<html>退出登录 bound@example.com 157****7519</html>"
+    page.context.request.get.return_value = resp
+    page.inner_text.return_value = "欢迎 卖家A 退出登录"
+
+    # 1) Unbound session must NOT trust phone without fresh login
+    assert accounts._server_identity_verified(page, "15737937519", allow_bound_alias=False) is False
+
+    # 2) Fresh login after clearing cookies + submitting form succeeds and binds session
+    assert accounts._server_identity_verified(page, "15737937519", allow_bound_alias=True, fresh_login=True) is True
+    accounts._remember_session(browser, page, "15737937519")
+
+    # 3) Subsequent login_as_account reuses bound session directly without clearing cookies
+    monkeypatch.setattr(BrowserAutomation, "mark_login_verified", lambda _: None)
+    out = accounts.login_as_account(browser, page, {"account": "15737937519", "password": "secret"})
+    assert out is page
+    page.context.clear_cookies.assert_not_called()
+
+    # 4) Different phone in user-info cookie is rejected
+    info_other = _encode({"phone": "138****9999"})
+    page.context.cookies.return_value = [
+        {"name": "Sprite-X-Token", "value": token},
+        {"name": "rank-login-user-info", "value": info_other},
+    ]
+    assert accounts._server_identity_verified(page, "15737937519", allow_bound_alias=True, fresh_login=True) is False
 
 

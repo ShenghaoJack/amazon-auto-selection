@@ -88,15 +88,44 @@ def _remember_session(browser, page, account: str) -> None:
         return
 
 
-def _server_identity_verified(page, account: str, allow_bound_alias: bool = False) -> bool | None:
+def _is_phone_account(account: str) -> bool:
+    """判断账号是否为中国大陆 11 位手机号（如 15737937519）。"""
+    return bool(re.fullmatch(r'1\d{10}', str(account or '').strip()))
+
+
+def _phone_matches(wanted_phone: str, candidate: str) -> bool:
+    """支持明文手机号或卖家精灵常见脱敏格式（如 157****7519 / 157***7519）。"""
+    w = str(wanted_phone or '').strip()
+    c = str(candidate or '').strip()
+    if not w or not c:
+        return False
+    if w == c:
+        return True
+    if _is_phone_account(w):
+        return bool(re.fullmatch(re.escape(w[:3]) + r'\*{2,6}' + re.escape(w[-4:]), c))
+    return False
+
+
+def _server_identity_verified(
+    page,
+    account: str,
+    allow_bound_alias: bool = False,
+    *,
+    fresh_login: bool = False,
+) -> bool | None:
     """Match the account to the current token and a server-authenticated page.
 
     Cookie values are never logged or persisted. A decoded token alone is not
     accepted: the platform must also return its authenticated export page with
-    that full email and a logout marker, without redirecting to login.
+    a logout marker, without redirecting to login.
+    - 邮箱账号：要求 token `em` 与账号一致且出现在已认证页面；
+    - 手机号账号（如 15737937519）：平台出于隐私通常在页面脱敏为 157****7519 或仅显示
+      绑定邮箱/昵称；在显式清 Cookie 刚登录（fresh_login=True）或已绑定同一 token_hash
+      （allow_bound_alias=True）时，以服务器已认证会话 + 无账号冲突为准，不再要求页面明文印出 11 位手机号。
     """
     try:
         wanted = str(account or '').strip().casefold()
+        is_phone = _is_phone_account(wanted)
         cookies = {c['name']: unquote(c['value']) for c in page.context.cookies('https://www.sellersprite.com')}
         token = cookies.get('Sprite-X-Token', '')
         parts = token.split('.')
@@ -104,17 +133,32 @@ def _server_identity_verified(page, account: str, allow_bound_alias: bool = Fals
             return False
         payload = json.loads(base64.urlsafe_b64decode(parts[1] + '=' * (-len(parts[1]) % 4)).decode('utf-8'))
         email = str(payload.get('em') or '').strip().casefold()
-        if not email or float(payload.get('exp') or 0) <= time.time():
+        if float(payload.get('exp') or 0) <= time.time():
             return False
-        is_alias = wanted != email
+        if not email and not is_phone:
+            return False
+        is_alias = (wanted != email)
         if is_alias:
-            if not allow_bound_alias:
+            if not (allow_bound_alias or fresh_login):
                 return False
-            info_raw = cookies.get('rank-login-user-info', '')
-            info = json.loads(base64.urlsafe_b64decode(info_raw + '=' * (-len(info_raw) % 4)).decode('utf-8'))
-            aliases = {str(info.get(k) or '').strip().casefold() for k in ('account', 'nickname')}
-            if '@' in wanted or not wanted or wanted not in aliases:
-                return False
+            if not is_phone and not fresh_login:
+                info_raw = cookies.get('rank-login-user-info', '')
+                info = json.loads(base64.urlsafe_b64decode(info_raw + '=' * (-len(info_raw) % 4)).decode('utf-8'))
+                aliases = {str(info.get(k) or '').strip().casefold() for k in ('account', 'nickname')}
+                if '@' in wanted or not wanted or wanted not in aliases:
+                    return False
+            elif is_phone:
+                # 若 rank-login-user-info 存在且含明确手机号字段，确认不与其他手机号冲突
+                info_raw = cookies.get('rank-login-user-info', '')
+                if info_raw:
+                    try:
+                        info = json.loads(base64.urlsafe_b64decode(info_raw + '=' * (-len(info_raw) % 4)).decode('utf-8'))
+                        for k in ('phone', 'mobile', 'tel'):
+                            val = str(info.get(k) or '').strip()
+                            if val and re.search(r'\d', val) and not _phone_matches(wanted, val):
+                                return False
+                    except Exception:
+                        pass
     except Exception:
         return None
     response = None
@@ -140,9 +184,9 @@ def _server_identity_verified(page, account: str, allow_bound_alias: bool = Fals
             if any(g in text for g in ('未登录', '立即登录', '账号登录', '扫码登录', 'sign in', 'log in')):
                 return False
             return None
-        if email not in text:
+        if email and email not in text:
             return None
-        if is_alias:
+        if is_alias and not is_phone and not fresh_login:
             # A child account may have its parent's email in the token. Require
             # the exact configured alias on both the authenticated response and
             # the displayed page, in addition to the user-info cookie match.
@@ -175,8 +219,15 @@ def _log_verified_account(browser, account: str) -> None:
 def _check_login_challenge(page, *, include_code=True):
     from core.errors import WaitingForHuman
     try:
-        selectors = ['iframe[src*="hcaptcha.com"]', 'iframe[src*="recaptcha"][src*="bframe"]',
-                     'input[name="captcha"]']
+        selectors = [
+            'iframe[src*="hcaptcha.com"]',
+            'iframe[src*="recaptcha"][src*="bframe"]',
+            'input[name="captcha"]',
+            '#nc_1_n1z',
+            '.nc_wrapper',
+            '.geetest_popup_box',
+            '.geetest_panel',
+        ]
         if include_code:
             selectors.append('input[placeholder*="验证码"]')
         challenge = page.locator(', '.join(s + ':visible' for s in selectors)).first
@@ -185,6 +236,36 @@ def _check_login_challenge(page, *, include_code=True):
         visible = False
     if visible:
         raise WaitingForHuman("卖家精灵登录页要求人工验证", hint="请在对应账号的工作台浏览器完成验证后续跑")
+
+
+def _log_login_diag(page, account: str, phase: str) -> None:
+    """记录非敏感的登录失败诊断信息（URL、是否存在 token、可见错误提示），绝不记录密码或 Cookie 明文。"""
+    import logging
+    try:
+        parsed = urlparse(str(getattr(page, 'url', '') or ''))
+        safe_url = f'{parsed.scheme}://{parsed.netloc}{parsed.path}' if parsed.netloc else str(getattr(page, 'url', '') or '')[:120]
+    except Exception:
+        safe_url = '?'
+    has_token = False
+    try:
+        cookies = page.context.cookies('https://www.sellersprite.com') or []
+        has_token = any(c.get('name') == 'Sprite-X-Token' and c.get('value') for c in cookies)
+    except Exception:
+        pass
+    err_hint = ''
+    try:
+        err_loc = page.locator(
+            '.el-message--error:visible, .el-form-item__error:visible, .error-msg:visible, .alert-danger:visible'
+        ).first
+        if err_loc.count() > 0:
+            err_hint = re.sub(r'\s+', ' ', str(err_loc.inner_text(timeout=1500) or '')).strip()[:120]
+    except Exception:
+        pass
+    safe_acc = re.sub(r'[\r\n\t]+', ' ', str(account or '').strip())[:80]
+    logging.getLogger('pipeline').warning(
+        '卖家精灵登录核验未通过诊断: phase=%s account=%s url=%s has_token=%s err=%r',
+        phase, safe_acc, safe_url, has_token, err_hint,
+    )
 
 
 def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False):
@@ -295,7 +376,7 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False):
             _check_login_challenge(page)
             # The platform may finish an asynchronous login while the form
             # disappears, making _fill_sellersprite_form report False.
-            if _server_identity_verified(page, account, True) is True:
+            if _server_identity_verified(page, account, True, fresh_login=True) is True:
                 _remember_session(browser, page, account)
                 BrowserAutomation.mark_login_verified(browser.profile_dir)
                 _log_verified_account(browser, account)
@@ -307,7 +388,7 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False):
         probed = False
         while time.monotonic() < deadline:
             _check_login_challenge(page)
-            if _server_identity_verified(page, account, True):
+            if _server_identity_verified(page, account, True, fresh_login=True):
                 _remember_session(browser, page, account)
                 BrowserAutomation.mark_login_verified(browser.profile_dir)
                 _log_verified_account(browser, account)
@@ -322,7 +403,7 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False):
                 return page
             try:
                 body = page.inner_text('body', timeout=2000) or ''
-                if _authenticated_sellersprite_body(body) and _server_identity_verified(page, account, True):
+                if _authenticated_sellersprite_body(body) and _server_identity_verified(page, account, True, fresh_login=True):
                     _remember_session(browser, page, account)
                     BrowserAutomation.mark_login_verified(browser.profile_dir)
                     _log_verified_account(browser, account)
@@ -344,7 +425,7 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False):
                     probe = browser.new_page()
                     browser.goto(probe, 'https://www.sellersprite.com/v2/welcome', timeout=25000)
                     if (_authenticated_sellersprite_body(probe.inner_text('body', timeout=3000) or '')
-                            and _server_identity_verified(probe, account, True)):
+                            and _server_identity_verified(probe, account, True, fresh_login=True)):
                         _remember_session(browser, probe, account)
                         BrowserAutomation.mark_login_verified(browser.profile_dir)
                         _log_verified_account(browser, account)
@@ -361,11 +442,13 @@ def login_as_account(browser, page, acct: dict, *, force_relogin: bool = False):
                 if page.is_closed():
                     raise BrowserError('登录跳转页面卡住，重新打开后仍无法确认账号，请检查网络和页面')
             page.wait_for_timeout(500)
+        _log_login_diag(page, account, phase)
         raise BrowserError('自动登录后未检测到明确的已登录标识，已停止以避免误用账号')
     except (BrowserError, WaitingForHuman):
         raise
     except Exception as exc:
         _check_login_challenge(page)
+        _log_login_diag(page, account, phase)
         raise BrowserError(f'卖家精灵账号切换失败（{phase}）：{type(exc).__name__}') from exc
 
 

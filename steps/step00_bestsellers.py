@@ -819,7 +819,14 @@ class Step00Bestsellers(BaseStep):
         with ctx.browser("sellersprite") as browser:
             page = browser.new_page()
             try:
-                return bool(browser.login_sellersprite(page, account, password))
+                ok = bool(browser.login_sellersprite(page, account, password))
+                if ok and account:
+                    try:
+                        from steps._ss_accounts import _remember_session
+                        _remember_session(browser, page, account)
+                    except Exception:
+                        pass
+                return ok
             except Exception as exc:
                 self.log(ctx, f"卖家精灵自动登录异常: {exc}")
                 return False
@@ -838,7 +845,14 @@ class Step00Bestsellers(BaseStep):
                 if site == "amazon":
                     browser.goto(page, f"https://{ctx.config.market}/ap/signin")
                 else:
-                    browser.goto(page, "https://www.sellersprite.com/w/user/login")
+                    try:
+                        browser.goto(page, "https://www.sellersprite.com/w/user/login")
+                    except Exception as exc:
+                        if browser._is_too_many_redirects(exc):
+                            browser._clear_sellersprite_cookies(page)
+                            browser.goto(page, "https://www.sellersprite.com/w/user/login")
+                        else:
+                            raise
                 self.log(ctx, f"请在浏览器窗口完成 {site} 登录, 等待最多 {timeout} 秒")
                 while time.monotonic() < deadline:
                     time.sleep(3)

@@ -384,6 +384,10 @@ class Step12CompetitorSubmit(BaseStep):
         """读取导出前的任务名，作为识别本次新任务的基线。"""
         b.goto(page, self.EXPORT_LOG_URL, timeout=60000)
         b.wait_selector(page, "table", timeout=30000)
+        try:
+            page.wait_for_selector("table tbody tr td", timeout=5000)
+        except Exception:
+            pass
         names = set()
         for tr in page.locator("table tbody tr, table tr").all():
             cells = [c.inner_text().strip() for c in tr.locator("td").all()]
@@ -418,6 +422,10 @@ class Step12CompetitorSubmit(BaseStep):
             try:
                 b.goto(page, self.EXPORT_LOG_URL, timeout=60000)
                 b.wait_selector(page, "table", timeout=30000)
+                try:
+                    page.wait_for_selector("table tbody tr td", timeout=5000)
+                except Exception:
+                    pass
                 trs = page.locator("table tbody tr, table tr").all()
                 matched: list[tuple[str, str, str]] = []
                 for tr in trs:
@@ -824,6 +832,14 @@ class Step12CompetitorSubmit(BaseStep):
         raise StepFailedError("未找到符合条件的导出按钮")
 
     def _handle_export_dialog(self, ctx: StepContext, page, first_group: bool) -> None:
+        try:
+            dlg = page.locator(".el-dialog:visible, .el-message-box:visible").first
+            if dlg.count() > 0:
+                dlg_text = re.sub(r"\s+", " ", str(dlg.inner_text(timeout=2000) or "")).strip()
+                if dlg_text:
+                    self.log(ctx, f"导出弹窗内容: {dlg_text[:160]}")
+        except Exception:
+            pass
         primary = "前往查看" if first_group else "等会儿看"
         for text in (primary, "等会儿看", "稍后查看", "关闭", "知道了", "确定"):
             try:

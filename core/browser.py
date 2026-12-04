@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -1139,23 +1140,36 @@ class BrowserAutomation:
             return False
 
     def _clear_sellersprite_cookies(self, page) -> None:
-        """清除 sellersprite.com 域下失效/损坏的 Cookie，避免 /w/user/login 陷入 302 死循环。
+        """清除 sellersprite.com 及其全部子域下失效/损坏的 Cookie，避免 /w/user/login 陷入 302 死循环。
 
-        注意：只清理 sellersprite 域 Cookie，绝不动 Amazon 等其他站点会话。
+        注意：
+        - Playwright `clear_cookies(domain="sellersprite.com")` 纯字符串只精确匹配该域名，
+          不会清除 `.sellersprite.com` 与 `www.sellersprite.com`；必须传正则 `re.compile(...)`。
+        - 清理后二次校验 `ctx.cookies()`，若仍有残留则走过滤回写兜底，绝不动 Amazon 等其他站点会话。
         """
         ctx = getattr(page, "context", None)
         if ctx is None:
             return
+        ss_dom_re = re.compile(r"(^|\.)sellersprite\.com$", re.I)
+
+        def _is_ss_cookie(cookie: dict) -> bool:
+            return bool(ss_dom_re.search(str(cookie.get("domain") or "").strip()))
+
         try:
-            ctx.clear_cookies(domain="sellersprite.com")
-            return
+            ctx.clear_cookies(domain=ss_dom_re)
+            try:
+                remaining = ctx.cookies() or []
+                if not any(_is_ss_cookie(c) for c in remaining):
+                    return
+            except Exception:
+                return
         except TypeError:
             pass
         except Exception:
             pass
         try:
             all_cookies = ctx.cookies() or []
-            keep = [c for c in all_cookies if "sellersprite.com" not in str(c.get("domain") or "").lower()]
+            keep = [c for c in all_cookies if not _is_ss_cookie(c)]
             ctx.clear_cookies()
             if keep:
                 ctx.add_cookies(keep)

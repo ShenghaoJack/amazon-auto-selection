@@ -506,13 +506,13 @@ class PipelineRunner:
                     return 2
                 code = self._run_one(step)
                 if num in (0, 13):
+                    self._release_ss_workflow()
                     if not self.config.dry_run:
                         try:
                             from core.ss_auto_close import request_close
                             request_close(str(self.config.get('SS_CDP_URL', '') or ''), self.log.info)
                         except Exception as exc:
                             self.log.warning('步骤%02d结束，关闭浏览器时发生异常（不影响产物）: %s', num, type(exc).__name__)
-                    self._release_ss_workflow()
                 if code == 3:
                     # ★ 等待人工确认（方案 A 的两个停点）：不是失败，正常"暂停"。
                     #   退出码 3 与 2（失败）区分，供页面/脚本判断"该去确认了"。
@@ -528,13 +528,14 @@ class PipelineRunner:
             self._log_run_summary("被中断(Ctrl+C), 中断步骤已标记 INTERRUPTED")
             raise
         finally:
-            if getattr(self, '_ss_workflow_usage', None) is not None and not self.config.dry_run:
+            had_ss_usage = getattr(self, '_ss_workflow_usage', None) is not None
+            self._release_ss_workflow()
+            if had_ss_usage and not self.config.dry_run:
                 try:
                     from core.ss_auto_close import request_close
                     request_close(str(self.config.get('SS_CDP_URL', '') or ''), self.log.info)
                 except Exception as exc:
                     self.log.warning('流程结束，关闭卖家精灵浏览器时发生异常（不影响产物）: %s', type(exc).__name__)
-            self._release_ss_workflow()
         self._log_run_summary("全部步骤完成")
         # 耗时口径(2026-09-15 统一为"累计执行时长") : 必须与 webui 看板一致, 否则
         # "中断→续跑→再中断→再续跑"分多段跑完时, 只报本进程段会严重少报
@@ -985,13 +986,13 @@ class PipelineRunner:
         try:
             return self._run_single_impl(num)
         finally:
+            self._release_ss_workflow()
             if not self.config.dry_run:
                 try:
                     from core.ss_auto_close import request_close
                     request_close(str(self.config.get('SS_CDP_URL', '') or ''), self.log.info)
                 except Exception as exc:
                     self.log.warning('步骤%02d结束，关闭浏览器时发生异常（不影响产物）: %s', num, type(exc).__name__)
-            self._release_ss_workflow()
 
     def _run_single_impl(self, num: int) -> int:
         """单独运行某个步骤(独立审查入口)。"""
