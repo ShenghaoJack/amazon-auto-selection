@@ -117,6 +117,21 @@ def test_history_resume_exports_newly_added_asin_and_fails_loudly_on_error(tmp_p
         live.fetch_live_monthly_ss_records(ctx, ["C_OLD", "C1", "C_NEW"], [MONTH], tmp_path, fresh=False)
 
 
+def test_history_batch_size_defaults_to_1000_matching_step12(tmp_path, ctx, seller):
+    # <= 1000 个 ASIN 只提交 1 批（消耗 1 次导出配额）
+    asins_1000 = [f"B0{i:08d}" for i in range(1000)]
+    live.fetch_live_monthly_ss_records(ctx, asins_1000, [MONTH], tmp_path / "b1000", fresh=True)
+    assert seller._submit_group_real.call_count == 1
+    assert len(seller._submit_group_real.call_args_list[0].args[4]) == 1000
+
+    # 1001 个 ASIN 自动拆成 2 批（1000 + 1）
+    seller._submit_group_real.reset_mock()
+    asins_1001 = [f"B0{i:08d}" for i in range(1001)]
+    live.fetch_live_monthly_ss_records(ctx, asins_1001, [MONTH], tmp_path / "b1001", fresh=True)
+    assert seller._submit_group_real.call_count == 2
+    assert [len(c.args[4]) for c in seller._submit_group_real.call_args_list] == [1000, 1]
+
+
 def test_traffic_ignores_step11_month_json_and_completed_groups(tmp_path, ctx, monkeypatch):
     out = tmp_path / "expand"
     cache = out / "14_5_monthly_traffic" / f"{MONTH}.json"

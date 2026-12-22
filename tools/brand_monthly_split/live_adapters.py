@@ -867,13 +867,21 @@ def _download_and_extract_with_retry(
 
 def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                            *, log: Callable[[str], None] | None = None,
-                           batch_size: int = 500, fresh: bool = False) -> dict[str, list[dict]]:
-    """网页优先: 用「查竞品」按 ASIN 批量导出各月（对齐步骤12主/备多账号切换 + 单月异常隔离）。"""
+                           batch_size: int | None = None, fresh: bool = False) -> dict[str, list[dict]]:
+    """网页导出: 用「查竞品」按 ASIN 批量导出各月（对齐步骤12 每批上限1000 + 主/备多账号切换）。"""
     from datetime import datetime
     from core.errors import StepFailedError
     from steps._ss_accounts import QuotaExhausted, account_plan, login_as_account, wait_until_window
     from steps.step12_competitor_submit import Step12CompetitorSubmit
     from steps.step13_competitor_download import Step13CompetitorDownload
+
+    if batch_size is None:
+        raw_bs = ctx.config.get("BATCH_VARIANT", 1000) if hasattr(ctx, "config") else 1000
+        try:
+            batch_size = int(raw_bs or 1000)
+        except (TypeError, ValueError):
+            batch_size = 1000
+    batch_size = max(1, min(int(batch_size), 1000))
 
     export_dir = _download_folder(Path(out_dir) / "14_4_raw_exports", fresh)
     step12 = Step12CompetitorSubmit()
