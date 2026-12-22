@@ -99,6 +99,24 @@ def test_history_missing_variant_skips_mcp_and_does_not_reuse_old_month(tmp_path
     assert {r["asin"]: r["monthly_sales"] for r in rows} == {"C1": 87}
 
 
+def test_history_resume_exports_newly_added_asin_and_fails_loudly_on_error(tmp_path, ctx, seller):
+    from core.errors import StepFailedError
+    cache = tmp_path / "14_4_monthly_ss" / f"{MONTH}.json"
+    cache.parent.mkdir()
+    cache.write_text('[{"asin":"C_OLD","monthly_sales":12}]', encoding="utf-8")
+    # resume 模式发现 C1 不在旧缓存中 → 自动补导 C1 并与旧缓存合并
+    rows = live.fetch_live_monthly_ss_records(ctx, ["C_OLD", "C1"], [MONTH], tmp_path, fresh=False)
+    assert {r["asin"]: r["monthly_sales"] for r in rows} == {"C_OLD": 12, "C1": 87}
+    assert seller._submit_group_real.call_count == 1
+    # 再次 resume（含未查到记录的 C_MISS 在 queried_asins 中）：全量命中缓存，不重复导出
+    rows2 = live.fetch_live_monthly_ss_records(ctx, ["C_OLD", "C1"], [MONTH], tmp_path, fresh=False)
+    assert len(rows2) == 2 and seller._submit_group_real.call_count == 1
+    # 提交异常时必须显式抛错，禁止静默标 DONE
+    seller._submit_group_real.side_effect = RuntimeError("网页提交失败测试")
+    with pytest.raises(StepFailedError, match="14.4 网页导出存在失败月份"):
+        live.fetch_live_monthly_ss_records(ctx, ["C_OLD", "C1", "C_NEW"], [MONTH], tmp_path, fresh=False)
+
+
 def test_traffic_ignores_step11_month_json_and_completed_groups(tmp_path, ctx, monkeypatch):
     out = tmp_path / "expand"
     cache = out / "14_5_monthly_traffic" / f"{MONTH}.json"

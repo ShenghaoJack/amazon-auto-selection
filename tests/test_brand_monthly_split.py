@@ -1065,19 +1065,29 @@ def test_14_4_browser_month_exports_switches_backup_account_on_quota(tmp_path, m
     monkeypatch.setattr(s13_mod.Step13CompetitorDownload, "_download_real", _fake_download)
     monkeypatch.setattr(s13_mod.Step13CompetitorDownload, "_extract_zips", lambda self, _c, _d: None)
 
+    # 1) 正常主备切换：2026-08 主号完成；2026-09 主号耗尽配额后由备1完成
     out = _browser_month_exports(
         ctx,
-        {"2026-07": ["P1"], "2026-08": ["P1"], "2026-09": ["P1"]},
+        {"2026-08": ["P1"], "2026-09": ["P1"]},
         out_dir,
         log=logs.append,
     )
-    # 2026-07 单月失败隔离；2026-08 主号完成；2026-09 主号耗尽配额后由备1完成
     assert ("main", "2026-08") in submitted
     assert ("backup", "2026-09") in submitted
-    assert "2026-07" not in out
     assert out["2026-08"][0]["asin"] == "A_2026-08"
     assert out["2026-09"][0]["asin"] == "A_2026-09"
     assert any("配额耗尽" in l and "切换下一账号" in l for l in logs)
+
+    # 2) 单月异常不得静默跳过标 DONE，必须显式抛出 StepFailedError
+    import pytest
+    from core.errors import StepFailedError
+    with pytest.raises(StepFailedError, match="2026-07"):
+        _browser_month_exports(
+            ctx,
+            {"2026-07": ["P1"], "2026-08": ["P1"]},
+            out_dir,
+            log=logs.append,
+        )
 
 
 def test_14_4_excludes_14_3_excluded_and_irrelevant_historical_siblings(tmp_path):

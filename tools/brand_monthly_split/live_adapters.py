@@ -182,6 +182,10 @@ def make_step10_page_fetcher(
                 stats["http"] += 1
                 http_fail_streak = 0
                 return snap
+            # 404 为终态（页面不存在）：直接返回，不计入 HTTP 熔断，也不浪费无头/有头浏览器补抓
+            if snap.get("status_code") == 404:
+                stats["http"] += 1
+                return snap
             http_fail_streak += 1
             if http_fail_streak == 3 and log:
                 log("步骤10 HTTP 连续 3 次被挡(页面不可访问), 后续直接走浏览器兜底, 不再空等 HTTP 重试")
@@ -866,6 +870,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                            batch_size: int = 500, fresh: bool = False) -> dict[str, list[dict]]:
     """网页优先: 用「查竞品」按 ASIN 批量导出各月（对齐步骤12主/备多账号切换 + 单月异常隔离）。"""
     from datetime import datetime
+    from core.errors import StepFailedError
     from steps._ss_accounts import QuotaExhausted, account_plan, login_as_account, wait_until_window
     from steps.step12_competitor_submit import Step12CompetitorSubmit
     from steps.step13_competitor_download import Step13CompetitorDownload
@@ -883,6 +888,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
     pending_months: list[tuple[str, list[str]]] = [
         (m, list(asins)) for m, asins in need_by_month.items() if asins
     ]
+    errors: list[str] = []
     try:
         # 2026-12-08(用户定调): 14.4 要拿到**当月的全部变体 ASIN** 各一行,
         #   所以这里必须勾着"展示所有变体"(与 14.2 只导畅销变体的口径相反)。
@@ -933,11 +939,13 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                             acct_lbl = acct.get("note") or acct.get("account") or "账号"
                             if log:
                                 log(f"历史月 {month} 批次 {bi}: [{acct_lbl}] 配额耗尽({exc}) → 切换下一账号")
-                        except Exception as exc:  # noqa: BLE001 - 单月失败不拖垮其它月
+                        except Exception as exc:  # noqa: BLE001 - 记录失败月份，全部月份尝试完后统一抛错不静默丢数
                             if "[MONTH_FALLBACK_CONFIRM]" in str(exc):
                                 raise
+                            msg = f"{month}: 网页提交失败({type(exc).__name__}: {exc})"
+                            errors.append(msg)
                             if log:
-                                log(f"历史月 {month} 网页提交失败({type(exc).__name__}: {exc})，跳过该月剩余批次")
+                                log(f"历史月 {msg}，跳过该月剩余批次")
                             break
 
                     if month_tasks:
@@ -949,8 +957,10 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                             for t in month_tasks:
                                 xlsx = _find_task_xlsx(export_dir, t["task_name"])
                                 if xlsx is None:
+                                    msg = f"{month}: 未找到任务 {t['task_name']} 的导出文件"
+                                    errors.append(msg)
                                     if log:
-                                        log(f"未找到任务 {t['task_name']} 的导出文件，已跳过该批")
+                                        log(msg)
                                     continue
                                 seen = {r.get("asin") for r in out.get(month, [])}
                                 added = 0
@@ -962,14 +972,25 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                                         added += 1
                                 if log:
                                     log(f"历史月 {month} 网页导出解析新增 {added} 条(该月累计 {len(out.get(month, []))} 条)")
-                        except Exception as exc:  # noqa: BLE001 - 单月失败不拖垮其它月
+                        except Exception as exc:  # noqa: BLE001 - 记录失败月份，避免静默缺数据
+                            msg = f"{month}: 下载/解析失败({type(exc).__name__}: {exc})"
+                            errors.append(msg)
                             if log:
-                                log(f"历史月 {month} 下载/解析失败: {type(exc).__name__}: {exc}")
+                                log(f"历史月 {msg}")
 
                     if quota_hit and remaining_chunks:
                         next_pending.append((month, remaining_chunks))
 
                 pending_months = next_pending
+        if pending_months:
+            left_months = ", ".join(m for m, _ in pending_months)
+            raise QuotaExhausted(
+                f"14.4 所有已配置卖家精灵账号导出配额已耗尽，仍有 {len(pending_months)} 个月份未完成: {left_months}"
+            )
+        if errors:
+            raise StepFailedError(
+                "14.4 网页导出存在失败月份（为防静默缺数据已中止，可修复后断点续跑）: " + "；".join(errors[:5])
+            )
     finally:
         ctx.config.set("COMPETITOR_MONTH", orig_month)
         ctx.config.set("SS_KEEP_SHOW_ALL_VARIANTS", orig_keep)
@@ -1010,17 +1031,29 @@ def fetch_live_monthly_ss_records(
             if log:
                 log(f"复用步骤13已下载月份 {step13_month} 数据 {len(step13_map)} 条")
 
-    # 阶段1: 缓存 + 步骤13 → 算出每个月还缺哪些 ASIN
+    # 阶段1: 缓存 + 步骤13 → 算出每个月还缺哪些 ASIN（对齐 14.5：记录已查 ASIN，新增 ASIN 自动补导）
     per_month: dict[str, list[dict]] = {}
     need: dict[str, list[str]] = {}
+    queried_by_month: dict[str, set[str]] = {}
     for mi, month in enumerate(months, 1):
         m_cache = cache_dir / f"{month}.json"
+        q_cache = cache_dir / f"{month}.queried.json"
         cached = None if fresh else read_json(m_cache, default=None)
         if isinstance(cached, list) and cached:
+            q_meta = read_json(q_cache, default=None)
+            if isinstance(q_meta, dict) and isinstance(q_meta.get("queried_asins"), list):
+                q_set = {norm_asin(a) for a in q_meta["queried_asins"] if norm_asin(a)}
+            else:
+                q_set = {norm_asin(r.get("asin")) for r in cached if isinstance(r, dict) and norm_asin(r.get("asin"))}
+            queried_by_month[month] = set(q_set)
+            missing = [a for a in clean_asins if a not in q_set]
             per_month[month] = list(cached)
-            need[month] = []
+            need[month] = missing
             if log:
-                log(f"历史月 {month} ({mi}/{len(months)}): 命中本地缓存 {len(cached)} 条")
+                if not missing:
+                    log(f"历史月 {month} ({mi}/{len(months)}): 命中本地缓存 {len(cached)} 条")
+                else:
+                    log(f"历史月 {month} ({mi}/{len(months)}): 命中缓存 {len(cached)} 条，新增 {len(missing)} 个 ASIN 待补导")
             continue
         rows: list[dict] = []
         remaining: list[str] = []
@@ -1036,6 +1069,7 @@ def fetch_live_monthly_ss_records(
             remaining = list(clean_asins)
         per_month[month] = rows
         need[month] = remaining
+        queried_by_month[month] = {norm_asin(r.get("asin")) for r in rows if norm_asin(r.get("asin"))}
 
     # 阶段2: 网页导出(一次会话跑完所有缺数据的月份；不再走 MCP 兜底)
     pending_months = {m: v for m, v in need.items() if v}
@@ -1044,8 +1078,13 @@ def fetch_live_monthly_ss_records(
         for month, recs in got.items():
             if not recs:
                 continue
-            per_month.setdefault(month, []).extend(recs)
-            done = {r.get("asin") for r in recs}
+            existing_asins = {norm_asin(r.get("asin")) for r in per_month.get(month, []) if norm_asin(r.get("asin"))}
+            for r in recs:
+                a = norm_asin(r.get("asin"))
+                if a and a not in existing_asins:
+                    existing_asins.add(a)
+                    per_month.setdefault(month, []).append(r)
+            done = {norm_asin(r.get("asin")) for r in recs if norm_asin(r.get("asin"))}
             need[month] = [a for a in need.get(month, []) if a not in done]
 
     # 阶段3: 落盘汇总（网页未返回的 ASIN 多为当月尚未上架/无记录，不再调 MCP 兜底）
@@ -1056,6 +1095,9 @@ def fetch_live_monthly_ss_records(
         if left and log:
             log(f"历史月 {month} ({mi}/{len(months)}): 网页导出汇总 {len(rows)} 条（其余 {len(left)} 个 ASIN 当月无记录，已跳过）")
         write_json_atomic(cache_dir / f"{month}.json", rows)
+        if not getattr(ctx, "dry_run", False):
+            merged_queried = sorted(queried_by_month.get(month, set()) | set(clean_asins))
+            write_json_atomic(cache_dir / f"{month}.queried.json", {"month": month, "queried_asins": merged_queried})
         all_records.extend(rows)
         if log and month not in need:
             log(f"历史月 {month} ({mi}/{len(months)}): 汇总 {len(rows)} 条")
@@ -1772,7 +1814,11 @@ def run_live_amazon_brand_expand(
     """在亚马逊前台网页执行「白名单品牌 + 全部核心词（或前 kw_limit 词），各取5页」搜索，落盘缓存并返回 ingest_expand_exports 来源列表。"""
     import random
     from urllib.parse import quote_plus
-    from steps.step09_search_collect import _extract_next_page_url, _extract_result_items
+    from steps.step09_search_collect import (
+        _extract_next_page_url,
+        _extract_result_items,
+        _is_genuine_no_results_page,
+    )
 
     tasks = build_amazon_brand_search_tasks(keywords, brands, kw_limit=kw_limit, pages=pages)
     if not tasks:
@@ -1813,6 +1859,35 @@ def run_live_amazon_brand_expand(
     if not pending:
         return sources
 
+    page_retries = 2
+    task_retries = max(1, int(ctx.config.get("REQUEST_RETRY", 2))) if hasattr(ctx, "config") else 2
+    http_fallback = None
+
+    def _http_fetch_page(target_url: str) -> tuple[list[dict], str]:
+        nonlocal http_fallback
+        try:
+            if http_fallback is None:
+                if hasattr(ctx, "http") and callable(getattr(ctx, "http", None)):
+                    http_fallback = ctx.http()
+                else:
+                    from core.http_client import HttpFetcher
+                    _slot = ctx.amz_slot() if hasattr(ctx, "amz_slot") else None
+                    http_fallback = HttpFetcher(
+                        ctx.config,
+                        proxy_url=(_slot or {}).get("proxy_url") or None,
+                        slot_id=(_slot or {}).get("slot_id") or "",
+                    )
+            for _ in range(2):
+                resp = http_fallback.get(target_url, retries=2)
+                if resp and getattr(resp, "text", ""):
+                    h_items = _extract_result_items(resp.text) or []
+                    if h_items:
+                        return h_items, resp.text
+        except Exception as exc:  # noqa: BLE001
+            if log:
+                log(f"  [14.2 亚马逊网页] HttpFetcher 兜底异常: {exc}")
+        return [], ""
+
     def _scrape_query(browser, page, url: str, page_cap: int) -> tuple[list[dict], str]:
         found: dict[str, dict] = {}
         cur_url = url
@@ -1822,19 +1897,64 @@ def run_live_amazon_brand_expand(
             if not cur_url:
                 stop_reason = "empty_url"
                 break
-            browser.goto(page, cur_url, timeout=45000)
-            try:
-                page.wait_for_selector("div[data-asin], #search", timeout=10000)
-            except Exception:
-                pass
-            html = page.content() or ""
-            low = html[:12000].lower()
-            if "validatecaptcha" in low or "enter the characters you see below" in low:
+            html = ""
+            items: list[dict] = []
+            hit_captcha = False
+            for p_try in range(1, page_retries + 1):
+                browser.goto(page, cur_url, timeout=45000)
+                try:
+                    page.wait_for_selector("div[data-asin], #search", timeout=10000)
+                except Exception:
+                    pass
+                html = page.content() or ""
+                low = html[:12000].lower()
+                hit_captcha = ("validatecaptcha" in low or "enter the characters you see below" in low)
+                if not hit_captcha:
+                    items = _extract_result_items(html) or []
+                    if items or _is_genuine_no_results_page(html):
+                        break
+                if p_try < page_retries:
+                    cooldown = 3.5 * p_try
+                    if log:
+                        reason_txt = "命中验证码" if hit_captcha else "解析为0个ASIN"
+                        log(f"  [14.2 亚马逊网页] 第{pno}页{reason_txt}，冷却 {cooldown:.1f}s 后重试({p_try}/{page_retries})")
+                    time.sleep(cooldown)
+            # 浏览器重试仍被挡或 0 结果（非明确无结果页）→ 对齐步骤09，走 HttpFetcher 直连兜底
+            if not items and not _is_genuine_no_results_page(html):
+                h_items, h_html = _http_fetch_page(cur_url)
+                if h_items:
+                    items, html, hit_captcha = h_items, h_html, False
+                    if log:
+                        log(f"  [14.2 亚马逊网页] 第{pno}页 HttpFetcher 直连兜底成功: {len(items)} 条")
+            # 无头被验证码挡住且 HttpFetcher 兜底仍失败 → 尝试有头浏览器补抓该页（对齐步骤09/10 无头→有头）
+            if hit_captcha and not items and not getattr(browser, "headed", False):
+                try:
+                    with ctx.browser("amazon", headed=True) as h_browser:
+                        h_page = h_browser.new_page()
+                        h_browser.goto(h_page, cur_url, timeout=45000)
+                        if hasattr(h_browser, "is_amazon_captcha_page") and h_browser.is_amazon_captcha_page(h_page):
+                            from core.remote_verify import wait_for_human_verification
+                            wait_for_human_verification(
+                                ctx, h_browser, h_page,
+                                step_label=f"步骤14.2 网页扩搜 第{pno}页",
+                                url=str(getattr(h_page, "url", "") or cur_url),
+                                is_resolved=lambda p: not h_browser.is_amazon_captcha_page(p),
+                                log_fn=log,
+                            )
+                        h_html2 = h_page.content() or ""
+                        h_items2 = _extract_result_items(h_html2) or []
+                        if h_items2:
+                            items, html, hit_captcha = h_items2, h_html2, False
+                            if log:
+                                log(f"  [14.2 亚马逊网页] 第{pno}页有头浏览器补抓成功: {len(items)} 条")
+                except Exception as exc:  # noqa: BLE001
+                    if log:
+                        log(f"  [14.2 亚马逊网页] 第{pno}页有头浏览器补抓失败: {exc}")
+            if hit_captcha and not items:
                 stop_reason = f"captcha@p{pno}"
                 if log:
-                    log(f"  [14.2 亚马逊网页] 命中验证码，暂停当前页: {cur_url}")
+                    log(f"  [14.2 亚马逊网页] 命中验证码且兜底失败，暂停当前页: {cur_url}")
                 break
-            items = _extract_result_items(html) or []
             added = 0
             for it in items:
                 a = str(it.get("asin") or "").strip().upper()
@@ -1864,15 +1984,25 @@ def run_live_amazon_brand_expand(
             # 先带品牌筛选参数 rh=p_89:<Brand> 降噪；若第 1 页无结果再回退纯品牌+词搜索
             url_filtered = f"https://{market}/s?k={q_enc}&rh=p_89%3A{br_enc}"
             url_plain = f"https://{market}/s?k={q_enc}"
-            try:
-                hits, page_trace = _scrape_query(browser, page, url_filtered, page_cap)
-                used_mode = "brand_filter"
-                if not hits:
-                    hits, page_trace = _scrape_query(browser, page, url_plain, page_cap)
-                    used_mode = "plain_fallback"
-            except Exception as exc:  # noqa: BLE001
-                if log:
-                    log(f"  [14.2 亚马逊网页] {t['task_id']}({br} + {kw}) 失败: {exc}")
+            hits: list[dict] = []
+            page_trace = ""
+            used_mode = "brand_filter"
+            ok_task = False
+            for t_try in range(1, task_retries + 1):
+                try:
+                    hits, page_trace = _scrape_query(browser, page, url_filtered, page_cap)
+                    used_mode = "brand_filter"
+                    if not hits:
+                        hits, page_trace = _scrape_query(browser, page, url_plain, page_cap)
+                        used_mode = "plain_fallback"
+                    ok_task = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if log:
+                        log(f"  [14.2 亚马逊网页] {t['task_id']}({br} + {kw}) 第{t_try}/{task_retries}次失败: {exc}")
+                    if t_try < task_retries:
+                        time.sleep(4.0 * t_try)
+            if not ok_task:
                 continue
 
             qtime = now_iso()
