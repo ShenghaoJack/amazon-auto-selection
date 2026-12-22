@@ -90,15 +90,13 @@ def test_history_ignores_step13_month_json_and_existing_download(tmp_path, ctx, 
     assert json.loads(cache.read_text(encoding="utf-8"))[0]["monthly_sales"] == 87
 
 
-def test_history_missing_variant_uses_online_fallback_not_old_month(tmp_path, ctx, seller):
+def test_history_missing_variant_skips_mcp_and_does_not_reuse_old_month(tmp_path, ctx, seller):
     cache = tmp_path / "14_4_monthly_ss" / f"{MONTH}.json"
     cache.parent.mkdir()
     cache.write_text('[{"asin":"C2","monthly_sales":8}]', encoding="utf-8")
-    lookup = ctx.mcp.return_value.competitor_lookup
-    lookup.return_value = [{"asin": "C2", "units": 42}]
     rows = live.fetch_live_monthly_ss_records(ctx, ["C1", "C2"], [MONTH], tmp_path, fresh=True)
-    lookup.assert_called_once_with(MONTH, ["C2"])
-    assert {r["asin"]: r["monthly_sales"] for r in rows} == {"C1": 87, "C2": 42}
+    ctx.mcp.assert_not_called()
+    assert {r["asin"]: r["monthly_sales"] for r in rows} == {"C1": 87}
 
 
 def test_traffic_ignores_step11_month_json_and_completed_groups(tmp_path, ctx, monkeypatch):

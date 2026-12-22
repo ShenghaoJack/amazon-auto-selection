@@ -4173,13 +4173,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 nxt = next((n for n, s in enumerate(st) if s == "PENDING"), STEP_COUNT)
                 current = f"待续步骤{nxt:02d}"
+            running_labels = [f"{n:02d}" for n in running]
             if _alive and not running:
                 branch = _brand_branch_snapshot(cat_root_dir(cat, _droot), _alive, _live_started)
                 active_sid = next((sid for sid, rec in branch.items() if rec["status"] == "RUNNING"), None)
                 if active_sid:
                     current = f"步骤{active_sid} 运行中"
+                    running_labels = [active_sid]
                 elif _branch_only:
                     current = "扩搜准备中"
+                    running_labels = ["14.x"]
             # ★ 2026-11-12: 归属与共享（类目中心展示「创建人 / 创建时间 / 共享给谁」）
             _created_raw = None
             try:
@@ -4196,10 +4199,10 @@ class Handler(BaseHTTPRequestHandler):
             _sort_ts, _sort_time = _history_created_ts(_created_raw, _cfg_path, _cfg_mtime)
             info.update({
                 "done": done, "total": STEP_COUNT,
-                "running": [f"{n:02d}" for n in running],
+                "running": running_labels,
                 "failed": [f"{n:02d}" for n in failed],
                 "current": current,
-                "can_resume": done < STEP_COUNT or bool(running),
+                "can_resume": done < STEP_COUNT or bool(running_labels),
                 # 累计执行时长(2026-09-15): 与 ②流程状态 的 ⏱ / 日志完成行同口径,
                 # 供类目中心列表新增的「累计运行时长」列显示(同一数字, 不再是两套)。
                 # 2026-09-16: 传"本类目存活进程的启动时刻" —— 让"真在跑"的步骤按 now 计、

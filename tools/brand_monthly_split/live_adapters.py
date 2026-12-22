@@ -432,7 +432,7 @@ def load_local_monthly_ss_dir(monthly_dir: Path) -> list[dict]:
     return out
 
 
-# -------------------------------------------------- 14.4 历史月: 网页导出优先 + MCP 兜底
+# -------------------------------------------------- 14.4 历史月: 网页导出(不走 MCP 兜底)
 _EXPORT_COL_MAP: dict[str, tuple[str, ...]] = {
     "asin": ("ASIN", "变体ASIN", "子ASIN"),
     "parent_asin": ("父ASIN", "父体ASIN"),
@@ -933,11 +933,11 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                             acct_lbl = acct.get("note") or acct.get("account") or "账号"
                             if log:
                                 log(f"历史月 {month} 批次 {bi}: [{acct_lbl}] 配额耗尽({exc}) → 切换下一账号")
-                        except Exception as exc:  # noqa: BLE001 - 单月失败交由 MCP 兜底，不拖垮其它月
+                        except Exception as exc:  # noqa: BLE001 - 单月失败不拖垮其它月
                             if "[MONTH_FALLBACK_CONFIRM]" in str(exc):
                                 raise
                             if log:
-                                log(f"历史月 {month} 网页提交失败({type(exc).__name__}: {exc})，该月回落 MCP 兜底")
+                                log(f"历史月 {month} 网页提交失败({type(exc).__name__}: {exc})，跳过该月剩余批次")
                             break
 
                     if month_tasks:
@@ -950,7 +950,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                                 xlsx = _find_task_xlsx(export_dir, t["task_name"])
                                 if xlsx is None:
                                     if log:
-                                        log(f"未找到任务 {t['task_name']} 的导出文件, 该批交给 MCP 兜底")
+                                        log(f"未找到任务 {t['task_name']} 的导出文件，已跳过该批")
                                     continue
                                 seen = {r.get("asin") for r in out.get(month, [])}
                                 added = 0
@@ -962,9 +962,9 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                                         added += 1
                                 if log:
                                     log(f"历史月 {month} 网页导出解析新增 {added} 条(该月累计 {len(out.get(month, []))} 条)")
-                        except Exception as exc:  # noqa: BLE001 - 单月失败不拖垮其它月, 交给 MCP 兜底
+                        except Exception as exc:  # noqa: BLE001 - 单月失败不拖垮其它月
                             if log:
-                                log(f"历史月 {month} 下载/解析失败, 该月回落到 MCP 兜底: {type(exc).__name__}: {exc}")
+                                log(f"历史月 {month} 下载/解析失败: {type(exc).__name__}: {exc}")
 
                     if quota_hit and remaining_chunks:
                         next_pending.append((month, remaining_chunks))
@@ -989,8 +989,7 @@ def fetch_live_monthly_ss_records(
 ) -> list[dict]:
     """按月拉取历史竞品记录。正式采集跳过本地缓存和步骤 13 的同月合并表。
 
-    2026-12-08(用户定调"mcp 作为兜底"): 网页「查竞品」按 ASIN 导出是主路(数据全、可按月),
-    MCP `asin_list` 只用来补网页拿不到的缺口。
+    仅使用卖家精灵网页「查竞品」按 ASIN 批量导出（已移除 MCP 兜底，避免未上架 ASIN 触发大量无效 MCP 查询）。
     """
     cache_dir = Path(out_dir) / "14_4_monthly_ss"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1038,15 +1037,10 @@ def fetch_live_monthly_ss_records(
         per_month[month] = rows
         need[month] = remaining
 
-    # 阶段2: 网页导出(优先; 一次会话跑完所有缺数据的月份)
+    # 阶段2: 网页导出(一次会话跑完所有缺数据的月份；不再走 MCP 兜底)
     pending_months = {m: v for m, v in need.items() if v}
     if browser_first and pending_months and not getattr(ctx, "dry_run", False):
-        try:
-            got = _browser_month_exports(ctx, pending_months, out_dir, log=log, fresh=fresh)
-        except Exception as exc:  # noqa: BLE001 - 网页导出失败不阻断, 交给 MCP 兜底
-            got = {}
-            if log:
-                log(f"网页按月导出失败, 全部回落 MCP 兜底: {type(exc).__name__}: {exc}")
+        got = _browser_month_exports(ctx, pending_months, out_dir, log=log, fresh=fresh)
         for month, recs in got.items():
             if not recs:
                 continue
@@ -1054,28 +1048,13 @@ def fetch_live_monthly_ss_records(
             done = {r.get("asin") for r in recs}
             need[month] = [a for a in need.get(month, []) if a not in done]
 
-    # 阶段3: MCP 兜底(只补仍缺的 ASIN)
-    query = getattr(ctx.mcp(), "competitor_lookup", None) if any(need.values()) else None
+    # 阶段3: 落盘汇总（网页未返回的 ASIN 多为当月尚未上架/无记录，不再调 MCP 兜底）
     all_records: list[dict] = []
     for mi, month in enumerate(months, 1):
         rows = per_month.setdefault(month, [])
         left = need.get(month) or []
-        if left and callable(query):
-            batch_sz = 40
-            batches = [left[i:i + batch_sz] for i in range(0, len(left), batch_sz)]
-            for bi, chunk in enumerate(batches, 1):
-                try:
-                    items = query(month, chunk) or []
-                    for it in items:
-                        if isinstance(it, dict):
-                            rows.append(normalize_mcp_competitor_item(it, month))
-                    if log:
-                        log(f"MCP 兜底 {month} 批次 {bi}/{len(batches)}（{len(chunk)} ASIN）→ 返回 {len(items)} 条")
-                except Exception as exc:  # noqa: BLE001
-                    if log:
-                        log(f"MCP 兜底 {month} 批次 {bi}/{len(batches)} 失败(继续下一批): {exc}")
-        elif left and log:
-            log(f"历史月 {month}: 仍有 {len(left)} 个 ASIN 无数据(网页与 MCP 都没拿到)")
+        if left and log:
+            log(f"历史月 {month} ({mi}/{len(months)}): 网页导出汇总 {len(rows)} 条（其余 {len(left)} 个 ASIN 当月无记录，已跳过）")
         write_json_atomic(cache_dir / f"{month}.json", rows)
         all_records.extend(rows)
         if log and month not in need:

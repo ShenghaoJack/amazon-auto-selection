@@ -720,16 +720,42 @@ def test_live_adapters_step10_cache_and_mcp_monthly_fetch(tmp_path):
     finally:
         s10_mod.Step10Variants._fetch_one = orig_fetch_one
 
-    # 2. MCP 按月 40/批拉数 + 二次调用命中本地月度缓存
-    recs1 = fetch_live_monthly_ss_records(fake_ctx, ["B0CACHED01", "B0LIVEDP01"], ["2026-08", "2026-09"], out_dir)
-    assert len(recs1) == 4
-    assert len(fake_mcp.calls) == 2
-    assert recs1[0]["child_sales_tier"] == "300+"
-    assert recs1[0]["parent_asin"] == "B0HISTP1"
+    # 2. 网页按月导出（不走 MCP 兜底）+ 二次调用命中本地月度缓存
+    from tools.brand_monthly_split import live_adapters as _la
+    browser_calls = []
+    def _fake_browser_exports(_ctx, pending_months, _out_dir, *, log=None, fresh=False):
+        browser_calls.append({m: list(v) for m, v in pending_months.items()})
+        return {
+            m: [
+                {
+                    "asin": a,
+                    "parent_asin": "B0HISTP1",
+                    "month": m,
+                    "monthly_sales": 200.0,
+                    "child_sales_tier": "300+",
+                    "variation_count": 2,
+                    "price": 39.99,
+                }
+                for a in asins_m
+            ]
+            for m, asins_m in pending_months.items()
+        }
+    orig_browser_exports = _la._browser_month_exports
+    _la._browser_month_exports = _fake_browser_exports
+    try:
+        recs1 = fetch_live_monthly_ss_records(fake_ctx, ["B0CACHED01", "B0LIVEDP01"], ["2026-08", "2026-09"], out_dir)
+        assert len(recs1) == 4
+        assert len(browser_calls) == 1
+        assert len(fake_mcp.calls) == 0  # 已移除 MCP 兜底，不再调用 MCP
+        assert recs1[0]["child_sales_tier"] == "300+"
+        assert recs1[0]["parent_asin"] == "B0HISTP1"
 
-    recs2 = fetch_live_monthly_ss_records(fake_ctx, ["B0CACHED01", "B0LIVEDP01"], ["2026-08", "2026-09"], out_dir)
-    assert len(recs2) == 4
-    assert len(fake_mcp.calls) == 2  # 命中缓存，不再请求 MCP
+        recs2 = fetch_live_monthly_ss_records(fake_ctx, ["B0CACHED01", "B0LIVEDP01"], ["2026-08", "2026-09"], out_dir)
+        assert len(recs2) == 4
+        assert len(browser_calls) == 1  # 命中缓存，不再重复导出
+        assert len(fake_mcp.calls) == 0
+    finally:
+        _la._browser_month_exports = orig_browser_exports
 
 
 def test_load_local_monthly_traffic_dir_and_dedup(tmp_path):
