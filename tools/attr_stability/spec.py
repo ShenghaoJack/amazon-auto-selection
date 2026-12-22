@@ -46,27 +46,44 @@ def is_functional_attr(name: Any) -> bool:
 
 
 def aggregate_hints(attrs: Sequence[Mapping[str, Any]]) -> list[dict]:
-    """按 name 合并：同名取**最长**的 hint，累计 runs。返回 [{name,hint,source,modified,runs}]。"""
+    """按 name 合并：同名取**最长**的 hint，累计 runs，并保留可选负向边界 exclude/exclude_keywords。"""
+    from .boundary_guard import normalize_exclude_keywords
+
     merged: dict[str, dict] = {}
     for it in attrs:
         name = _norm(it.get("name"))
         if not name:
             continue
         hint = _norm(it.get("hint"))
-        e = merged.setdefault(name, {"name": name, "hint": "", "runs": 0, "hints": []})
+        excl = _norm(it.get("exclude"))
+        ex_kws = normalize_exclude_keywords(it.get("exclude_keywords"))
+        e = merged.setdefault(
+            name,
+            {"name": name, "hint": "", "runs": 0, "hints": [], "excludes": [], "exclude_keywords": []},
+        )
         e["runs"] += 1
         if hint:
             e["hints"].append(hint)
+        if excl:
+            e["excludes"].append(excl)
+        if ex_kws:
+            e["exclude_keywords"].extend(ex_kws)
     out: list[dict] = []
     for name, e in merged.items():
         hints = e["hints"]
-        out.append({
+        rec: dict[str, Any] = {
             "name": name,
             "hint": max(hints, key=len) if hints else "",
             "source": "llm",
             "modified": False,
             "runs": e["runs"],
-        })
+        }
+        if e["excludes"]:
+            rec["exclude"] = max(e["excludes"], key=len)
+        kws = normalize_exclude_keywords(e["exclude_keywords"])
+        if kws:
+            rec["exclude_keywords"] = kws
+        out.append(rec)
     return out
 
 
@@ -99,8 +116,11 @@ def build_dedupe_merge_prompt(attrs: Sequence[Mapping[str, Any]]) -> str:
         "但本步骤仅做同义映射，未经无损三态验证不能合并。保留独立功能与人工定义，不凑数量。\n"
         "每个输入属性恰好出现一次，规范名优先使用输入名称，aliases 仅填写被合并的输入名称；"
         "hint 保留所有来源的具体边界、限制与未明确状态，开头的「形态：…；」书写格式原样保留。\n"
+        "若某属性容易与清单中其他属性混填（如供电方式与联网方式、单份出粮重量与称重精度/每餐份数），"
+        "请补充可选字段 exclude（一句话负向边界说明）和 exclude_keywords（仅对**非「是否」类**属性填写明确属于其他属性的脏取值词，如供电方式填 [\"WiFi\",\"蓝牙\"]、单份出粮重量填 [\"精度\",\"Portion\"]；"
+        "严禁填写属性名、布尔属性一律留 []、严禁填写会命中本属性自身合法取值的宽泛词如温控方式有「多档位」时禁止填「档位」，无高确定性脏词则留 []）。\n"
         "待归并属性清单：\n%s\n\n"
-        "严格输出 JSON：{\"attributes\":[{\"name\":\"...\",\"aliases\":[\"...\"],\"hint\":\"...\"}]}\n" % lines
+        "严格输出 JSON：{\"attributes\":[{\"name\":\"...\",\"aliases\":[\"...\"],\"hint\":\"...\",\"exclude\":\"\",\"exclude_keywords\":[]}]}\n" % lines
     )
 
 
@@ -225,9 +245,9 @@ def create_rules_skeleton(rules_path: str, cat: str,
     规则文件报错。词表由步骤18 冷启动聚类生成并写回 params.values。写回失败抛异常
     (调用方兜底)。
     """
-    from tools.attr_stability.feature_groups import expand_attributes
-    attrs = [{"name": str(a.get("name") or "").strip(), "rule": "enum", "params": {}}
-             for a in expand_attributes(spec_attrs) if str(a.get("name") or "").strip()]
+    from tools.attr_stability.feature_groups import COMBINED_VALUE_SEPARATOR, annotation_attributes
+    attrs = [{"name": str(a.get("name") or "").strip(), "rule": "multi" if a.get("group_members") else "enum", "params": {"join_sep": COMBINED_VALUE_SEPARATOR} if a.get("group_members") else {}}
+             for a in annotation_attributes(spec_attrs) if str(a.get("name") or "").strip()]
     rules: dict[str, Any] = {
         "_说明": _RULES_SKELETON_NOTE,
         "category": display_cat(cat),
@@ -266,8 +286,8 @@ def sync_rules_from_spec(rules_path: str, spec_attrs: Sequence[Mapping[str, Any]
         str(a.get("name") or "").strip(): a
         for a in (rules.get("attributes") or []) if isinstance(a, dict)
     }
-    from tools.attr_stability.feature_groups import expand_attributes
-    spec_names = [str(a.get("name") or "").strip() for a in expand_attributes(spec_attrs)
+    from tools.attr_stability.feature_groups import annotation_attributes
+    spec_names = [str(a.get("name") or "").strip() for a in annotation_attributes(spec_attrs)
                   if str(a.get("name") or "").strip()]
     spec_set = set(spec_names)
     # 追加缺失(保持 spec 顺序)
@@ -284,13 +304,29 @@ def sync_rules_from_spec(rules_path: str, spec_attrs: Sequence[Mapping[str, Any]
             attrs.append(existing[name])
         else:
             attrs.append({"name": name, "rule": "enum", "params": {}})
+    from tools.attr_stability.feature_groups import COMBINED_VALUE_SEPARATOR
+    combined_names = {str(a.get("name") or "").strip() for a in spec_attrs if a.get("group_members")}
+    combined_rules_changed = False
+    for rule in attrs:
+        if rule["name"] in combined_names:
+            params = rule.setdefault("params", {})
+            combined_rules_changed |= rule.get("rule") != "multi" or params.get("join_sep") != COMBINED_VALUE_SEPARATOR
+            rule["rule"] = "multi"
+            params["join_sep"] = COMBINED_VALUE_SEPARATOR
     rules["attributes"] = attrs
+    if isinstance(rules.get("cross_checks"), dict):
+        from tools.attr_stability.cross_checks import reconcile_cross_checks_with_attrs
+        reconciled_xc, _ = reconcile_cross_checks_with_attrs(rules["cross_checks"], annotation_attributes(spec_attrs))
+        if reconciled_xc is None:
+            rules.pop("cross_checks", None)
+        else:
+            rules["cross_checks"] = reconciled_xc
     # ★★ 修复（审核：停②可绕过，2026-10-10）：属性集一旦有增/删，词表就与属性集
     #   **不再对齐**（新增属性词表为空、删除属性的旧词表被移除）→ `vocab_status` 必须
     #   **失效**（回到未确认），否则重跑步骤16 后步骤18 会拿着"已确认"状态、用
     #   **从未被人审过的空词表**做标准化（与停①"保存即失效"的口径不一致）。
     #   停① 是 `spec.status` 每次保存都回落 pending；这里让停② 与之同规则。
-    if added or removed:
+    if added or removed or combined_rules_changed:
         rules.pop("vocab_status", None)
     with open(rules_path, "w", encoding="utf-8") as fh:
         json.dump(rules, fh, ensure_ascii=False, indent=2)

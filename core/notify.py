@@ -18,7 +18,7 @@ RESET = "RESET"
 RESET_MARK = "[RESET]"
 
 
-def with_context(content: str, config=None, *, include_run_id: bool = False) -> str:
+def with_context(content: str, config=None, *, include_run_id: bool = True) -> str:
     """Attach actual category owner and run actor; never invent missing identities."""
     cat = str(getattr(config, 'cat', '') or os.environ.get('PIPELINE_CATEGORY_NAME') or '').strip()
     owner = str(os.environ.get('PIPELINE_CATEGORY_OWNER') or '').strip()

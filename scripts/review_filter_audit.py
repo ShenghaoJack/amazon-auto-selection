@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.config import Config
 from core.io_utils import read_json, read_jsonl
 from core.paths import Paths
-from steps._filtering import review_filter_results
+from steps._filtering import STEP10_SCOPE_RULES, review_filter_results
 from steps.base import StepContext
 
 
@@ -52,6 +52,8 @@ def main() -> int:
         return 2
 
     filter_prompt = read_json(prompt_path)
+    if filter_prompt:
+        filter_prompt = dict(filter_prompt, step10_scope=True, rules=STEP10_SCOPE_RULES)
     records = [r for r in read_jsonl(results_path) if r.get("ok")]
     out_path = os.path.join(data_root, cat, f"{cat}-复核-过滤审计.csv")
     ctx = StepContext(cfg, Paths(cfg))

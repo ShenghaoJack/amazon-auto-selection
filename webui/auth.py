@@ -12,6 +12,7 @@ import re
 import secrets
 import sqlite3
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / '.webui' / 'auth.sqlite3'
@@ -48,8 +49,8 @@ def connect():
     CREATE TABLE IF NOT EXISTS failures (username TEXT NOT NULL COLLATE NOCASE, at REAL NOT NULL);
     CREATE INDEX IF NOT EXISTS failures_user_at ON failures(username, at);
     CREATE TABLE IF NOT EXISTS audit (at REAL NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, cat TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '');
-    -- 2026-11-12: 类目归属与共享（类目名里已含市场+年月，不需要额外字段）
-    CREATE TABLE IF NOT EXISTS category_owner (cat TEXT PRIMARY KEY, owner TEXT NOT NULL COLLATE NOCASE, created_at REAL NOT NULL);
+    -- 类目归属与共享：CAT 兼容目录名，task_id 在改名时保持不变。
+    CREATE TABLE IF NOT EXISTS category_owner (cat TEXT PRIMARY KEY, owner TEXT NOT NULL COLLATE NOCASE, created_at REAL NOT NULL, task_id TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS category_share (cat TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE, level TEXT NOT NULL DEFAULT 'view', shared_by TEXT NOT NULL, shared_at REAL NOT NULL, PRIMARY KEY (cat, username));
     ''')
     # ★ 2026-11-12: 老库迁移。
@@ -83,6 +84,15 @@ def connect():
     # Schema/backfill statements may open an implicit transaction. Finish the
     # migration before callers start their own BEGIN IMMEDIATE transaction.
     db.commit()
+    # 固定编号只用于任务元数据，CAT 继续兼容现有目录与步骤接口。
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        owner_cols = {r[1] for r in db.execute('PRAGMA table_info(category_owner)')}
+        if 'task_id' not in owner_cols:
+            db.execute("ALTER TABLE category_owner ADD COLUMN task_id TEXT NOT NULL DEFAULT ''")
+        for row in db.execute("SELECT cat FROM category_owner WHERE task_id='' ").fetchall():
+            db.execute('UPDATE category_owner SET task_id=? WHERE cat=?', (uuid.uuid4().hex, row['cat']))
+        db.execute('CREATE UNIQUE INDEX IF NOT EXISTS category_task_id ON category_owner(task_id)')
     try: os.chmod(DB_PATH, 0o600)
     except OSError: pass
     try:
@@ -249,22 +259,74 @@ SHARE_LEVELS = ('view', 'run')
 
 def owner_of(cat):
     with connect() as db:
-        row = db.execute('SELECT owner, created_at FROM category_owner WHERE cat=?', (str(cat),)).fetchone()
+        row = db.execute('SELECT owner, created_at, task_id FROM category_owner WHERE cat=?', (str(cat),)).fetchone()
     return dict(row) if row else None
 
 
 def set_owner(cat, owner, created_at=None):
+    owner = str(owner or '').strip()
+    if not owner:
+        raise ValueError('任务必须有明确的创建人')
     with connect() as db:
-        db.execute('INSERT OR IGNORE INTO category_owner (cat, owner, created_at) VALUES (?,?,?)',
-                   (str(cat), str(owner)[:64], float(created_at if created_at is not None else time.time())))
+        cur = db.execute('INSERT OR IGNORE INTO category_owner (cat, owner, created_at, task_id) VALUES (?,?,?,?)',
+                         (str(cat), owner[:64], float(created_at if created_at is not None else time.time()), uuid.uuid4().hex))
+        return cur.rowcount == 1
 
 
-def ensure_owner(cat, default='admin'):
-    row = owner_of(cat)
-    if row:
-        return str(row['owner'])
-    set_owner(cat, default)
-    return str(default)
+def rename_category(old_cat, new_cat, *, actor):
+    """管理员改名时一次迁移归属、共享和白名单，保留任务编号与创建信息。"""
+    old_cat, new_cat = str(old_cat), str(new_cat)
+    if old_cat == new_cat:
+        return
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute('SELECT 1 FROM category_owner WHERE cat=?', (new_cat,)).fetchone():
+            raise ValueError('目标任务已有归属记录，不能覆盖: %s' % new_cat)
+        row = db.execute('SELECT owner, task_id FROM category_owner WHERE cat=?', (old_cat,)).fetchone()
+        if row is None or not str(row['owner']).strip():
+            raise ValueError('原任务缺少创建人，请先核实并恢复归属后再改名')
+        db.execute('UPDATE category_owner SET cat=? WHERE cat=?', (new_cat, old_cat))
+        db.execute('UPDATE category_share SET cat=? WHERE cat=?', (new_cat, old_cat))
+        for user in db.execute('SELECT name, categories FROM users').fetchall():
+            categories = _cats(user['categories'])
+            if old_cat in categories:
+                categories = list(dict.fromkeys(new_cat if cat == old_cat else cat for cat in categories))
+                db.execute('UPDATE users SET categories=? WHERE name=?', (_dump_cats(categories), user['name']))
+        _audit(db, actor, '任务改名', cat=new_cat,
+               detail='%s → %s; task_id=%s' % (old_cat, new_cat, row['task_id']))
+
+
+def delete_category(cat, *, actor, detail=''):
+    """管理员删除类目任务时清理归属、共享和用户白名单，并写入系统操作审计日志。"""
+    cat = str(cat or '').strip()
+    if not cat:
+        raise ValueError('类目名不能为空')
+    with connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT owner, task_id FROM category_owner WHERE cat=?', (cat,)).fetchone()
+        owner = str(row['owner']) if row and row['owner'] else ''
+        task_id = str(row['task_id']) if row and row['task_id'] else ''
+        db.execute('DELETE FROM category_owner WHERE cat=?', (cat,))
+        shares_removed = db.execute('DELETE FROM category_share WHERE cat=?', (cat,)).rowcount or 0
+        wl_users = 0
+        for user in db.execute('SELECT name, categories FROM users').fetchall():
+            categories = _cats(user['categories'])
+            if cat in categories:
+                new_cats = [c for c in categories if c != cat]
+                db.execute('UPDATE users SET categories=? WHERE name=?', (_dump_cats(new_cats), user['name']))
+                wl_users += 1
+        meta_parts = [
+            f'原创建人={owner or "未记录"}',
+            f'清理共享={shares_removed}',
+            f'清理白名单账号={wl_users}',
+        ]
+        if task_id:
+            meta_parts.append(f'task_id={task_id}')
+        if detail:
+            meta_parts.append(str(detail))
+        _audit(db, actor, '管理员删除类目任务', target='/api/admin/category/delete', cat=cat,
+               detail='; '.join(meta_parts))
+    return {'owner': owner, 'task_id': task_id, 'shares_removed': shares_removed, 'whitelist_users': wl_users}
 
 
 def shares(cat):

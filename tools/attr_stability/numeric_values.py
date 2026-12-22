@@ -7,6 +7,10 @@ from typing import Any, Mapping
 
 _NUMBER = r"[-+]?\d+(?:[.,]\d+)?"
 _INTERVAL = re.compile(rf"^({_NUMBER})\s*(.*?)\s*[-~–—至]\s*({_NUMBER})\s*(.*?)$")
+_APPROX_PREFIX = re.compile(r"^(?:约|大约|大概|左右|≈|~)\s*")
+_PAREN_EQUIV = re.compile(r"[（(]\s*(?:约|大约|≈|~)?\s*([^()（）]+?)\s*[）)]\s*$")
+_APPROX_EQUIV = re.compile(r"(?:≈|~)\s*([^\s()（）]+(?:\s*[^\s()（）]+)?)\s*$")
+_WEIGHT_OZ_ALIASES = {"oz", "ounce", "ounces"}
 
 
 def numeric_target(params: Mapping) -> tuple[str, str | None]:
@@ -71,6 +75,7 @@ def normalize_numeric(value: Any, params: Mapping, *, preserve_target_format=Fal
     factors = {str(u).strip().lower(): f for u, f in (params.get("unit_factors") or {}).items()}
 
     def scalar(number_text: str) -> tuple[float | None, bool]:
+        number_text = _APPROX_PREFIX.sub("", number_text.strip())
         # A single decimal comma is decimal punctuation; grouped commas stay thousands.
         number_text = re.sub(r"^([-+]?\d+),(\d{1,2})(?=\s*[^\d]|$)", r"\1.\2", number_text)
         if re.fullmatch(_NUMBER, number_text):
@@ -84,32 +89,56 @@ def normalize_numeric(value: Any, params: Mapping, *, preserve_target_format=Fal
         number, actual_quantity, source_unit = parsed
         if not math.isfinite(number) or actual_quantity == "ambiguous" or (quantity and actual_quantity != quantity):
             return None, False
+        su_low = source_unit.lower()
+        if quantity == "temperature" or actual_quantity == "temperature":
+            return convert(number, source_unit, target), False
         if factors:
-            factor = factors.get(source_unit.lower())
+            factor = factors.get(su_low)
+            if factor is None and quantity == "weight" and su_low in _WEIGHT_OZ_ALIASES:
+                factor = factors.get("ozw")
+                if factor is None:
+                    conv = convert(1.0, "ozw", target)
+                    if conv is not None:
+                        factor = conv
             if factor is None:
-                if source_unit.lower() == target.lower():
+                if su_low == target.lower():
                     factor = 1.0
                 else:
                     return None, False
             return number * factor, False
+        if quantity == "weight" and su_low in _WEIGHT_OZ_ALIASES:
+            return convert(number, "ozw", target), False
         return convert(number, source_unit, target), False
 
-    interval = _INTERVAL.fullmatch(text)
-    if interval:
-        lo, lu, hi, hu = interval.groups()
-        a, assumed_a = scalar(lo + (lu or hu))
-        b, assumed_b = scalar(hi + (hu or lu))
-        if a is None or b is None or not math.isfinite(a) or not math.isfinite(b) or a > b:
-            return text, "failed"
-        if preserve_target_format and not (assumed_a or assumed_b) and _already_target_spelling(value, target):
+    def _parse_expr(raw_expr: str) -> tuple[str, str] | None:
+        expr = _APPROX_PREFIX.sub("", raw_expr.strip())
+        interval = _INTERVAL.fullmatch(expr)
+        if interval:
+            lo, lu, hi, hu = interval.groups()
+            a, assumed_a = scalar(lo + (lu or hu))
+            b, assumed_b = scalar(hi + (hu or lu))
+            if a is None or b is None or not math.isfinite(a) or not math.isfinite(b) or a > b:
+                return None
+            if preserve_target_format and not (assumed_a or assumed_b) and _already_target_spelling(value, target):
+                return str(value).strip(), "ok"
+            return f"{a:.12g}-{b:.12g}{target}", "assumed" if assumed_a or assumed_b else "ok"
+        number, assumed = scalar(expr)
+        if number is None or not math.isfinite(number):
+            return None
+        if preserve_target_format and not assumed and _already_target_spelling(value, target):
             return str(value).strip(), "ok"
-        return f"{a:.12g}-{b:.12g}{target}", "assumed" if assumed_a or assumed_b else "ok"
-    number, assumed = scalar(text)
-    if number is None or not math.isfinite(number):
-        return text, "failed"
-    if preserve_target_format and not assumed and _already_target_spelling(value, target):
-        return str(value).strip(), "ok"
-    return f"{number:.12g}{target}", "assumed" if assumed else "ok"
+        return f"{number:.12g}{target}", "assumed" if assumed else "ok"
+
+    direct = _parse_expr(text)
+    if direct is not None:
+        return direct
+    for pat in (_PAREN_EQUIV, _APPROX_EQUIV):
+        m = pat.search(text)
+        if m:
+            alt = _parse_expr(m.group(1))
+            if alt is not None and alt[1] == "ok":
+                return alt
+    return text, "failed"
 
 
 def band_for(value: float, bands) -> str:

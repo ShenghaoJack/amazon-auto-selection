@@ -95,11 +95,85 @@ _PACK_COUNT = re.compile(
 )
 
 
+_REPLACEMENT_PHRASE_RE = re.compile(
+    r"\breplacement\s+(?:part|parts|bowl|bowls|tray|trays|lid|lids|filter|filters|"
+    r"ice\s*packs?|adapter|adaptor|charger|cord|cable|bag|bags|desiccant|cartridge|cartridges|"
+    r"[\w-]+\s+(?:[\w-]+\s+)?(?:bowl|bowls|tray|trays|lid|lids|filter|filters|pack|packs))\b",
+    re.I,
+)
+_BUNDLE_JOIN_RE = re.compile(r"[&+]|(?:\b(?:plus|with|extra|and)\b)", re.I)
+_INDEP_BOWL_RE = re.compile(
+    r"\b(?:cat|dog|pet|food|water|steel|ceramic|plastic|silicone|feeding|drinking)\b.*\bbowls?\b$"
+    r"|^(?:\d+\s*(?:pcs?|packs?|set)\s+)?(?:[\w-]+\s+){0,4}bowls?$",
+    re.I,
+)
+_INDEP_ACCESSORY_HEAD_RE = re.compile(
+    r"\b(?:power\s+adapt(?:er|or)s?|replacement\s+chargers?|desiccant\s+bags?|"
+    r"(?:feeder|food)\s+(?:divider|splitter|insert)s?|"
+    r"slow\s+feeder\s+inserts?|(?:divider|splitter)s?)\b\s*$",
+    re.I,
+)
+_INDEP_ICE_OR_BOWL_RE = re.compile(
+    r"(?:" + _INDEP_BOWL_RE.pattern + r")|\bice\s+packs?\b\s*$",
+    re.I,
+)
+
+
+def match_hard_accessory_pattern(title: str) -> str | None:
+    """命中 100% 明确以独立配件/替换件为主体的标题句式时返回命中说明（零误杀主机，零类目硬编码）。"""
+    t = str(title or "").strip()
+    if not t:
+        return None
+
+    # 规则 A：标题主语本身即 replacement <配件词>（若前面出现主机+附赠连词 &/+/plus/with/extra/and 则放行交大模型判）
+    m_rep = _REPLACEMENT_PHRASE_RE.search(t)
+    if m_rep:
+        prefix = t[:m_rep.start()]
+        if not _BUNDLE_JOIN_RE.search(prefix) and len(prefix.split()) <= 5:
+            return "替换件/替换配件"
+
+    # 规则 B：仅看首段主语（逗号/括号及 with/for/plus/and/&/compatible/suitable 之前的核心商品名词）
+    first_clause = re.split(r"[,–—|()（）]", t, maxsplit=1)[0].strip()
+    head = re.split(
+        r"\b(?:with|for|plus|and|compatible|suitable)\b|[&+]",
+        first_clause,
+        maxsplit=1,
+        flags=re.I,
+    )[0].strip()
+    if not head:
+        return None
+
+    if _INDEP_ACCESSORY_HEAD_RE.search(head):
+        return "独立配件/耗材"
+    if not re.search(r"\b(?:feeder|feeders|dispenser|dispensers)\b", head, re.I):
+        if _INDEP_ICE_OR_BOWL_RE.search(head):
+            return "独立替换碗" if "bowl" in head.lower() else "独立配件/耗材"
+    return None
+
+
+def match_rule_exclusion_hint(title: str, filter_prompt: dict | None) -> str:
+    """检查标题是否命中词表排除词（仅作提醒交由大模型语义复核，不单独硬杀）。"""
+    tl = str(title or "").lower()
+    if not tl or not isinstance(filter_prompt, dict):
+        return ""
+    for key, label in (
+        ("hard_exclude", "硬排除词"),
+        ("accessories", "配件词"),
+        ("consumables", "耗材词"),
+    ):
+        for term in filter_prompt.get(key) or []:
+            t = str(term or "").strip().lower()
+            if t and t in tl:
+                return f"命中{label}: {t}"
+    return ""
+
+
 STEP10_SCOPE_RULES = [
-    "先判定每件实际出售的商品是否属于当前类目产品定义，输出 unit_scope：target=单件属于目标类目，other=单件明确不属于，uncertain=归属存疑。适用于电器和非电器。",
-    "同类商品的两件装、多件装都保留。包装数量不能作为剔除理由。单卖配件与包含配件的目标商品须区分。",
+    "先判定每件实际出售的商品是否属于当前类目产品定义，输出 unit_scope：target=单件属于目标类目，other=单件明确不属于（含跨类目组合款/单卖配件），uncertain=归属存疑。适用于电器和非电器。",
+    "同类商品的两件装、多件装都保留，包装数量不能作为剔除理由。单卖配件与包含配件的目标商品须区分：同一目标类目主机搭配其自身配套配件、替换件或消耗品（无论附带多少件耗材、替换件或配套垫/支架等附属件）的套装/Bundle 均属于同类目配套组合，不属于跨类目组合款，必须保留；单独售卖的配件、替换件或消耗品必须剔除。",
+    "跨类目组合款（Bundle/Combo）必须剔除：只有将当前目标类目商品与另一独立主品类商品捆绑组合售卖（例如同时打包两种不同品类的主机设备）才属于跨类目组合款；即使包含目标类目商品，也必须判为剔除（unit_scope=other、keep=false），并在 exclusion_quote 中摘录标题或卖点中证明包含另一独立主品类商品的原文片段。",
     "结合本 ASIN 的标题、卖点及页面类目路径判定。路径仅作佐证，路径缺失或与文本冲突时不得仅据此剔除。",
-    "明确为不相关商品或不符合当前定义时，给出具体商品身份和依据，多件装剔除时在 exclusion_quote 中摘录标题或卖点中证明单件不相关的一段连续原文，不要拼接多段。证据不足时保留待复核。",
+    "明确为不相关商品、跨类目组合款或不符合当前定义时，给出具体商品身份和依据；剔除多件装或组合款时在 exclusion_quote 中摘录标题或卖点中证明单件不相关或属于跨类目组合的一段连续原文，不要拼接多段。证据不足时保留待复核。",
 ]
 
 
@@ -116,6 +190,9 @@ def build_judgment_prompt(filter_prompt: dict, records: list[dict]) -> str:
         line = f"{i}. 标题: {title}\n   卖点: {bullets_text}"
         if (filter_prompt or {}).get("step10_scope"):
             line += f"\n   页面类目路径: {rec.get('category_path') or '未提供'}"
+        hint = match_rule_exclusion_hint(title, filter_prompt)
+        if hint:
+            line += f"\n   规则初筛提示: {hint}（请区分自带配件的主机 vs 单独配件/非目标品）"
         lines.append(line)
     record_block = "\n".join(lines)
     fp = filter_prompt or {}
@@ -252,6 +329,21 @@ def judge_batch(
     total = len(records)
     out: dict[int, dict] = {}
 
+    # 前置硬规则直拦：命中 100% 通用纯替换件/适配句式时直接剔除，不浪费大模型调用
+    pre_dropped = 0
+    for i, rec in enumerate(records):
+        acc_label = match_hard_accessory_pattern(str(rec.get("title") or ""))
+        if acc_label:
+            out[i] = dict(rec, keep=False, reason=f"前置硬规则剔除(命中通用配件/替换件句式: {acc_label})")
+            pre_dropped += 1
+    llm_indices = [i for i in range(total) if i not in out]
+    if pre_dropped and log:
+        log(f"前置硬规则直拦通用配件/替换件 {pre_dropped}/{total} 条，剩余 {len(llm_indices)} 条送大模型结合规则语义判定")
+    if not llm_indices:
+        kept = [out[i] for i in range(total) if out[i]["keep"]]
+        dropped = [out[i] for i in range(total) if not out[i]["keep"]]
+        return kept, dropped
+
     def _judge_one(gidx: int, tag: str) -> bool:
         """单条独立判定: 重试 max_tries 次; 成功写 out 返回 True, 否则兜底写 out 返回 False。"""
         rec = records[gidx]
@@ -291,14 +383,15 @@ def judge_batch(
     # ---- 显式逐条模式(batch_size<=1) ----
     if batch_size <= 1:
         fail_cnt = 0
-        for gidx in range(total):
+        llm_total = len(llm_indices)
+        for pos, gidx in enumerate(llm_indices, 1):
             if not _judge_one(gidx, "逐条判定"):
                 fail_cnt += 1
-            if log and (gidx + 1) % 50 == 0:
-                log(f"逐条判定进度: {gidx + 1}/{total} "
-                    f"(保留 {sum(1 for i in range(gidx + 1) if out[i]['keep'])})")
-        if log and (fail_cnt or total % 50):
-            log(f"逐条判定完成: {total} 条, 重试后仍失败 {fail_cnt} 条"
+            if log and pos % 50 == 0:
+                log(f"逐条判定进度: {pos}/{llm_total} "
+                    f"(保留 {sum(1 for idx in llm_indices[:pos] if out[idx]['keep'])})")
+        if log and (fail_cnt or llm_total % 50):
+            log(f"逐条判定完成: {llm_total} 条, 重试后仍失败 {fail_cnt} 条"
                 f"({('兜底保留待复核' if fallback_keep else '兜底剔除')})")
         kept = [out[i] for i in range(total) if out[i]["keep"]]
         dropped = [out[i] for i in range(total) if not out[i]["keep"]]
@@ -347,7 +440,7 @@ def judge_batch(
         return still
 
     phases = [("首轮过滤", batch_size), ("集中重发", batch_size), ("拆小(2条/批)", 2)]
-    pending = list(range(total))
+    pending = list(llm_indices)
     for pname, size in phases:
         if not pending:
             break

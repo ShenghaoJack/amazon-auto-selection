@@ -42,6 +42,7 @@ from core import (
     warn_missing,
 )
 from core.http_client import HttpFetcher
+from core.traffic_fields import parse_monthly_sales_min
 from core.currency import SITE_CURRENCY, currency_conflict, currency_markers, strip_currency
 from steps._month_fallback import is_recent30  # noqa: E402
 from steps.base import BaseStep, StepContext
@@ -193,7 +194,7 @@ _PRICE_PATTERNS = (
 class Step14TrafficSplit(BaseStep):
     number = 14
     title = "流量拆分"
-    description = "FR-14: 变体明细/流量来源/竞品数据关联合并, 流量占比拆分与缺失字段补齐, 输出 3 sheet 拆分结果表"
+    description = "FR-14: 关联变体、流量及竞品数据，按流量占比拆分销量。每次正式运行在线扩搜并单独输出 12 个月变体销量。"
     artifacts = ["14_流量拆分/流量拆分数据-需人工补充.xlsx"]
     archive_dirs = ["14_流量拆分"]
 
@@ -238,6 +239,11 @@ class Step14TrafficSplit(BaseStep):
         detail = self._fill_logistics(ctx, detail)
         detail = self._calc_listed_days(ctx, detail)
         self._export(ctx, raw, detail)
+        if not ctx.dry_run:
+            from tools.brand_monthly_split.runner import run_step14_branch
+            self.log(ctx, "开始品牌扩搜 14.1–14.6，在线采集本轮数据")
+            path = run_step14_branch(ctx)
+            self.log(ctx, f"品牌扩搜 14.1–14.6 完成，月度数据 {path}")
 
     def _detail_path(self, ctx: StepContext) -> str:
         return ctx.resolve_artifact(f"{ctx.config.cat}-父项变体明细.xlsx")
@@ -553,8 +559,7 @@ class Step14TrafficSplit(BaseStep):
         return df
 
     def _min_sales(self, ctx: StepContext) -> float:
-        value = ctx.config.get("MONTHLY_SALES_MIN", 10)
-        return float(10 if value is None or value == "" else value)
+        return parse_monthly_sales_min(ctx.config.get("MONTHLY_SALES_MIN"))
 
     def _fill_brand(self, ctx: StepContext, df: pd.DataFrame) -> pd.DataFrame:
         self.log(ctx, "9. 品牌填补(本地推断 -> 网页补抓 -> 兜底'未知')")

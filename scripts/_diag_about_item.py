@@ -9,7 +9,7 @@ from core.http_client import HttpFetcher
 cfg = Config.load("config.cb.yaml")
 cookie = str(cfg.get("COOKIE", "") or "") or None
 http = HttpFetcher(cfg, cookie=cookie)
-resp = http.get("https://www.amazon.com/dp/B03A125F64")
+resp = http.get("https://www.amazon.com/dp/B00005JRI9")
 print("状态:", getattr(resp, "status_class", "?"), "| 长度:", len(getattr(resp, "text", "") or ""))
 html = getattr(resp, "text", "") or ""
 

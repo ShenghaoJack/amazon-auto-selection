@@ -24,6 +24,18 @@ from pathlib import Path
 
 _PLACEHOLDER = re.compile(r"(xxx|template|示例|样例|placeholder|YYYYMM|your-category)", re.I)
 
+# 创建向导确定任务范围；创建后这些字段只允许管理员调整。
+CATEGORY_CREATION_KEYS = (
+    "CAT", "LIST_URLS", "SITE", "MARKET",
+    "TRAFFIC_MONTH", "COMPETITOR_MONTH", "TREND_MONTH",
+)
+
+
+def readonly_category_keys(values: dict, role: str) -> tuple[str, ...]:
+    if role == "admin" or is_placeholder_cat(str(values.get("CAT") or "").strip()):
+        return ()
+    return CATEGORY_CREATION_KEYS
+
 
 def is_placeholder_cat(cat: str) -> bool:
     return (not cat) or bool(_PLACEHOLDER.search(cat))

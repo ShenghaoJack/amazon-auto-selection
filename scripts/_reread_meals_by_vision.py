@@ -22,7 +22,7 @@ FN = "Automatic Cat Feeders-最终销量拆分结果-产品属性提炼版-单�
 P = os.path.join(DESK, FN)
 CFG = os.path.join("data", "Air Purifiers for Home Pets-US-202608", "config.yaml")
 
-WANT = ["B015E6715D", "B0A91EC273", "B07DCBC264", "B0B82EEE1B", "B0A8320E61"]
+WANT = ["B0GVS9DMPG", "B0GVSDNK4L", "B0GT98NS1M", "B0GT8XX5BB", "B0H5B2HYS1"]
 
 PROMPT = """这是同一款自动猫/狗喂食器的商品图片（多张，按顺序编号）。
 请只在图片**明确写出**文字时作答，找出规格表 / 卖点面板里关于「每日最大餐数」的标称。

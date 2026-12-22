@@ -1,0 +1,143 @@
+// Offline DOM checks for the design prototype; not a browser or backend test.
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const { pathToFileURL } = require('node:url');
+
+async function main() {
+  const html = fs.readFileSync(path.join(__dirname, 'prototype.html'), 'utf8');
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+  scripts.forEach(script => new vm.Script(script));
+  const staticMarkup = html.replace(/<script>[\s\S]*?<\/script>/g, '');
+  const ids = [...staticMarkup.matchAll(/\sid="([^"]+)"/g)].map(match => match[1]);
+  assert.equal(ids.length, new Set(ids).size, 'Element IDs must be unique');
+  assert.equal(/\bfetch\s*\(|XMLHttpRequest|WebSocket/.test(scripts.join('')), false, 'Prototype must not call business APIs');
+  const report = { kind: 'offline-dom', browserVisualQA: false, checks: ['JavaScript syntax', 'Unique element IDs', 'No business API calls'] };
+  const library = process.argv[2];
+  if (!library) {
+    report.note = 'DOM interaction checks require a happy-dom module path as the first argument.';
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    return;
+  }
+  const { Window } = await import(pathToFileURL(library).href);
+  const window = new Window({ url: 'https://prototype.invalid/' });
+  const document = window.document;
+  document.write(html.replace(/<script>[\s\S]*?<\/script>/g, ''));
+  scripts.forEach(script => window.eval(script));
+  const $ = id => document.getElementById(id);
+  const click = selector => {
+    const element = document.querySelector(selector);
+    assert.ok(element, 'Missing control: ' + selector);
+    element.click();
+  };
+  const input = (element, value) => {
+    element.value = value;
+    element.dispatchEvent(new window.Event('input', { bubbles: true }));
+  };
+  const scenario = value => {
+    $('scenarioSelect').value = value;
+    $('scenarioSelect').dispatchEvent(new window.Event('change', { bubbles: true }));
+  };
+  assert.equal(document.querySelectorAll('.stage').length, 8);
+  assert.equal($('workspace').hidden, false);
+  assert.match($('bannerTitle').textContent, /等待你确认/);
+  report.checks.push('Initial waiting state and eight stages');
+
+  click('[data-view="review"]');
+  assert.equal($('review').hidden, false);
+  const mapping = document.querySelector('.mapping');
+  input(mapping, '');
+  assert.equal($('confirmVocab').disabled, true);
+  click('#saveVocab');
+  assert.equal(document.querySelector('.revision').textContent, 'r7');
+  input(mapping, '食品接触用不锈钢');
+  scenario('completed');
+  assert.equal($('scenarioSelect').value, 'waiting', 'Dirty edits must block scenario switching');
+  click('#saveVocab');
+  assert.equal(document.querySelector('.revision').textContent, 'r8');
+  assert.equal($('confirmVocab').disabled, false);
+  click('#confirmVocab');
+  assert.equal($('workspace').hidden, false);
+  assert.match($('bannerTitle').textContent, /正在执行标准化/);
+  assert.equal($('pendingBadge').hidden, true);
+  report.checks.push('Blank value rejected', 'Dirty state blocks confirmation and scenario changes', 'Save increments revision', 'Confirm resumes standardization');
+
+  click('#bannerAction');
+  assert.match($('bannerTitle').textContent, /已中断/);
+  click('#bannerAction');
+  assert.match($('bannerTitle').textContent, /正在执行标准化/);
+  scenario('resource');
+  assert.match($('bannerTitle').textContent, /等待可用资源/);
+  click('#bannerAction');
+  assert.ok(document.querySelector('.drawer'));
+  click('[data-action="closeDrawer"]');
+  assert.equal(document.querySelector('.drawer'), null);
+  scenario('completed');
+  assert.equal($('deliveryStatus').textContent, '已审核交付');
+  report.checks.push('Stop and resume states', 'Resource wait and details drawer', 'Completed delivery state');
+
+  scenario('waiting');
+  click('[data-stage="2"]');
+  assert.match($('agentTitle').textContent, /竞品采集/);
+  click('[data-tab="calls"]');
+  assert.equal($('calls').hidden, false);
+  assert.equal($('overview').hidden, true);
+  click('[data-view="tasks"]');
+  input($('taskSearch'), 'no-such-task');
+  assert.match($('taskRows').textContent, /没有匹配/);
+  input($('taskSearch'), 'wf-demo-01');
+  assert.equal($('taskCount').textContent, '1 个示例任务');
+  click('[data-view="compare"]');
+  assert.equal($('compare').hidden, false);
+  assert.equal(document.querySelectorAll('#oldSteps span').length, 21);
+  click('#themeToggle');
+  assert.equal(document.documentElement.dataset.theme, 'light');
+  click('[data-view="artifacts"]');
+  click('[data-action="evidence"]');
+  assert.ok(document.querySelector('.drawer'));
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(document.querySelector('.drawer'), null);
+  report.checks.push('Stage selection and detail tabs', 'Task search and empty state', 'Comparison and 21 legacy steps', 'Theme switching', 'Evidence drawer and Escape');
+  assert.equal(document.querySelector('#drawerRoot').textContent, '');
+  scenario('waiting');
+  click('[data-view="tasks"]');
+  input($('taskSearch'), '');
+  const row = id => document.querySelector('[data-task-row="' + id + '"]');
+  const status = id => row(id).querySelector('.pill').textContent;
+  assert.equal(document.querySelectorAll('[data-task-row]').length, 6);
+  assert.equal(status('wf-demo-02'), '执行中');
+  assert.equal(status('wf-demo-04'), '执行中');
+  assert.equal(status('wf-demo-05'), '等待资源');
+  const otherTaskBefore = row('wf-demo-04').textContent;
+  click('[data-task-command="stop"][data-task-id="wf-demo-02"]');
+  assert.equal(status('wf-demo-02'), '已中断');
+  assert.equal(row('wf-demo-04').textContent, otherTaskBefore);
+  assert.equal(status('wf-demo-01'), '等待处理');
+  assert.equal(status('wf-demo-05'), '执行中');
+  assert.equal(status('wf-demo-06'), '执行中');
+  assert.equal([...document.querySelectorAll('[data-task-row] .pill')].filter(x => x.textContent === '执行中').length, 3);
+  click('[data-task-command="resume"][data-task-id="wf-demo-02"]');
+  assert.equal(status('wf-demo-02'), '等待资源');
+  click('[data-task-detail="wf-demo-02"]');
+  assert.match(document.querySelector('.drawer').textContent, /wf-demo-02/);
+  click('[data-action="closeDrawer"]');
+  click('[data-task-command="stop"][data-task-id="wf-demo-05"]');
+  assert.equal(status('wf-demo-02'), '执行中');
+  assert.equal(status('wf-demo-05'), '已中断');
+  assert.equal(row('wf-demo-04').textContent, otherTaskBefore);
+  $('taskFilter').value = '已中断';
+  $('taskFilter').dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal(document.querySelectorAll('[data-task-row]').length, 1);
+  assert.ok(row('wf-demo-05'));
+  report.checks.push('Multiple running tasks and isolated workspace labels', 'Stopping one task preserves unrelated tasks', 'Released resources wake waiting tasks', 'Concurrency admission remains within demo capacity', 'Resume respects an occupied browser resource', 'Task detail targets its run ID', 'Multi-task filters preserve task-scoped controls');
+  report.result = 'PASS';
+  report.limitations = ['No browser layout, responsive screenshot or color contrast verification', 'No backend or LangGraph integration', 'New-task modal and file download require browser verification'];
+  fs.writeFileSync(path.join(__dirname, 'offline-checks.json'), JSON.stringify(report, null, 2) + '\n', 'utf8');
+  process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+  window.happyDOM.abort();
+}
+main().catch(error => {
+  process.stderr.write(error.stack + '\n');
+  process.exitCode = 1;
+});

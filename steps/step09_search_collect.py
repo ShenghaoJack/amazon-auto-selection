@@ -1,8 +1,8 @@
 """FR-09 搜索收集(浏览器自动化)。
 
 输入: 达标核心大词(FR-07 对全部候选判定为"达标"的词, 个数不限) + 长尾词 + 筛选结果
-      + 双榜清单(并入)
-输出: <CAT>-search-asins.json({keyword: [ASIN...]}) + <CAT>-search-asins-all.txt(全量去重 ASIN)
+      + 双榜清单(并入) + 步骤 03 剔除明细(从合并结果中排除)
+输出: <CAT>-search-asins.json({keyword: [ASIN...]}) + <CAT>-search-asins-all.txt(去重并排除步骤 03 已剔除的 ASIN)
 附档: <CAT>-search-verify.json({keyword: [{asin, title}]}, 断点可续) 
       + <CAT>-search-verify.csv(关键词×ASIN×标题×规则判定, 人工审计)
 
@@ -19,7 +19,7 @@
 
 逻辑: 关键词三态(2026-09-29) -> 开品门槛 -> 收集清单 = 核心词(全部)
       + 抓取词(五维度各取频率最高实体 × 搜索量最高的核心词, 最多 5 条; 见 _crawl_keywords)
-      -> 浏览器逐词搜索, 滚动加载后解析自然位结果卡(ASIN+标题) -> 并入双榜清单 -> 去重 -> 截图
+      -> 浏览器逐词搜索, 滚动加载后解析自然位结果卡(ASIN+标题) -> 并入双榜清单 -> 去重并排除步骤 03 已剔除的 ASIN -> 截图
 
 关键词三态(2026-09-29 用户口径, 详见 core/keyword_lists.py):
   自动 = FR-07 达标核心词(US)/站内搜索量前 N(非 US), 门槛口径与旧版完全一致;
@@ -43,6 +43,7 @@ import time
 from html import unescape
 from urllib.parse import quote_plus
 
+from core.amazon_variation import normalize_asin
 from core.category_config import (
     NON_US_QUALIFIED_TOP,
     is_us_site as _is_us_site,
@@ -64,6 +65,7 @@ from steps._keywords import (
     select_verified_first_longtails,
 )
 from steps.base import BaseStep, StepContext
+from steps.step03_filter_details import load_step03_exclusions
 
 _DP_ASIN_RE = re.compile(r"/dp/([A-Z0-9]{10})")
 _NOISE_PREFIXES = ("best", "cheap", "new")
@@ -93,7 +95,7 @@ _STOP_TERMS = {"for", "with", "and", "of", "the", "a", "an", "to", "in", "on", "
 class Step09SearchCollect(BaseStep):
     number = 9
     title = "搜索收集"
-    description = "FR-09: 浏览器逐词搜索自然位 ASIN(结果卡解析+标题快照+规则校验审计), 断点续爬, 并入双榜清单"
+    description = "FR-09: 浏览器逐词搜索自然位 ASIN(结果卡解析+标题快照+规则校验审计), 断点续爬, 合并双榜后排除步骤 03 已剔除的 ASIN"
 
     def validate_upstream(self, ctx: StepContext) -> None:
         self._cat = ctx.config.cat
@@ -831,7 +833,13 @@ class Step09SearchCollect(BaseStep):
             merged.extend(read_txt_lines(all_path))
         else:
             self.log(ctx, "双榜清单缺失, 跳过并入(仅搜索 ASIN)")
-        return _dedup(merged)
+        # 原始分词结果和校验快照仍用于断点续抓、审计。仅对步骤 10 的输入做排除。
+        unique = _dedup(merged)
+        excluded = load_step03_exclusions(ctx)
+        result = [a for a in unique if normalize_asin(a) not in excluded]
+        self.log(ctx, f"搜索与双榜合并去重 {len(unique)} 个，按步骤 03 排除 {len(unique) - len(result)} 个，"
+                      f"交给步骤 10 共 {len(result)} 个 ASIN")
+        return result
 
 
 def parse_keywords_file(lines: list[str]) -> tuple[list[str], list[str]]:
@@ -1038,22 +1046,35 @@ def _extract_result_items(html: str) -> list[dict]:
         if ad:
             rec["ad"] = True
         if not rec["title"]:
-            rec["title"] = _extract_title(seg)
+            rec["title"] = _extract_title(seg, asin=asin)
     for asin in order:
         if not info[asin]["ad"]:
             items.append({"asin": asin, "title": info[asin]["title"]})
     return items
 
 
-def _extract_title(segment: str) -> str:
-    """取结果卡片段里的商品标题文本(2026-09-09 拓宽兜底, 适配客户端渲染/结构漂移)。
+_BAD_TITLE_EXACT = frozenset({
+    "compare", "sponsored", "advertisement", "quick look", "see options",
+    "shop now", "learn more", "visit the store", "amazon's choice",
+    "amazon's choice: overall pick", "overall pick", "best seller",
+})
 
-    候选依次取**第一个非空**: ①卡内 h2 文本 → ②卡内 /dp/ 锚点内部文本(≥3字)
-    → ③/dp/ 锚点 aria-label → ④h2 aria-label → ⑤a.a-link-normal 内文本
-    → ⑥span.a-size-base-plus/a-size-mini 文本 → ⑦span.a-color-base 文本
-    → ⑧span.a-text-normal 文本 → ⑨img alt。全空返回 ""(标"无标题快照/待人工")。
-    """
-    seg = (segment or "")[:6000]
+
+def _is_usable_title(text: str) -> bool:
+    s = (text or "").strip()
+    if len(s) < 3:
+        return False
+    low = s.lower()
+    if low in _BAD_TITLE_EXACT:
+        return False
+    if low.startswith(("amazon's choice", "best seller", "sponsored", "compare ")):
+        return False
+    return True
+
+
+def _extract_title(segment: str, asin: str = "") -> str:
+    """取结果卡片段里的商品标题文本（过滤品牌短标签/Compare/徽标，优先取完整商品标题）。"""
+    seg = (segment or "")[:12000]
 
     def _clean(body: str) -> str:
         text = _TAG_RE.sub(" ", body or "")
@@ -1061,51 +1082,71 @@ def _extract_title(segment: str) -> str:
         text = re.sub(r"\s+", " ", text).strip()
         return text[:300]
 
-    m = _H2_RE.search(seg)
-    if m:
+    def _looks_full(t: str) -> bool:
+        return _is_usable_title(t) and (" " in t or len(t) >= 15)
+
+    fallback = ""
+
+    # 1. 扫描卡片内所有 <h2>（含 aria-label），跳过品牌短标题 / Compare，优先取完整主标题
+    h2_cands: list[str] = []
+    for m in _H2_RE.finditer(seg):
         t = _clean(m.group(1))
-        if t:
-            return t
+        if _is_usable_title(t):
+            h2_cands.append(t)
+    for m in _H2_ARIA_RE.finditer(seg):
+        t = unescape(m.group(1)).strip()[:300]
+        if _is_usable_title(t):
+            h2_cands.append(t)
+    full_h2 = [t for t in h2_cands if _looks_full(t)]
+    if full_h2:
+        return max(full_h2, key=len)
+    if h2_cands:
+        fallback = max(h2_cands, key=len)
+
+    # 2. 优先匹配指向当前 ASIN 的 /dp/ 链接文本与 aria-label
+    dp_cands: list[str] = []
+    if asin:
+        dp_asin_re = re.compile(
+            rf'<a[^>]*href="[^"]*/dp/{re.escape(asin)}[^"]*"[^>]*>(.*?)</a>', re.I | re.S
+        )
+        for m in dp_asin_re.finditer(seg):
+            t = _clean(m.group(1))
+            if _is_usable_title(t):
+                dp_cands.append(t)
     for m in _DP_ANCHOR_RE.finditer(seg):
         t = _clean(m.group(1))
-        if t and len(t) >= 3:
-            return t
+        if _is_usable_title(t):
+            dp_cands.append(t)
     for m in re.finditer(
             r'<a[^>]*href="[^"]*/dp/[^"]*"[^>]*aria-label="([^"]+)"', seg, re.I | re.S):
-        t = unescape(m.group(1)).strip()
-        if t:
-            return t[:300]
-    m = _H2_ARIA_RE.search(seg)
-    if m:
-        t = unescape(m.group(1)).strip()
-        if t:
-            return t[:300]
-    for m in re.finditer(
-            r'<a[^>]*class="[^"]*a-link-normal[^"]*"[^>]*>(.*?)</a>', seg, re.S):
-        t = _clean(m.group(1))
-        if t and len(t) >= 3:
-            return t
-    for m in re.finditer(
-            r'<span[^>]*class="[^"]*a-size-(?:base-plus|mini)[^"]*"[^>]*>(.*?)</span>',
-            seg, re.S):
-        t = _clean(m.group(1))
-        if t and len(t) >= 3:
-            return t
-    for m in re.finditer(
-            r'<span[^>]*class="[^"]*a-color-base[^"]*"[^>]*>(.*?)</span>', seg, re.S):
-        t = _clean(m.group(1))
-        if t and len(t) >= 3:
-            return t
-    for m in re.finditer(
-            r'<span[^>]*class="[^"]*a-text-normal[^"]*"[^>]*>(.*?)</span>', seg, re.S):
-        t = _clean(m.group(1))
-        if t and len(t) >= 3:
-            return t
-    for m in re.finditer(r'<img[^>]*alt="([^"]+)"', seg, re.I):
-        t = unescape(m.group(1)).strip()
-        if t and len(t) >= 3:
-            return t[:300]
-    return ""
+        t = unescape(m.group(1)).strip()[:300]
+        if _is_usable_title(t):
+            dp_cands.append(t)
+    full_dp = [t for t in dp_cands if _looks_full(t)]
+    if full_dp:
+        return max(full_dp, key=len)
+    if dp_cands and len(max(dp_cands, key=len)) > len(fallback):
+        fallback = max(dp_cands, key=len)
+
+    # 3. 兜底：img alt / 标题 span（跳过徽标与控件词）
+    for pat in (
+        r'<img[^>]*alt="([^"]+)"',
+        r'<span[^>]*class="[^"]*a-text-normal[^"]*"[^>]*>(.*?)</span>',
+        r'<span[^>]*class="[^"]*a-size-(?:base-plus|mini)[^"]*"[^>]*>(.*?)</span>',
+        r'<a[^>]*class="[^"]*a-link-normal[^"]*"[^>]*>(.*?)</a>',
+        r'<span[^>]*class="[^"]*a-color-base[^"]*"[^>]*>(.*?)</span>',
+    ):
+        cands = []
+        for m in re.finditer(pat, seg, re.I | re.S):
+            t = _clean(m.group(1)) if "<" in m.group(1) else unescape(m.group(1)).strip()[:300]
+            if _is_usable_title(t):
+                cands.append(t)
+        full_c = [t for t in cands if _looks_full(t)]
+        if full_c:
+            return max(full_c, key=len)
+        if cands and len(max(cands, key=len)) > len(fallback):
+            fallback = max(cands, key=len)
+    return fallback
 
 
 def _verify_relevance(word: str, title: str) -> tuple[str, str]:

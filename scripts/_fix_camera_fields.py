@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """摄像头字段收口：
-  ① 行187 B020BFBAFF  分辨率 4K → 未明确（重力式喂食器无摄像头，"4K"系 OCR 把 `2．4K` 误读）
-  ② 行134 B037AA1140  摄像头 是 → 未明确（其 OCR 摘要原文明写 `this product does not have a camera`）
-  ③ 行362 B0A5E34961  摄像头 是 → 未明确（它是 Slow Feeder Bowl 慢食碗，卖点说的是"适配带摄像头的喂食器"）
+  ① 行187 B0DPQMCR65  分辨率 4K → 未明确（重力式喂食器无摄像头，"4K"系 OCR 把 `2．4K` 误读）
+  ② 行134 B0G1BYQ1CW  摄像头 是 → 未明确（其 OCR 摘要原文明写 `this product does not have a camera`）
+  ③ 行362 B0FPMNJY3M  摄像头 是 → 未明确（它是 Slow Feeder Bowl 慢食碗，卖点说的是"适配带摄像头的喂食器"）
   ④ 行98/247/341：摄像头=是但分辨率未明确 → high + 全部图片看图补
 同步 属性证据摘要 / 图片核心卖点 / 图片理解结论（追加修正标记）/ 属性证据审计 / 提取说明。
 """
@@ -61,11 +61,11 @@ def set_sum(col, r, pat, repl):
 
 
 # ---------- ①②③ 三处明确错误
-errs = [("B020BFBAFF", RES, "未明确", SEG_RES, "摄像头分辨率=未明确",
+errs = [("B0DPQMCR65", RES, "未明确", SEG_RES, "摄像头分辨率=未明确",
          "原判 4K 系图片 OCR 把 `2．4K` 误读；该机为重力式喂食器，无摄像头"),
-        ("B037AA1140", CAM, "未明确", SEG_CAM, "摄像头=未明确",
+        ("B0G1BYQ1CW", CAM, "未明确", SEG_CAM, "摄像头=未明确",
          "该行 OCR 摘要原文即写明 `this product does not have a camera`"),
-        ("B0A5E34961", CAM, "未明确", SEG_CAM, "摄像头=未明确",
+        ("B0FPMNJY3M", CAM, "未明确", SEG_CAM, "摄像头=未明确",
          "该 listing 为 PETLIBRO 慢食碗；卖点说的是「适配带摄像头的喂食器」，非本机带摄像头")]
 fixed = []
 for asin, col, val, pat, repl, why in errs:
@@ -91,7 +91,7 @@ PROMPT = """这是同一款宠物喂食器的商品图片（多张，按顺序�
 cfg = Config.load(CFG)
 llm = LLMClient(cfg)
 fills = []
-for asin in ("B04042A7EF", "B00AE1A633", "B09A31797F"):
+for asin in ("B0FNMLS2VF", "B0GKQ7ZWTR", "B0H1VBZFKW"):
     r = by_asin[asin]
     imgs, seen = [], set()
     for c in ("图片链接", "图片证据URL"):

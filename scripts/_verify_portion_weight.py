@@ -17,7 +17,7 @@ FN = "Automatic Cat Feeders-最终销量拆分结果-产品属性提炼版-单�
 P = os.path.join(DESK, FN)
 CFG = os.path.join("data", "Air Purifiers for Home Pets-US-202608", "config.yaml")
 COL = "单份克重（g/份）"
-WANT = ["B047043728", "B0039CCED8", "B063EB0692", "B0911E1472", "B0E1C94242"]
+WANT = ["B0G4MBJN3F", "B0GZZ786DV", "B0DRCZJ314", "B0DHXPVQBS", "B0FQMXT2V1"]
 
 PROMPT = """这是同一款宠物喂食器（多为**湿粮/冷藏**喂食器）的商品图片（多张，按顺序编号）。
 请找出**单份克重**——即「一格/一餐装多少克食物」（per portion / per meal weight，英文常见

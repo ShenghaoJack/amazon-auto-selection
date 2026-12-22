@@ -136,6 +136,9 @@ def df_to_excel(path: str, sheets: dict[str, pd.DataFrame]) -> str:
     """多 sheet 写出; 文件被占用时换时间戳名, 返回实际写入路径。"""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     target = _unique_if_locked(path)
+    # openpyxl 保存时先把每个 sheet 写到系统临时目录; 长任务中该目录可能已被清理 → 先自愈重建
+    from core.tempdir import ensure_tempdirs
+    ensure_tempdirs()
     with pd.ExcelWriter(target, engine="openpyxl") as writer:
         for name, df in sheets.items():
             df.to_excel(writer, sheet_name=str(name)[:31], index=False)

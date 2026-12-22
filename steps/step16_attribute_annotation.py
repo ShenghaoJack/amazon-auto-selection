@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 
 from core import read_excel_sheet, require_file
-from core.errors import StepDataError, StepFailedError
+from core.errors import LLMError, StepDataError, StepFailedError
 from steps.base import BaseStep, StepContext
 from tools.attr_stability.spec import (
     SPEC_STATUS_PENDING,
@@ -51,6 +51,7 @@ from tools.attr_stability.synonym_layer import (
     canonical_name as _syn_canonical_name,
     load_layer as _syn_load_layer,
 )
+from tools.attr_stability.feature_groups import MULTI_VALUE_GUIDANCE, is_product_type, step16_attributes
 from tools.attr_stability.global_merge import combine_merge_hints
 from tools.cat_report.engine import choose_price_bands
 
@@ -128,6 +129,17 @@ def normalize_step16_run_mode(raw) -> str:
     """规范化步骤16执行模式：rolling(长期滚动锚定, 默认) | cold(临时/新类目全新V2) | reuse(复用已有属性集跳过抽取)。"""
     s = str(raw or "").strip().lower()
     return s if s in STEP16_RUN_MODES else "rolling"
+
+
+def step16_mode_for_period(config):
+    """按实际数据周期决定提取模式，最近30天使用冷启动。"""
+    from steps._month_fallback import is_recent30
+    cat = str(config.get("CAT") or "").strip()
+    if cat.upper().endswith("-RECENT30"):
+        return "cold"
+    period = config.get("TRAFFIC_MONTH") or config.get("COMPETITOR_MONTH")
+    return "cold" if is_recent30(period) else "rolling"
+
 
 
 def spec_extraction_settings(config) -> dict:
@@ -312,27 +324,17 @@ def _attr_synonym_key(name: str) -> str:
         s = s[:-2] + "等级"                # X级数 → X等级
     if "可水洗" in s:
         s = s.replace("可水洗", "可清洗")    # 可水洗 → 可清洗
-    if "预过滤网" in s:
-        s = s.replace("预过滤网", "预滤网")   # 预过滤网 → 预滤网
-    if "滤芯" in s:
-        s = s.replace("滤芯", "滤网")        # 滤芯 → 滤网
     if "电源" in s:
         s = s.replace("电源", "供电")        # 电源X → 供电X
     if "操控" in s:
         s = s.replace("操控", "控制")        # 操控X → 控制X
     if s.startswith("专为") and s.endswith("设计"):
         s = "适用" + s[2:-2]                # 专为X设计 → 适用X
-    # ★ 2026-10-21 第二批(仍来自冷启动跨运行实测的"同义不同名", 全是通用中文):
+    # ★ 通用中文词法归一（零类目词；特定领域同义交由同义词层与语义归并处理）:
     if s.startswith("产品") and s[2:] in ("尺寸", "重量", "长度", "宽度", "高度"):
         s = s[2:]                           # 产品尺寸/产品重量 → 尺寸/重量
-    if "滚轮" in s:
-        s = s.replace("滚轮", "轮子")        # 滚轮 → 轮子
     if "更换提示" in s:
         s = s.replace("更换提示", "更换提醒")  # 更换提示 → 更换提醒
-    if "甲醛净化" in s:
-        s = s.replace("甲醛净化", "甲醛去除")  # 甲醛净化 → 甲醛去除
-    if "过滤层数" in s:
-        s = s.replace("过滤层数", "滤网层数")  # 过滤层数 → 滤网层数
     return prefix + s
 
 
@@ -374,7 +376,8 @@ def _merge_synonym_duplicates(attrs: list, layer: dict | None = None) -> list:
         #   `_merge_synonym_duplicates` 的"两个变体都在才合并"永远触发不了 → 名字每次跑都变。
         #   直接用确定性的同义键当名字, 无论抽到哪个变体, 输出都一致。
         merged["name"] = key
-        merged["hint"] = max((str(a.get("hint") or "") for a in items), key=len)
+        _hints = [str(a.get("hint") or "") for a in items]
+        merged["hint"] = _tv_union_hints(max(_hints, key=len) if _hints else "", _hints)
         merged["runs"] = max(int(a.get("runs") or 0) for a in items)
         # 别名汇总(供全局词库沉淀): 组内所有原始名 + 各自已有的别名
         _als: set = set()
@@ -492,7 +495,6 @@ def _sample_columns(df) -> list[str]:
 _BARE_NAME_FIX = {
     "数量": "配件数量",      # 不说是谁的数量 → 按"随附件数"兜底(绝大多数类目都是这个含义)
     "规格": "尺寸规格",      # 缺对象的"规格"多半指尺寸
-    "类型": "产品类型",      # 缺对象的"类型"多半指产品类型
     "参数": None,            # 无法猜 → 只报警, 交人工
 }
 
@@ -527,34 +529,45 @@ def _fix_bare_names(attrs: list, log=None) -> list:
 
 
 def _normalize_bool_hints(attrs: list, log=None) -> int:
-    """把 ``是否*`` 属性的 hint 里"典型取值"强制收敛成 ``是 / 否 / 未明确``（2026-10-22）。
+    """把布尔属性（``是否*`` 或 hint 形态=布尔）的取值强制收敛成 ``是 / 否 / 未明确``。
 
-    为什么需要: 实测 `是否无线` 的 hint 写了「典型取值 否 / **有线插电式** / 是」——
-    这是**语义写法**，会让标注产出「有线插电式×24」这种非布尔值，下游按三态统计全部失效。
-    提示词里虽然已经禁止（规则 ② 的例外段），但 LLM 仍会偶尔写错，所以这里做确定性兜底。
-
-    只改「典型取值」那一段文字，不动 hint 的其它内容；已经是 是/否/未明确 的原样返回。
-    返回修正条数（0 = 全部合规）。
+    2026-12-18 升级（用户口径）:
+      · 形态声明与名字对齐：名字以 是否 开头、hint 却写「形态：单选/多选/数值/文本/尺寸」的，
+        改为「形态：布尔」；
+      · 取值段允许两种写法：「典型取值 ...」「取值：...」；
+      · 一律补齐 未明确；没有取值段时补一段；
+      · hint 形态=布尔 但名字不是 是否* 的（如「温控方式」）也收敛取值。
+    只改取值段与形态声明，不动 hint 其它内容。返回修正条数。
     """
-    import re
-    ok = {"是", "否", "未明确"}
-    rx = re.compile(r"典型取值[：:]?\s*([^；;。\n]+)")
+    ok = ("是", "否", "未明确")
     fixed = 0
     for a in attrs:
         nm = str(a.get("name") or "").strip()
-        if not nm.startswith("是否"):
-            continue
         hint = str(a.get("hint") or "")
-        m = rx.search(hint)
-        if not m:
+        is_bool = nm.startswith("是否") or bool(re.search(r"形态[：:]\s*(布尔|是否)", hint))
+        if not is_bool:
             continue
-        tv = [x.strip() for x in re.split(r"[/、,，]", m.group(1)) if x.strip()]
-        if all(x in ok for x in tv):
-            continue
-        a["hint"] = hint[:m.start(1)] + "是 / 否 / 未明确" + hint[m.end(1):]
-        fixed += 1
-        if log:
-            log("布尔属性取值归一: %s 的典型取值 %s → 是/否/未明确" % (nm, "/".join(tv[:6])))
+        new_hint = hint
+        if nm.startswith("是否"):
+            if re.search(r"形态[：:]\s*(单选|多选|数值|文本|尺寸|是否)", new_hint):
+                new_hint = re.sub(r"形态[：:]\s*(单选|多选|数值|文本|尺寸|是否)", "形态：布尔", new_hint, count=1)
+            elif not re.search(r"形态[：:]", new_hint):
+                new_hint = "形态：布尔；" + new_hint.lstrip()
+        old_vals = _tv_parse_values(new_hint)
+        keep = [v for v in old_vals if v in ok]
+        for v in ok:
+            if v not in keep:
+                keep.append(v)
+        if _TV_ANY_RX.search(new_hint):
+            if keep != old_vals:
+                new_hint = _tv_rewrite_hint(new_hint, keep)
+        else:
+            new_hint = (new_hint.rstrip() + "；取值：是 / 否 / 未明确") if new_hint.strip() else "形态：布尔；取值：是 / 否 / 未明确"
+        if new_hint != hint:
+            a["hint"] = new_hint
+            fixed += 1
+            if log:
+                log("布尔属性归一: %s → 形态：布尔；取值：是 / 否 / 未明确" % nm)
     return fixed
 
 
@@ -598,6 +611,293 @@ def _normalize_typical_values(attrs: list, log=None) -> int:
         fixed += 1
         if log:
             log("典型取值注入免责说明: %s" % nm)
+    return fixed
+
+
+# ---------------------------------------------------------------- 典型取值清洗 / 合并并集继承 (2026-12-17)
+# 「典型取值」在新版 hint 里写作「取值：A、B、C」/「典型取值：1.5L、2.5L」两套写法，均按取值段解析。
+_TV_ANY_RX = re.compile(r"(典型取值|取值)[：:]?\s*([^；;。\n]+)")
+_TV_MARKERS = frozenset({
+    "未明确", "未知", "不确定", "无数据", "不适用", "是", "否", "true", "false",
+})
+# 跨属性对照时忽略的通用词（避免“电池/材质/数量”这类词把无关属性串起来）
+_TV_GENERIC_TOKENS = frozenset({
+    "电池", "材质", "颜色", "方式", "数量", "尺寸", "重量", "容量", "产品", "配件", "功能",
+    "是否", "类型", "结构", "设计", "模式", "支持", "使用", "适用", "可以", "需要", "不锈",
+    "锈钢", "塑料", "其他", "以上", "未明", "明确",
+})
+
+
+def _tv_parse_values(hint) -> list[str]:
+    """解析 hint 中所有「典型取值 / 取值」段的取值（保序去重，去掉“仅为示例/不限于此”免责说明）。"""
+    out: list[str] = []
+    for m in _TV_ANY_RX.finditer(str(hint or "")):
+        raw = str(m.group(2) or "")
+        # 只去掉“仅为示例/不限于此”这类免责说明括号；取值自带的括号（如“无联网（纯按键）”）保留
+        for pm in re.finditer(r"[（(][^（）()]*[）)]", raw):
+            if ("不限于此" in pm.group(0)) or ("仅为常见示例" in pm.group(0)) or ("仅为示例" in pm.group(0)):
+                raw = raw[:pm.start()]
+                break
+        for x in re.split(r"\s+/\s+|(?<![A-Za-z0-9])/(?![A-Za-z0-9])|、|,|，", raw):
+            v = str(x).strip().strip("；;。 ")
+            if v and v not in out:
+                out.append(v)
+    return out
+
+
+def _tv_tokens(value: str) -> list[str]:
+    """把取值拆成词面 token（英文/数字词 + 中文整词与二元组），过滤通用词。"""
+    s = str(value or "").strip().lower()
+    toks: list[str] = []
+    for m in re.finditer(r"[a-z0-9]+(?:[.\-+][a-z0-9]+)*", s):
+        toks.append(m.group(0))
+    for m in re.finditer(r"[\u4e00-\u9fff]+", s):
+        ch = m.group(0)
+        if len(ch) >= 2:
+            toks.append(ch)
+            for i in range(len(ch) - 1):
+                toks.append(ch[i:i + 2])
+    return [t for t in toks if t and t not in _TV_GENERIC_TOKENS]
+
+
+def _tv_supported(value: str, text: str) -> bool:
+    """该取值是否能在 text（属性名/别名/维度/hint 依据）里找到词面依据。"""
+    v = str(value or "").strip().lower()
+    t = str(text or "").lower()
+    if not v or not t:
+        return False
+    if v in t:
+        return True
+    for tok in _tv_tokens(v):
+        if len(tok) == 1:
+            if re.search(r"(?<![a-z0-9])" + re.escape(tok) + r"(?![a-z0-9])", t):
+                return True
+        elif tok in t:
+            return True
+    return False
+
+
+def _tv_support_text(attr: dict) -> str:
+    """属性词面依据文本：属性名 + 别名 + 维度 + hint（去掉取值段后的判定依据）。"""
+    hint = _TV_ANY_RX.sub(" ", str(attr.get("hint") or ""))
+    return " ".join([
+        str(attr.get("name") or ""),
+        " ".join(str(x) for x in (attr.get("aliases") or [])),
+        str(attr.get("dim") or ""),
+        hint,
+    ])
+
+
+_TV_BOOL_VALUES = ("是", "否", "未明确")
+# 名字完全由这些泛化词组成的属性（如「核心」「附加辅助」），其取值不做本属性词面保护
+_TV_GENERIC_NAME_WORDS = (
+    "核心", "功能", "附加", "辅助", "其他", "其它", "综合", "基本", "主要",
+    "配置", "结构", "类型", "方式", "属性", "参数", "规格", "设计", "模式",
+    "选项", "开关", "提示", "提醒",
+)
+
+
+def _tv_shape(attr: dict) -> str:
+    """属性形态：bool / numeric / enum。"""
+    nm = str(attr.get("name") or "").strip()
+    hint = str(attr.get("hint") or "")
+    if nm.startswith("是否") or re.search(r"形态[：:]\s*(是否|布尔)", hint):
+        return "bool"
+    if re.search(r"形态[：:]\s*(数值|文本|尺寸)", hint):
+        return "numeric"
+    return "enum"
+
+
+def _tv_is_generic_name(name: str) -> bool:
+    """属性名是否完全由泛化词组成（核心 / 附加辅助 / 功能 …）——没有具体对象。"""
+    nm = re.sub(r"[\s_/\\-]+", "", str(name or "").strip())
+    if not nm:
+        return True
+    rest = nm
+    for w in _TV_GENERIC_NAME_WORDS:
+        rest = rest.replace(w, "")
+    return rest == ""
+
+
+def _tv_rewrite_hint(hint: str, values: list[str]) -> str:
+    """把 hint 第一个取值段改写为 values（保留“（…）”免责后缀与原分隔符风格）。"""
+    hint = str(hint or "")
+    m = _TV_ANY_RX.search(hint)
+    if m is None:
+        if not values:
+            return hint
+        sep = "；" if hint.strip() else ""
+        return hint.rstrip() + sep + "典型取值 " + " / ".join(values)
+    raw = m.group(2)
+    cut = len(raw)
+    for ch in ("（", "("):
+        idx = raw.find(ch)
+        if 0 <= idx < cut:
+            cut = idx
+    suffix = raw[cut:]
+    head = raw[:cut]
+    sep = "、" if ("、" in head and " / " not in head) else " / "
+    if not values:
+        return (hint[:m.start()] + hint[m.end():]).strip()
+    new_raw = sep.join(values) + suffix
+    return hint[:m.start(2)] + new_raw + hint[m.end(2):]
+
+
+def _tv_union_hints(primary: str, others) -> str:
+    """合并属性典型取值并集继承：把被并入来源 hint 的取值并到 primary 的取值段里。
+
+    2026-12-18: primary 是布尔形态（形态：布尔/是否）时不做并集——布尔取值只能是 是/否/未明确。
+    """
+    primary = str(primary or "")
+    if re.search(r"形态[：:]\s*(布尔|是否)", primary):
+        return primary
+    vals = _tv_parse_values(primary)
+    for h in (others or []):
+        for v in _tv_parse_values(h):
+            if v not in vals:
+                vals.append(v)
+    if not vals:
+        return primary
+    if not _tv_parse_values(primary):
+        if "取值" in primary:
+            return primary.rstrip() + "；取值：" + "、".join(vals)
+        sep = "；" if primary.strip() else ""
+        return primary.rstrip() + sep + "典型取值 " + " / ".join(vals)
+    return _tv_rewrite_hint(primary, vals)
+
+
+def _clean_typical_values(attrs: list, log=None) -> int:
+    """去掉与当前属性不符的典型取值（2026-12-17 用户口径 + 2026-12-18 补充）。
+
+    判定（2026-12-18 补充后）：
+      · 布尔属性不再整类跳过：强制只保留 是 / 否 / 未明确（并补齐 未明确）；
+      · 数值/文本形态属性不参与（数值本来就不靠词面判断）；
+      · 名字完全由泛化词组成的属性（核心 / 功能 / 附加 / 辅助 / 其他 / 综合 …）：取值只要同时出现
+        在其它属性的取值列表里就删除（不再要求本属性词面找不到）；
+      · 其余：取值能在本属性（属性名/别名/维度/hint 依据）里找到词面依据 → 保留；
+        找不到，但出现在【其他属性的取值列表】里、且能在那个属性里找到词面依据 → 删除；
+        两者都不满足 → 保守保留，避免误删。
+    返回被清洗过的属性数。
+    """
+    items = [a for a in (attrs or []) if isinstance(a, dict)]
+    texts = {str(a.get("name") or "").strip(): _tv_support_text(a) for a in items}
+    tvs = {str(a.get("name") or "").strip(): _tv_parse_values(a.get("hint")) for a in items}
+    fixed = 0
+    for a in items:
+        nm = str(a.get("name") or "").strip()
+        if not nm:
+            continue
+        shape = _tv_shape(a)
+        if shape == "numeric":
+            continue
+        hint = str(a.get("hint") or "")
+        vals = _tv_parse_values(hint)
+        if shape == "bool":
+            keep = [v for v in vals if v in _TV_BOOL_VALUES]
+            for v in _TV_BOOL_VALUES:
+                if v not in keep:
+                    keep.append(v)
+            if keep != vals:
+                a["hint"] = _tv_rewrite_hint(hint, keep)
+                fixed += 1
+                if log:
+                    log("布尔属性取值归一: %s 去掉 %s" % (nm, " / ".join(v for v in vals if v not in keep)[:80]))
+            continue
+        if not vals:
+            continue
+        generic = _tv_is_generic_name(nm)
+        keep: list[str] = []
+        dropped: list[str] = []
+        _POLARITY_TOKENS = {"支持", "不支持", "有", "无", "是", "否"}
+        for v in vals:
+            if v.lower() in _TV_MARKERS or v in _POLARITY_TOKENS:
+                keep.append(v)
+                continue
+            if generic and any(
+                other != nm and _tv_supported(v, texts.get(other, ""))
+                for other in texts
+            ):
+                dropped.append(v)
+                continue
+            if _tv_supported(v, texts.get(nm, "")):
+                keep.append(v)
+                continue
+            foreign = any(
+                other != nm and v in tvs.get(other, ()) and _tv_supported(v, texts.get(other, ""))
+                for other in texts
+            )
+            (dropped if foreign else keep).append(v)
+        if not dropped:
+            continue
+        a["hint"] = _tv_rewrite_hint(hint, keep)
+        fixed += 1
+        if log:
+            log("典型取值清洗: %s 去掉 %s" % (nm, " / ".join(dropped[:6])))
+    return fixed
+
+
+_NUMERIC_UNIT_RX = re.compile(r"(?:单一单位|单位)[：:]\s*([A-Za-z%/\u4e00-\u9fff.]+)")
+_NUMERIC_VALUE_RX = re.compile(
+    r"^\s*([<≤>≥]?\s*\d+(?:\.\d+)?(?:\s*[-~～]\s*\d+(?:\.\d+)?)?)\s*([A-Za-z%/\u4e00-\u9fff]+)?\s*$"
+)
+
+
+def _normalize_numeric_hints(attrs: list, log=None) -> int:
+    """把数值属性的取值统一为声明的主单位（2026-12-18 用户口径）。
+
+    · 裸数字补单位（如 1.8 → 1.8L、<20 → <20dB、20-30 → 20-30天）；
+    · 其他单位的取值剔除（如声明 L 却写了 oz）；
+    · 定性描述（解析不成「数值/区间/比较符 + 单位」）剔除；
+    · 「未明确 / 不适用 / 无数据」等保留标记原样保留；
+    · 去重（1.8 与 1.8L 归一后只留一个）。
+    只改取值段。返回被修改的属性数。
+    """
+    fixed = 0
+    for a in attrs:
+        hint = str(a.get("hint") or "")
+        if not re.search(r"形态[：:]\s*(数值)", hint):
+            continue
+        m_unit = _NUMERIC_UNIT_RX.search(hint)
+        if not m_unit:
+            continue
+        unit = m_unit.group(1).strip()
+        if not unit:
+            continue
+        vals = _tv_parse_values(hint)
+        if not vals:
+            continue
+        keep: list[str] = []
+        changed = False
+        for v in vals:
+            sv = str(v).strip()
+            if sv in _TV_MARKERS or sv in {"无", "支持", "不支持"}:
+                if sv not in keep:
+                    keep.append(sv)
+                continue
+            m = _NUMERIC_VALUE_RX.match(sv)
+            if not m:
+                changed = True
+                continue
+            core = re.sub(r"\s+", "", m.group(1))
+            u_here = (m.group(2) or "").strip()
+            if u_here and u_here.lower() != unit.lower():
+                changed = True
+                continue
+            nv = core + unit
+            if nv != sv:
+                changed = True
+            if nv in keep:
+                changed = True
+                continue
+            keep.append(nv)
+        if changed:
+            a["hint"] = _tv_rewrite_hint(hint, keep)
+            fixed += 1
+            if log:
+                log("数值属性取值归一(%s): %s → %s" % (unit, a.get("name"), " / ".join(keep[:8])))
+        norm_nums = [x for x in keep if x not in _TV_MARKERS and x not in {"无", "支持", "不支持"}]
+        if norm_nums:
+            a["_norm_sample_values"] = norm_nums
     return fixed
 
 
@@ -953,8 +1253,10 @@ def _apply_overlap_merges(attrs: list, decisions: list) -> tuple[list, int]:
         ka = by_name[keep]
         da = by_name[drop]
         ka["runs"] = max(int(ka.get("runs") or 0), int(da.get("runs") or 0))
-        if len(str(da.get("hint") or "")) > len(str(ka.get("hint") or "")):
-            ka["hint"] = da.get("hint")
+        _ka_hint = str(ka.get("hint") or "")
+        _da_hint = str(da.get("hint") or "")
+        _longer = _da_hint if len(_da_hint) > len(_ka_hint) else _ka_hint
+        ka["hint"] = _tv_union_hints(_longer, [_ka_hint, _da_hint])
         # ★ hint_short 由后续 `_summarize_hints` 统一重生成; 这里**只在它是合法字符串时**复制,
         #   绝不把 None 写进 spec —— 否则 spec 校验 "hint_short 必须是字符串" 会让整步失败
         #   (2026-10-27 实测: 合并发生在 summarize 之前, da 的 hint_short 还是 None)。
@@ -1004,7 +1306,6 @@ def _normalize_attr_name(text: str) -> str:
 # 内置兜底属性集(**N 次 LLM 抽取全部失败**时用)。
 # 2026-09-17: 与"属性名用中文"的口径统一 —— 中文名直接作为列名(见 run() 的 labels 推导)。
 DEFAULT_TEXT_ATTRS = [
-    "产品类型",
     "材质",
     "容量",
     "供电方式",
@@ -1026,7 +1327,7 @@ DEFAULT_TEXT_ATTRS = [
 #   **不是** config.yaml 里的 `ATTR_MAX` —— 那个是「最终属性集数量上限」（默认 0 = 不截断）。
 #   两者曾同名，极易搞混；现统一叫 ATTR_ROUND_*。
 ATTR_ROUND_MIN = 8
-ATTR_ROUND_MAX = 18   # 单轮上限；2026-10-19: 15→18(用户反馈 15 时部分属性抽不到, 18 覆盖更好)
+ATTR_ROUND_MAX = 25   # 单轮上限；2026-12-21: 18→25(扩大单轮进水口以减少高溢价差异化属性遗漏)
 # 属性含义(hint)的详细度要求: 只写"手动/电动"这类一两个词的提示会让整列标注含糊,
 # 所以要求 30-80 字并逐项覆盖 判定依据/典型取值/易混区分/"未明确"情形。
 # 注: 表格列名只取含义里**括号前**的中文名(见 run() 的 labels 推导), hint 变长不会撑大列名。
@@ -1045,6 +1346,11 @@ class Step16AttributeAnnotation(BaseStep):
             raise ValueError("配置缺少 CAT")
         self._split_path = ctx.resolve_artifact(SPLIT_FILE)
         require_file(self._split_path, SPLIT_FILE)
+        from tools.brand_monthly_split.config import uses_monthly_samples
+        if uses_monthly_samples(ctx):
+            from tools.brand_monthly_split.attributes import prepare_samples
+            self._split_path = str(prepare_samples(ctx.paths.cat_root, union=True))
+            self.log(ctx, f"按主样本与扩搜唯一变体的并集提取属性 {self._split_path}")
 
     @property
     def artifacts(self) -> list[str]:
@@ -1076,14 +1382,8 @@ class Step16AttributeAnnotation(BaseStep):
         except ValueError as exc:
             raise StepDataError(str(exc)) from exc
         previous_revision = spec_revision(previous)
-        run_mode = normalize_step16_run_mode(ctx.config.get("STEP16_RUN_MODE"))
+        run_mode = step16_mode_for_period(ctx.config)
         self.log(ctx, f"开始属性集提取: CAT={cat} (模式={run_mode})")
-        if run_mode == "reuse":
-            prev_attrs = (previous or {}).get("attributes") or []
-            if not prev_attrs:
-                raise StepDataError("当前模式为「直接复用已有属性集(reuse)」，但尚未生成属性集，请改选「冷启动(cold)」或「滚动锚定(rolling)」")
-            self.log(ctx, f"步骤16 模式=reuse：直接复用已有属性集（{len(prev_attrs)} 项，跳过 LLM 抽取）")
-            return
         df = self._read_split(ctx)
         self._ignore_prev_spec = (run_mode == "cold")
         try:
@@ -1104,12 +1404,14 @@ class Step16AttributeAnnotation(BaseStep):
         #   产出 33 个属性(>25)。这里统一截断; **人工确认过的上一份属性优先保留**,
         #   其余按票数(runs)降序, 再按原顺序。
         from tools.attr_stability.feature_groups import expand_attributes
-        prev_names = [str(a.get("name") or "") for a in expand_attributes((previous or {}).get("attributes") or [])]
+        prev_names = ([str(a.get("name") or "") for a in expand_attributes((previous or {}).get("attributes") or [])]
+                      if run_mode == "rolling" else [])
+        # 产品细分类型已改为在步骤18全量属性标准化完成后全自动统一归纳与归类，不再在步骤16/17前置盲标。
         # ATTR_MAX 可配置: 默认 0 = 不设上限(价格段抽样会找到更多属性); 0/负数 = 不截断。
         max_attrs = self._cfg_num(ctx, "ATTR_MAX", 0)
         if max_attrs <= 0:
             max_attrs = None
-        attrs, dropped = self._cap_attrs(attrs, prev_names, max_attrs)
+        attrs, dropped = self._cap_attrs(step16_attributes(attrs), prev_names, max_attrs)
         gate = getattr(self, "_gate_info", None)
         if dropped:
             if gate:
@@ -1124,9 +1426,6 @@ class Step16AttributeAnnotation(BaseStep):
         # 自动生成的容积说明进行安全校验；人工改过的定义只提示、不覆盖。
         from tools.attr_stability.volume_hint_guard import prepare_volume_hints
         attrs, volume_findings = prepare_volume_hints(attrs)
-        # ★ 2026-11-11 维度分组建议: 同一部件同一维度被拆成多列(如 支架有无/高度/档位/调节方式)
-        #   时给出分组与收拢建议, **只标记、不删除**, 由人在确认属性集时决定。
-        self._propose_dimension_groups(ctx, attrs)
         # 仅生成待人工确认的建议，不自动改名、拆列或改写属性。
         from tools.attr_stability.definition_review import definition_findings, review_definitions
         self._definition_review = definition_findings(attrs)
@@ -1139,29 +1438,47 @@ class Step16AttributeAnnotation(BaseStep):
         self._definition_review.extend(volume_findings)
         if volume_findings:
             self.log(ctx, "质量与体积说明待核查: %d 项（人工说明不自动改写）" % len(volume_findings))
-        # 属性说明精简: 把每条详细 hint 总结成一句话 hint_short(供步骤17 注入提示词)。
-        # 失败不阻断(步骤17 会兜底用完整 hint)。
-        self._summarize_hints(ctx, attrs)
-        # 组仅改变顶层组织方式；步骤17和18使用原有、独立的子属性。
-        from tools.attr_stability.feature_groups import group_boolean_attributes, restore_confirmed_groups
-        attrs = restore_confirmed_groups(attrs, (previous or {}).get("attributes") or [],
-                                        self._parse_attr_exclude(ctx))
+        # 2026-12-21: hint_schema 结构化契约（v1: number 完整 + enum/multi_enum 最小集；bool/text 保留原 hint）
+        from tools.attr_stability.hint_schema import ensure_attr_hint_schema, validate_hint_schema
+        _prev_by_name = {
+            str(a.get("name") or "").strip(): a
+            for a in ((previous or {}).get("attributes") or [])
+            if isinstance(a, dict) and a.get("name")
+        }
+        attrs = [
+            ensure_attr_hint_schema(
+                a,
+                previous_attr=_prev_by_name.get(str(a.get("name") or "").strip()),
+                sample_values=a.get("_norm_sample_values"),
+                data_version=cat,
+                render=True,
+            )
+            for a in attrs
+        ]
+        for a in attrs:
+            a.pop("_norm_sample_values", None)
+        _bad_schemas = [
+            f"{a.get('name')}: {'; '.join(validate_hint_schema(a.get('hint_schema')))}"
+            for a in attrs
+            if not isinstance(a.get("hint_schema"), dict) or validate_hint_schema(a.get("hint_schema"))
+        ]
+        if _bad_schemas:
+            raise StepDataError("hint_schema 构造校验失败（已阻止覆盖旧属性集）: " + " | ".join(_bad_schemas[:5]))
+        # 2026-12-21: 基于 hint_schema 的 4 路召回结构化重叠合并（仅对 LLM/IO 错误降级，不吞代码异常）
         try:
-            attrs, _feature_groups = group_boolean_attributes(attrs, ctx.llm(),
-                                                                log=lambda message: self.log(ctx, message))
-        except Exception as exc:  # noqa: BLE001
-            self.log(ctx, "⚠ 功能分组失败，保留独立属性: %s" % exc)
-            _feature_groups = []
-        for attr in attrs:
-            attr.pop("innovative", None)
-            for child in attr.get("group_members") or []:
-                if isinstance(child, dict):
-                    child.pop("innovative", None)
-        _n_bool = sum(str(a.get("name") or "").startswith("是否") for a in attrs)
-        self.log(ctx, "功能分组 %d 组；顶层是否属性 %d/%d (%.1f%%)，独立子项保留"
-                 % (len(_feature_groups), _n_bool, len(attrs), 100 * _n_bool / len(attrs) if attrs else 0))
-        if attrs and _n_bool / len(attrs) > 1 / 3:
-            self.log(ctx, "⚠ 是否属性比例仍高于三分之一：可分组项不足或需要保留人工定义，不强行删除功能")
+            attrs = self._merge_schema_overlaps(ctx, attrs)
+        except (LLMError, OSError) as exc:
+            self.log(ctx, f"⚠ 结构化重叠合并失败(保留原属性集): {exc}")
+        # ★ 2026-12-21 移至结构化重叠合并之后生成维度分组建议，确保成员全部为最终有效属性名（不再含已合并旧名）
+        self._propose_dimension_groups(ctx, attrs)
+        # 属性说明精简: 把每条详细 hint 总结成一句话 hint_short(供步骤17 注入提示词)。
+        # 失败不阻断(步骤17 会兜底用完整 hint); 已由 hint_schema 机械生成的不再走 LLM 压缩覆盖。
+        self._summarize_hints(ctx, attrs)
+        from tools.attr_stability.feature_groups import restore_confirmed_groups
+        if run_mode == "rolling":
+            attrs = restore_confirmed_groups(
+                attrs, (previous or {}).get("attributes") or [], self._parse_attr_exclude(ctx))
+        attrs = step16_attributes(attrs)
         # ★ 2026-11-12: 写「属性合并与删除审查」清单（只记录，不改属性集）
         self._write_merge_review(ctx, attrs)
         spec = dict(previous or {})
@@ -1182,18 +1499,38 @@ class Step16AttributeAnnotation(BaseStep):
         path = committed["path"]
         self.log(ctx, f"属性集已固化(待人工确认): {path}, 共 {len(attrs)} 个属性")
         self.log(ctx, "rules.json 已同步: 新增 %s / 删除 %s" % (committed["added"], committed["removed"]))
-        # 跨属性约束由**属性集阶段**产出（用户口径 2026-10-08）：约束属于"属性集怎么定"的
-        # 一部分，应当在这里用 LLM 提出、写进 rules.json，供步骤17 标注时避开、
-        # 供步骤18 校验/纠正。此前是我手写在 rules.json 里的 —— 那不对。
-        # 跨属性约束: 属性过多时组合爆炸(73×73), LLM 调用会超时/重试卡死 → 跳过(步骤18 可事后校验)。
-        _physical_attrs = expand_attributes(attrs)
-        if len(_physical_attrs) <= 50:
-            try:
-                self._propose_cross_checks(ctx, _physical_attrs)
-            except Exception as exc:  # noqa: BLE001 — 提不出不影响属性集
-                self.log(ctx, f"跨属性约束生成失败(忽略, 步骤18 仍可事后校验): {exc}")
-        else:
-            self.log(ctx, "⚠ 独立属性数 %d > 50, 跳过跨属性约束生成(组合爆炸; 步骤18 可事后校验)" % len(_physical_attrs))
+        try:
+            import json as _json_acc
+            from tools.attr_stability.hint_schema import build_acceptance_report
+            _rules_obj = None
+            if committed.get("rules_path") and os.path.exists(committed["rules_path"]):
+                with open(committed["rules_path"], encoding="utf-8-sig") as _rfh:
+                    _rules_obj = _json_acc.load(_rfh)
+            _acc_rep = build_acceptance_report(committed["spec"], rules=_rules_obj)
+            _acc_dir = os.path.join(str(ctx.paths.cat_root), "16_产品属性标注")
+            os.makedirs(_acc_dir, exist_ok=True)
+            _acc_path = os.path.join(_acc_dir, "hint_schema验收报告.json")
+            write_json_atomic(_acc_path, _acc_rep)
+            _sum = _acc_rep.get("summary") or {}
+            self.log(
+                ctx,
+                "hint_schema 验收报告已生成: 阻断=%d, range待确认=%d, rules差异=%d → %s"
+                % (
+                    int(_sum.get("blocking_total") or 0),
+                    int(_sum.get("range_review_needed_count") or 0),
+                    int(_sum.get("rules_diff_count") or 0),
+                    _acc_path,
+                ),
+            )
+        except OSError as exc:
+            self.log(ctx, f"⚠ hint_schema 验收报告写入失败(忽略): {exc}")
+        # 跨属性约束由**属性集阶段**产出（用户口径 2026-10-08；2026-12-21 解除 50 属性数量上限）。
+        from tools.attr_stability.feature_groups import annotation_attributes
+        _physical_attrs = annotation_attributes(attrs)
+        try:
+            self._propose_cross_checks(ctx, _physical_attrs)
+        except Exception as exc:  # noqa: BLE001 — 提不出不影响属性集
+            self.log(ctx, f"跨属性约束生成失败(忽略, 步骤18 仍可事后校验): {exc}")
 
     # ------------------------------------------------------------ 跨属性约束(步骤16 产出)
     _XC_SOURCE = "步骤16 自动生成"
@@ -1339,6 +1676,7 @@ class Step16AttributeAnnotation(BaseStep):
         from datetime import datetime
 
         merges = list(getattr(self, "_merge_audit", []) or [])
+        raw_suggestions = list(getattr(self, "_merge_suggestions", []) or [])
         deletes = list(getattr(self, "_delete_audit", []) or [])
         seen, merged = set(), []
         for m in merges:
@@ -1347,6 +1685,37 @@ class Step16AttributeAnnotation(BaseStep):
                 continue
             seen.add(key)
             merged.append(m)
+        # 按属性对聚合待人工复核合并建议，保留所有不同理由与护栏状态（不丢弃第二条理由）
+        sug_by_pair: dict[tuple[str, str], dict] = {}
+        for s in raw_suggestions:
+            if not isinstance(s, dict):
+                continue
+            keep_nm = str(s.get("规范名") or s.get("keep") or "").strip()
+            drop_raw = s.get("建议并入") if s.get("建议并入") is not None else s.get("drop")
+            drop_nm = "、".join(str(x) for x in drop_raw) if isinstance(drop_raw, list) else str(drop_raw or "").strip()
+            if not keep_nm and not drop_nm:
+                continue
+            pair_key = tuple(sorted((keep_nm, drop_nm)))
+            reason = str(s.get("理由") or s.get("reason") or s.get("依据") or "").strip()
+            status = str(s.get("状态") or "").strip()
+            if pair_key not in sug_by_pair:
+                rec = dict(s)
+                rec["规范名"] = keep_nm
+                rec["建议并入"] = drop_nm
+                rec["状态"] = status
+                rec["理由"] = reason
+                sug_by_pair[pair_key] = rec
+            else:
+                existing = sug_by_pair[pair_key]
+                if status and status not in existing.get("状态", ""):
+                    existing["状态"] = (existing["状态"] + "；" + status).strip("；")
+                if reason and reason not in existing.get("理由", ""):
+                    existing["理由"] = (existing["理由"] + "；" + reason).strip("；")
+                if keep_nm and keep_nm != existing.get("规范名"):
+                    note = f"存在反向建议({keep_nm}←{drop_nm})"
+                    if note not in existing.get("状态", ""):
+                        existing["状态"] = (existing["状态"] + "；" + note).strip("；")
+        merge_suggestions = list(sug_by_pair.values())
         payload = {
             "cat": str(getattr(self, "_cat", "") or ""),
             "生成时间": datetime.now().isoformat(timespec="seconds"),
@@ -1354,6 +1723,7 @@ class Step16AttributeAnnotation(BaseStep):
                       "仅供人工复核；不参与后续步骤，改属性集请回「步骤16 面板」。"),
             "属性总数": len(attrs),
             "合并": merged,
+            "待人工复核合并建议": merge_suggestions,
             "删除": deletes,
             "定义问题": list(getattr(self, "_definition_review", []) or []),
         }
@@ -1419,59 +1789,170 @@ class Step16AttributeAnnotation(BaseStep):
         #   它看不到「主体材质」有 `竹制`、「产品类型」有 `实木砧板`，
         #   自然判不出"竹制 + 实木砧板"是硬矛盾。给出两个属性的实际取值后它才能判。
         vals_by = self._xc_controlled_values(ctx, names)
-        lines = []
-        for a in attrs:
-            n = str(a.get("name") or "").strip()
-            if not n:
-                continue
-            desc = str(a.get("hint_short") or a.get("hint") or "").strip().replace("\n", " ")
-            vs = vals_by.get(n) or []
-            shown = ("；取值示例：" + " / ".join(vs[:14]) + (" 等" if len(vs) > 14 else "")) if vs else ""
-            lines.append("- %s：%s%s" % (n, desc[:110], shown[:320]))
-        prompt = (
-            "你是亚马逊类目属性审校员。下面是本类目**已确认的属性集**，以及各属性**实际可能的取值**。\n"
-            "任务：找出其中**互相排斥**的取值组合 —— 即「A 的某个取值成立时，B 不可能是某个取值」"
-            "这种**语义上不可能同时成立**的硬约束。\n\n"
-            "**做法**：把每一对属性都过一遍，问自己「这两个能同时对同一条商品成立吗？」\n"
-            "常见的硬矛盾类型（供参考，不限于这些）：\n"
-            "  · 材质 ↔ 品类：`竹制` 材质不可能对应 `实木砧板`（竹子不是实木）\n"
-            "  · 有/无 与 程度：`不含X` 与 `X可调` 不能并存\n"
-            "  · 结构 ↔ 形态：`折叠式` 与 `一体成型` 不能并存\n"
-            "  · 量纲/单位 ↔ 数量级：`220V` 与 `电池供电` 不能并存\n\n"
-            "**输出要求**：\n"
-            "1. 每条的「左」写成立的前提、「右」写**必须成立**的要求；两侧都至少给一个「含」或「不得含」；\n"
-            "2. 「含/不得含」里的词要**逐字取自对应属性的实际取值**（可以做子串，如取值是 `竹制` 就写 `竹`）；\n"
-            "3. 左右必须是**不同的属性**；属性名必须逐字符来自上面的列表；\n"
-            "4. **尽量提**：语义上确实矛盾的都要提（哪怕只有一条也提出来）；\n"
-            "   只有当你逐对看过、确认一条硬矛盾都没有时，才给空数组。\n\n"
-            "⚠ **方向选择：优先用「右必须含」，少用「右不得含」**（2026-10-09 修正）：\n"
-            "  判据是「左侧成立时，右侧**必须有**什么」，而不是「右侧不能有什么」。\n"
-            "  · ❌ 差：`产品类型 含 不锈钢砧板` → `主体材质 不得含 [竹制, 木制]`\n"
-            "         （方向反了：真正的问题是**缺**不锈钢，不是**有**木头；\n"
-            "           而且合法的「不锈钢+木制」双面砧板会被误伤）\n"
-            "  · ✅ 好：`产品类型 含 不锈钢砧板` → `主体材质 含 [不锈钢]`\n"
-            "         （「必须含」直接命中真问题：材质里没有不锈钢就是错的）\n"
-            "  只有当某个取值**语义上与左侧绝对互斥**（如 `竹制` 与 `实木` 是两种树）时，\n"
-            "  才用 `不得含`；**成分可共存**的情况（组合值 `A+B`）一律用 `含`。\n\n"
-            "⚠ **组合值警告（最容易提错的地方）**：有些属性的取值是**组合值**，形如 `A+B` 或 `A、B`，\n"
-            "表示**两个成分同时成立**（例如 `不锈钢+塑料` = 双面不同材质，不锈钢面和塑料面都有）。\n"
-            "所以**不能**把「材质里出现了某个成分」当成矛盾：\n"
-            "  · ❌ 错：`产品类型 含 不锈钢砧板` → `主体材质 不得含 塑料`\n"
-            "        （`不锈钢+塑料` 的双面砧板完全合法，这条会误伤）\n"
-            "  · ✅ 对：`产品类型 含 不锈钢砧板` → `主体材质 含 不锈钢`\n"
-            "判断标准：问「这个成分**能不能**和左边同时出现」。能，就不要写进 `不得含`。\n\n"
-            + "\n".join(lines) + "\n\n"
-            "严格输出 JSON（不要其他文字）：\n"
-            '{"互斥": [{"说明": "一句话理由", '
-            '"左": {"属性": "属性名", "含": ["词"]}, '
-            '"右": {"属性": "属性名", "不得含": ["词"]}}]}\n'
-        )
-        raw = ctx.llm().chat_json(prompt, temperature=0.0, max_tokens=4000)
-        # ★ 提示词让 LLM 直接输出 `{"互斥": [...]}`，而 `load_cross_checks` 期望的是
-        #   **外面还包一层** `{"cross_checks": {...}}` —— 少了这层包装会解析成空、
-        #   静默丢弃全部约束（实测踩过：LLM 明明答对了，却一条都没落地）。
-        decl = load_cross_checks({"cross_checks": raw} if isinstance(raw, dict) else {})
-        items = decl.get("互斥") or []
+        # 2026-12-21: >10 个属性时按“维度分组 + 跨维度布尔↔枚举/数值配对”小批调用（max_batch=10），
+        # 避免单次 prompt 让 LLM 推理过多组合导致超时挂起，同时不设属性总数上限。
+        def _build_xc_batches(all_attrs: list[dict], max_batch: int = 8) -> list[tuple[str, list[dict]]]:
+            if len(all_attrs) <= max_batch:
+                return [("全量", list(all_attrs))]
+            batches: list[tuple[str, list[dict]]] = []
+            by_dim: dict[str, list[dict]] = {}
+            for a in all_attrs:
+                d = str(a.get("dim") or "未分组").strip()
+                by_dim.setdefault(d, []).append(a)
+            for d, grp in by_dim.items():
+                if len(grp) < 2:
+                    continue
+                for start in range(0, len(grp), max_batch):
+                    chunk = grp[start:start + max_batch]
+                    if len(chunk) >= 2:
+                        batches.append((f"维度:{d}", chunk))
+            # 跨维度：把布尔开关与非布尔枚举/数值配对，捕获跨维度硬矛盾（如 有无App ↔ 联网方式）
+            bools = [
+                a for a in all_attrs
+                if (isinstance(a.get("hint_schema"), dict) and a["hint_schema"].get("kind") == "bool")
+                or str(a.get("name") or "").startswith(("是否", "有无"))
+            ]
+            non_bools = [a for a in all_attrs if a not in bools]
+            if bools and non_bools:
+                b_cap = min(len(bools), 3)
+                nb_cap = max(4, max_batch - b_cap)
+                for b_start in range(0, len(bools), b_cap):
+                    b_chunk = bools[b_start:b_start + b_cap]
+                    for nb_start in range(0, len(non_bools), nb_cap):
+                        nb_chunk = non_bools[nb_start:nb_start + nb_cap]
+                        batches.append((f"跨维开关配对", b_chunk + nb_chunk))
+            return batches
+
+        def _make_xc_prompt(batch_attrs: list[dict]) -> str:
+            lines = []
+            for a in batch_attrs:
+                n = str(a.get("name") or "").strip()
+                if not n:
+                    continue
+                desc = str(a.get("hint_short") or a.get("hint") or "").strip().replace("\n", " ")
+                vs = vals_by.get(n) or []
+                shown = ("；取值示例：" + " / ".join(vs[:10]) + (" 等" if len(vs) > 10 else "")) if vs else ""
+                lines.append("- %s：%s%s" % (n, desc[:90], shown[:200]))
+            return (
+                "你是亚马逊类目属性审校员。下面是本类目**已确认的属性集**，以及各属性**实际可能的取值**。\n"
+                "任务：找出其中**互相排斥**的取值组合 —— 即「A 的某个取值成立时，B 不可能是某个取值」"
+                "这种**语义上不可能同时成立**的硬约束。\n\n"
+                "**做法**：把每一对属性都过一遍，问自己「这两个能同时对同一条商品成立吗？」\n"
+                "常见的硬矛盾类型（供参考，不限于这些）：\n"
+                "  · 材质 ↔ 品类：`竹制` 材质不可能对应 `实木砧板`（竹子不是实木）\n"
+                "  · 有/无 与 程度：`不含X` 与 `X可调` 不能并存\n"
+                "  · 布尔开关 ↔ 细分枚举/数值：例如「有无某功能=是」与「对应方式/类型=无」互斥；「是否带某部件=否」与「对应部件数量/层级>0」互斥\n"
+                "  · 结构 ↔ 形态：`折叠式` 与 `一体成型` 不能并存\n"
+                "  · 量纲/单位 ↔ 数量级：`220V` 与 `电池供电` 不能并存\n\n"
+                "**输出要求**：\n"
+                "1. 每条的「左」写成立的前提、「右」写**必须成立**的要求；两侧都至少给一个「含」或「不得含」；\n"
+                "2. 「含/不得含」里的词要**逐字取自对应属性的实际取值**（可以做子串，如取值是 `竹制` 就写 `竹`）；\n"
+                "3. 左右必须是**不同的属性**；属性名必须逐字符来自上面的列表；\n"
+                "4. **尽量提**：语义上确实矛盾的都要提（哪怕只有一条也提出来）；\n"
+                "   只有当你逐对看过、确认一条硬矛盾都没有时，才给空数组。\n\n"
+                "⚠ **方向选择：优先用「右必须含」，少用「右不得含」**（2026-10-09 修正）：\n"
+                "  判据是「左侧成立时，右侧**必须有**什么」，而不是「右侧不能有什么」。\n"
+                "  · ❌ 差：`砧板表面材质 含 不锈钢` → `主体材质 不得含 [竹制, 木制]`\n"
+                "         （方向反了：真正的问题是**缺**不锈钢，不是**有**木头；\n"
+                "           而且合法的「不锈钢+木制」双面砧板会被误伤）\n"
+                "  · ✅ 好：`砧板表面材质 含 不锈钢` → `主体材质 含 [不锈钢]`\n"
+                "         （「必须含」直接命中真问题：材质里没有不锈钢就是错的）\n"
+                "  只有当某个取值**语义上与左侧绝对互斥**（如 `竹制` 与 `实木` 是两种树）时，\n"
+                "  才用 `不得含`；**成分可共存**的情况（组合值 `A+B`）一律用 `含`。\n\n"
+                "⚠ **组合值警告（最容易提错的地方）**：有些属性的取值是**组合值**，形如 `A+B` 或 `A、B`，\n"
+                "表示**两个成分同时成立**（例如 `不锈钢+塑料` = 双面不同材质，不锈钢面和塑料面都有）。\n"
+                "所以**不能**把「材质里出现了某个成分」当成矛盾：\n"
+                "  · ❌ 错：`砧板表面材质 含 不锈钢` → `主体材质 不得含 塑料`\n"
+                "        （`不锈钢+塑料` 的双面砧板完全合法，这条会误伤）\n"
+                "  · ✅ 对：`砧板表面材质 含 不锈钢` → `主体材质 含 不锈钢`\n"
+                "判断标准：问「这个成分**能不能**和左边同时出现」。能，就不要写进 `不得含`。\n\n"
+                + "\n".join(lines) + "\n\n"
+                "严格输出 JSON（不要其他文字）：\n"
+                '{"互斥": [{"说明": "一句话理由", '
+                '"左": {"属性": "属性名", "含": ["词"]}, '
+                '"右": {"属性": "属性名", "不得含": ["词"]}}]}\n'
+            )
+
+        xc_batches = _build_xc_batches(attrs, max_batch=8)
+        items: list[dict] = []
+        seen_xc_sig: set[str] = set()
+        failed_batches = 0
+        llm_client = ctx.llm()
+
+        def _chat_xc(prompt_text: str, purpose_tag: str) -> Any:
+            try:
+                return llm_client.chat_json(
+                    prompt_text,
+                    temperature=0.0,
+                    max_tokens=2500,
+                    output_token_cap=2500,
+                    purpose=purpose_tag,
+                    timeout=45,
+                )
+            except TypeError:
+                return llm_client.chat_json(prompt_text, temperature=0.0, max_tokens=2500)
+
+        def _invoke_xc_batch(label: str, batch_attrs: list[dict], purpose_tag: str, allow_split: bool = True) -> tuple[list[dict], int]:
+            try:
+                raw = _chat_xc(_make_xc_prompt(batch_attrs), purpose_tag)
+                decl = load_cross_checks({"cross_checks": raw} if isinstance(raw, dict) else {})
+                return list(decl.get("互斥") or []), 0
+            except Exception as exc:  # noqa: BLE001
+                if allow_split and len(batch_attrs) >= 6:
+                    mid = len(batch_attrs) // 2
+                    self.log(ctx, f"跨属性约束批次({label}, {len(batch_attrs)}属性) 超时/失败，拆半重试: {exc}")
+                    # 左右子批独立容错：左成右败时保住左半结果
+                    collected: list[dict] = []
+                    sub_fails = 0
+                    for suffix, sub_attrs in (("#1", batch_attrs[:mid]), ("#2", batch_attrs[mid:])):
+                        try:
+                            sub_items, sf = _invoke_xc_batch(
+                                f"{label}{suffix}", sub_attrs, f"{purpose_tag}{suffix}", allow_split=False
+                            )
+                            collected.extend(sub_items)
+                            sub_fails += sf
+                        except Exception as sub_exc:  # noqa: BLE001
+                            sub_fails += 1
+                            self.log(ctx, f"跨属性约束子批({label}{suffix}, {len(sub_attrs)}属性) 失败(跳过): {sub_exc}")
+                    return collected, sub_fails
+                raise
+
+        xc_workers = 1 if (ctx.dry_run or len(xc_batches) <= 1) else min(4, len(xc_batches))
+        batch_results: list[tuple[int, list[dict], int]] = []
+        if xc_workers == 1:
+            for b_idx, (b_label, b_attrs) in enumerate(xc_batches, 1):
+                try:
+                    b_items, sub_f = _invoke_xc_batch(b_label, b_attrs, f"s16_xc_{b_idx}", allow_split=True)
+                    batch_results.append((b_idx, b_items, sub_f))
+                except Exception as exc:  # noqa: BLE001
+                    failed_batches += 1
+                    self.log(ctx, f"跨属性约束批次 {b_idx}/{len(xc_batches)}({b_label}, {len(b_attrs)}属性) 失败(跳过): {exc}")
+        else:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            with ThreadPoolExecutor(max_workers=xc_workers) as pool:
+                fut_map = {
+                    pool.submit(_invoke_xc_batch, b_label, b_attrs, f"s16_xc_{b_idx}", True): (b_idx, b_label, len(b_attrs))
+                    for b_idx, (b_label, b_attrs) in enumerate(xc_batches, 1)
+                }
+                for fut in as_completed(fut_map):
+                    b_idx, b_label, b_len = fut_map[fut]
+                    try:
+                        b_items, sub_f = fut.result()
+                        batch_results.append((b_idx, b_items, sub_f))
+                    except Exception as exc:  # noqa: BLE001
+                        failed_batches += 1
+                        self.log(ctx, f"跨属性约束批次 {b_idx}/{len(xc_batches)}({b_label}, {b_len}属性) 失败(跳过): {exc}")
+            batch_results.sort(key=lambda x: x[0])
+
+        for _b_idx, b_items, sub_f in batch_results:
+            failed_batches += sub_f
+            for it in b_items:
+                sig = _json.dumps({"左": it.get("左"), "右": it.get("右")}, ensure_ascii=False, sort_keys=True)
+                if sig not in seen_xc_sig:
+                    seen_xc_sig.add(sig)
+                    items.append(it)
+        if len(xc_batches) > 1:
+            self.log(ctx, f"跨属性约束分批完成: 共 {len(xc_batches)} 批(并发 {xc_workers}, 失败/子批失败 {failed_batches}), 汇总候选 {len(items)} 条")
         # 引用校验：属性必须存在于本属性集；左右必须不同
         keep = [it for it in items
                 if str((it.get("左") or {}).get("属性")) in names
@@ -1482,33 +1963,57 @@ class Step16AttributeAnnotation(BaseStep):
             self.log(ctx, "跨属性约束: LLM 未提出可用约束（或全部被校验丢弃 %d 条）" % dropped)
             return
         # ★★ 用**真实数据过检**再决定是否采纳（2026-10-08 关键修正）。
-        # 实测：直接采纳 LLM 提的约束会在真实交付表上误报 —— 它编出了
-        # 「拼盘托盘不可能是竹制」（竹制托盘完全合法）这种不成立的规则，
-        # 也忘了材质有 `A+B` 组合值。所以按项目里 `--suggest` 的哲学：
-        # **LLM 只出建议，必须过检；没过检的进建议文件等人工，不进 rules.json**。
-        passed, suspect, basis = self._xc_screen(ctx, keep)
+        # 2026-12-21: 透传当前 attrs 别名映射给 _xc_screen，使冷启动改名但有别名的属性可命中历史交付列参与实测过检。
+        try:
+            passed, suspect, basis = self._xc_screen(ctx, keep, attrs=attrs)
+        except TypeError:
+            passed, suspect, basis = self._xc_screen(ctx, keep)
+
+        attr_by_name = {str(a.get("name") or ""): a for a in attrs if isinstance(a, dict)}
+
+        def _xc_static_check(it: dict) -> tuple[bool, str]:
+            """对因缺列未过检的候选做静态 schema 自洽校验（仅标记建议文件，不绕过实测过检直接写入 rules.json）。"""
+            for side in ("左", "右"):
+                cond = it.get(side) if isinstance(it.get(side), dict) else {}
+                aname = str(cond.get("属性") or "")
+                ameta = attr_by_name.get(aname)
+                if not ameta:
+                    return False, f"{side}属性不在当前 spec"
+                hs = ameta.get("hint_schema") if isinstance(ameta.get("hint_schema"), dict) else {}
+                kind = str(hs.get("kind") or "")
+                if kind == "bool":
+                    for k in ("等于", "含"):
+                        vals = cond.get(k)
+                        vals_list = vals if isinstance(vals, list) else ([vals] if isinstance(vals, str) else [])
+                        bad = [v for v in vals_list if str(v).strip() not in ("是", "否", "未明确")]
+                        if bad:
+                            return False, f"布尔属性 {aname} 含非法取值 {bad}"
+            return True, "静态自洽（待步骤17首次交付后复检采纳）"
+
+        unchecked_reasons = getattr(self, "_last_xc_unchecked_reasons", None) or {}
 
         def _label(it) -> str:
-            """给候选打**三态**校验标记（2026-10-09 修）。
-
-            原先只有**二元**分支：不在 `passed` 里就一律写
-            `"疑似误报(%d 命中)" % suspect.get(id(it), 0)` —— 而**没检查时 `suspect` 是空的**，
-            兜底成 0 → 于是"根本没检查"被写成了 **`疑似误报(0 命中)`**。
-            这既**自相矛盾**（说明里写着"0 命中的才自动进"，却标成疑似误报），
-            又违反本项目「**没检查 ≠ 通过**」的原则 —— 人复核时会去查一个不存在的误报。
-            实测：全新类目（无上一轮交付表）12 条候选**全部**被标成 `疑似误报(0 命中)`。
-            三态：① OK(0 命中)=可采纳 ② 疑似误报(N 命中)=真过检且有命中 ③ 未过检=没跑成
-            """
+            """给候选打**三态**校验标记（每条只记录本条自己的原因，不再重复整批汇总）。"""
             if it in passed:
                 return "OK(0 命中)"
             if id(it) in suspect:
                 return "疑似误报(%d 命中)" % suspect[id(it)]
-            return "未过检（%s）" % basis
+            per_reason = unchecked_reasons.get(id(it))
+            return "未过检（%s）" % (per_reason if per_reason else basis)
 
-        # 建议文件：全部候选 + 校验标记（人工可审）
+        # 建议文件：全部候选 + 校验标记 + 静态自洽标记（人工/步骤17后复检可审）
         try:
             sug_dir = ctx.resolve_artifact("16_产品属性标注")
             os.makedirs(sug_dir, exist_ok=True)
+            enriched_cands = []
+            for it in keep:
+                lbl = _label(it)
+                rec = dict(it, 校验=lbl)
+                if lbl.startswith("未过检"):
+                    ok_s, msg_s = _xc_static_check(it)
+                    rec["静态自洽"] = ok_s
+                    rec["静态校验说明"] = msg_s
+                enriched_cands.append(rec)
             with open(os.path.join(sug_dir, "跨属性约束建议.json"), "w", encoding="utf-8") as fh:
                 _json.dump({
                     "cat": self._cat,
@@ -1518,18 +2023,23 @@ class Step16AttributeAnnotation(BaseStep):
                               "`疑似误报(N 命中)` = 在真实交付表上命中 N 行，需人工判断是约束错了还是数据真错了；"
                               "`未过检（原因）` = **检查根本没跑成**（如首次运行没有上一轮交付表）——"
                               "**别把这一态当成\"疑似误报\"**，它不代表约束有问题。"),
-                    "候选": [dict(it, 校验=_label(it)) for it in keep],
+                    "候选": enriched_cands,
                 }, fh, ensure_ascii=False, indent=2)
         except Exception as exc:  # noqa: BLE001
             self.log(ctx, "写跨属性约束建议文件失败(忽略): %s" % exc)
         if not passed:
-            # ★ 结论也要分三态（原先一律说"全部疑似误报"，把"没检查"说成了"有问题"）
+            # ★ 结论分态清晰说明原因：缺新属性列 / 无交付表 / 疑似误报
+            static_ok_cnt = sum(1 for r in (enriched_cands if "enriched_cands" in locals() else []) if r.get("静态自洽"))
             if suspect:
-                self.log(ctx, "跨属性约束: %d 条疑似误报、%d 条未过检，未写入 rules.json"
-                              "（见建议文件）；%s" % (len(suspect), len(keep) - len(suspect), basis))
+                self.log(ctx, "跨属性约束: %d 条疑似误报、%d 条未过检（其中静态自洽 %d 条，待步骤17完成后自动回检），未写入 rules.json"
+                              "（见建议文件）；%s" % (len(suspect), len(keep) - len(suspect), static_ok_cnt, basis))
+            elif "缺属性列" in basis:
+                self.log(ctx, "跨属性约束: %d 条候选因旧交付表缺新属性列暂未实测过检（其中静态自洽 %d 条，将在步骤17完成后自动回检采纳），"
+                              "暂未写入 rules.json（明细见 16_产品属性标注/跨属性约束建议.json）"
+                              % (len(keep), static_ok_cnt))
             else:
-                self.log(ctx, "跨属性约束: %d 条候选**全部未过检**（不是有问题，是检查没跑成）——"
-                              "未写入 rules.json；%s" % (len(keep), basis))
+                self.log(ctx, "跨属性约束: %d 条候选暂未过检（%s；其中静态自洽 %d 条，将在步骤17完成后自动回检采纳），"
+                              "未写入 rules.json" % (len(keep), basis, static_ok_cnt))
             return
         rules["cross_checks"] = {
             "_来源": self._XC_SOURCE,
@@ -1557,18 +2067,24 @@ class Step16AttributeAnnotation(BaseStep):
                 return
             current_rules["cross_checks"] = rules["cross_checks"]
             write_json_atomic(current_path, current_rules)
+            if isinstance(current_spec, dict):
+                from tools.attr_stability.hint_schema import compute_semantic_sha256
+                current_spec["cross_checks"] = rules["cross_checks"]
+                current_spec["semantic_sha256"] = compute_semantic_sha256(current_spec)
+                write_json_atomic(spec_path, current_spec)
         self.log(ctx, "跨属性约束已生成: 采纳 %d 条 / 候选 %d 条（丢弃引用不合法 %d）→ %s"
                  % (len(passed), len(keep), dropped, os.path.basename(rules_path)))
         for it in passed[:5]:
             self.log(ctx, "   · %s" % it.get("说明"))
 
-    def _xc_screen(self, ctx: StepContext, items: list[dict]) -> tuple[list, dict, str]:
+    def _xc_screen(self, ctx: StepContext, items: list[dict], attrs: list[dict] | None = None) -> tuple[list, dict, str]:
         """用**上一轮的真实交付表**给候选约束过检。
 
         返回 `(过检通过的, {id(候选): 命中行数}, 依据说明)`。
         找不到交付表时（首次运行）**全部不采纳** —— 宁可不自动，也不自动写入可能有误的约束。
         """
         import glob as _glob
+        self._last_xc_unchecked_reasons = {}
         try:
             from tools.attr_stability.cross_checks import check_rows, rule_applicable
             import openpyxl
@@ -1606,16 +2122,44 @@ class Step16AttributeAnnotation(BaseStep):
         payload = [{"xl_row": i + 2, "attributes": r} for i, r in enumerate(rows)]
         if not payload:
             return [], {}, "交付表无数据行 → 未过检"
+        # 2026-12-21: 若新属性名不在旧交付表列头中，但该属性的 aliases 命中旧列头，则按别名映射参与实测过检
+        header_set = set(header)
+        alias_col_map: dict[str, str] = {}
+        for a in (attrs or []):
+            if not isinstance(a, dict):
+                continue
+            aname = str(a.get("name") or "").strip()
+            if not aname or aname in header_set:
+                continue
+            for al in (a.get("aliases") or []):
+                al_s = str(al or "").strip()
+                if al_s in header_set:
+                    alias_col_map[aname] = al_s
+                    break
+        if alias_col_map:
+            for item_row in payload:
+                row_attrs = dict(item_row["attributes"])
+                for aname, old_col in alias_col_map.items():
+                    if aname not in row_attrs and old_col in row_attrs:
+                        row_attrs[aname] = row_attrs[old_col]
+                item_row["attributes"] = row_attrs
+            header_set = header_set | set(alias_col_map)
+
         passed, suspect, unchecked = [], {}, []
+        unchecked_reasons: dict[int, str] = {}
         for c in items:
             required = {str(c[side]["属性"]) for side in ("左", "右")}
-            missing = required - set(header)
+            missing = required - header_set
             if missing:
-                unchecked.append("%s：缺属性列 %s" % (c.get("说明", ""), sorted(missing)))
+                reason = "缺属性列 %s" % sorted(missing)
+                unchecked_reasons[id(c)] = reason
+                unchecked.append("%s：%s" % (c.get("说明", ""), reason))
                 continue
             applicable = [r for r in payload if rule_applicable(r["attributes"], c)]
             if not applicable:
-                unchecked.append("%s：无有效适用行" % c.get("说明", ""))
+                reason = "无有效适用行"
+                unchecked_reasons[id(c)] = reason
+                unchecked.append("%s：%s" % (c.get("说明", ""), reason))
                 continue
             # ⚠ 包装约定（我在这里栽过三次，务必记牢）：
             #   · `load_cross_checks(rules)`  入参 = **整个 rules 对象**（要里面有 cross_checks 键）
@@ -1626,9 +2170,11 @@ class Step16AttributeAnnotation(BaseStep):
                 suspect[id(c)] = len(hits)
             else:
                 passed.append(c)
+        self._last_xc_unchecked_reasons = unchecked_reasons
         basis = "依据：%s（%d 行）" % (os.path.basename(xl), len(rows))
         if unchecked:
-            basis += "；未过检：" + "；".join(unchecked)
+            suffix = f" 等共 {len(unchecked)} 条" if len(unchecked) > 5 else ""
+            basis += "；未过检：" + "；".join(unchecked[:5]) + suffix
         return passed, suspect, basis
 
     def _sync_rules(self, ctx: StepContext, attrs: list[dict]) -> None:
@@ -1882,8 +2428,11 @@ class Step16AttributeAnnotation(BaseStep):
             EXTRACT_STATIC_PREFIX,
             V2_EXTRACT_LIMITS,
             build_v2_sample,
+            collect_retained_high_price_candidates,
+            compute_dynamic_field_limits,
             chat_json_retry,
             dedupe_parents_df,
+            run_high_price_diff_gapfill,
             v2_lex_norm,
             v2_merge_pipeline,
         )
@@ -1896,6 +2445,7 @@ class Step16AttributeAnnotation(BaseStep):
 
         band_per_round = max(1, min(int(per_round or 30), 30))
         tasks: list[tuple[str, str, int, pd.DataFrame]] = []
+        seen_parent_asins: set[str] = set()
         for bid, blabel, g_p in groups_parents:
             n_r = 1 if len(g_p) <= band_per_round else 2
             for r in range(n_r):
@@ -1903,6 +2453,13 @@ class Step16AttributeAnnotation(BaseStep):
                     n=band_per_round, replace=False, random_state=1000 + r
                 )
                 tasks.append((bid, blabel, r, sub))
+                for _ac in ("变体ASIN", "父ASIN", "父体ASIN", "ASIN", "asin"):
+                    if _ac in sub.columns:
+                        for _av in sub[_ac].dropna().astype(str):
+                            _av = _av.strip().upper()
+                            if _av and _av.lower() not in ("nan", "none"):
+                                seen_parent_asins.add(_av)
+                        break
 
         raw_workers = ctx.config.get("STEP16_EXTRACT_WORKERS")
         if raw_workers is not None and str(raw_workers).strip() != "":
@@ -1912,10 +2469,11 @@ class Step16AttributeAnnotation(BaseStep):
         else:
             extract_workers = 8
 
+        v2_field_limits = compute_dynamic_field_limits(df_parents, pad=200)
         self.log(
             ctx,
-            "Step16 V2 抽取: %d 行 → %d 父体 | %d 个价格段共 %d 轮 (并发 %d)"
-            % (len(pool), len(df_parents), len(groups_parents), len(tasks), min(extract_workers, max(1, len(tasks)))),
+            "Step16 V2 抽取: %d 行 → %d 父体 | %d 个价格段共 %d 轮 (并发 %d) | 动态字段上限=%s"
+            % (len(pool), len(df_parents), len(groups_parents), len(tasks), min(extract_workers, max(1, len(tasks))), v2_field_limits),
         )
 
         llm = ctx.llm()
@@ -1926,11 +2484,11 @@ class Step16AttributeAnnotation(BaseStep):
 
         def _run_extract(task):
             bid, lbl, r_idx, sub_df = task
-            sample = build_v2_sample(sub_df, V2_EXTRACT_LIMITS, max_chars=34000)
+            sample = build_v2_sample(sub_df, v2_field_limits, max_chars=80000)
             prompt = EXTRACT_STATIC_PREFIX + f"类目：{cat_name} | 样本段：{lbl}\n商品样本：\n{sample}"
             try:
                 res = chat_json_retry(
-                    llm, prompt, temperature=0.0, max_tokens=3072, purpose=f"s16v2_ext_{bid}_{r_idx}"
+                    llm, prompt, temperature=0.0, max_tokens=4096, purpose=f"s16v2_ext_{bid}_{r_idx}"
                 )
             except Exception as exc:  # noqa: BLE001 — 单轮重试耗尽后隔离失败，不炸整步
                 self.log(ctx, f"⚠ Step16 V2 抽取 {bid}({lbl}) 第{r_idx + 1}轮失败(跳过): {str(exc)[:120]}")
@@ -1956,7 +2514,7 @@ class Step16AttributeAnnotation(BaseStep):
                 if not isinstance(a, dict):
                     continue
                 nm = v2_lex_norm(a.get("name", ""))
-                if not nm or nm in seen:
+                if not nm or is_product_type(nm) or nm in seen:
                     continue
                 seen.add(nm)
                 st = agg[nm]
@@ -2039,8 +2597,83 @@ class Step16AttributeAnnotation(BaseStep):
             _syn_layer = None
         attrs = _merge_synonym_duplicates(attrs, layer=_syn_layer)
         _fix_bare_names(attrs, log=lambda m: self.log(ctx, m))
-        for attr in attrs:
-            attr.pop("innovative", None)
+        attrs = step16_attributes(attrs)
+        # 2026-12-22: 保留 innovative 标记，不再静默剥离；供面板标识高价/新技术候选
+        # 模块 1 + 模块 2：保留最高 3 个价格段低频/有损归并候选，并执行 1 轮高价差异化原文定向补查
+        try:
+            _high_band_labels = {str(lbl) for _bid, lbl, _g in groups_parents[-min(3, len(groups_parents)):]}
+            _retained_hp = collect_retained_high_price_candidates(
+                agg, mapping, attrs, _high_band_labels, exclude=exclude,
+            )
+            _hp_cands = run_high_price_diff_gapfill(
+                llm,
+                groups_parents,
+                attrs,
+                cat_name=cat_name,
+                field_limits=v2_field_limits,
+                seen_asins=seen_parent_asins,
+                retained_candidates=_retained_hp,
+                exclude=exclude,
+                top_bands_n=3,
+                high_limit=28,
+                control_limit=6,
+                log=lambda m: self.log(ctx, m),
+            )
+            _hp_dir = os.path.join(str(ctx.paths.cat_root), "16_产品属性标注")
+            os.makedirs(_hp_dir, exist_ok=True)
+            _hp_path = os.path.join(_hp_dir, "高价差异化候选.json")
+            import json as _json_hp
+            from datetime import datetime as _dt_hp, timedelta as _td_hp, timezone as _tz_hp
+            _hp_payload = {
+                "generated_at": _dt_hp.now(_tz_hp(_td_hp(hours=8))).isoformat(timespec="seconds"),
+                "cat": cat_name,
+                "top_bands": sorted(_high_band_labels, key=_band_sort_key),
+                "total": len(_hp_cands),
+                "candidates": _hp_cands,
+            }
+            with open(_hp_path, "w", encoding="utf-8") as _hfh:
+                _json_hp.dump(_hp_payload, _hfh, ensure_ascii=False, indent=2)
+            self.log(
+                ctx,
+                "高价差异化补查完成: 共 %d 条候选（原文实证 %d / 归并降维 %d / 高价低频 %d）→ 高价差异化候选.json"
+                % (
+                    len(_hp_cands),
+                    sum(1 for c in _hp_cands if c.get("source_type") == "high_price_gapfill"),
+                    sum(1 for c in _hp_cands if c.get("source_type") == "lossy_bool_merge"),
+                    sum(1 for c in _hp_cands if c.get("source_type") == "high_band_low_freq"),
+                ),
+            )
+        except (LLMError, OSError) as exc:
+            self.log(ctx, f"⚠ 高价差异化补查失败(忽略): {exc}")
+        # ★ 典型取值清洗 + 合并属性并集继承（2026-12-17 用户口径）
+        try:
+            _src_hints: dict[str, list[str]] = {}
+            for _raw, _canon in (mapping or {}).items():
+                _st = agg.get(_raw) or {}
+                for _h in (_st.get("hints") or []):
+                    if str(_h or "").strip():
+                        _src_hints.setdefault(str(_canon or _raw), []).append(str(_h))
+            _n_inherit = 0
+            for _a in attrs:
+                _nm = str(_a.get("name") or "")
+                _pool = list(_src_hints.get(_nm, []))
+                for _al in (_a.get("aliases") or []):
+                    _pool.extend(_src_hints.get(str(_al), []))
+                if not _pool:
+                    continue
+                _old_h = str(_a.get("hint") or "")
+                _new_h = _tv_union_hints(_old_h, _pool)
+                if _new_h != _old_h:
+                    _a["hint"] = _new_h
+                    _n_inherit += 1
+            _n_booln = _normalize_bool_hints(attrs, log=lambda m: self.log(ctx, m))
+            _n_numn = _normalize_numeric_hints(attrs, log=lambda m: self.log(ctx, m))
+            _n_clean = _clean_typical_values(attrs, log=lambda m: self.log(ctx, m))
+            if _n_inherit or _n_clean or _n_booln or _n_numn:
+                self.log(ctx, "典型取值并集继承 %d 个属性 · 布尔三态归一 %d 个属性 · 数值单位归一 %d 个属性 · 与当前属性不符清洗 %d 个属性"
+                         % (_n_inherit, _n_booln, _n_numn, _n_clean))
+        except Exception as exc:  # noqa: BLE001
+            self.log(ctx, "⚠ 典型取值清洗/合并继承失败(忽略): %s" % exc)
 
         # 属性 → 价格段归属（先由抽取期聚合，再用并行早停反向核对替换）
         raw_to_bands: dict[str, set] = {}
@@ -2580,6 +3213,20 @@ class Step16AttributeAnnotation(BaseStep):
                      % (len(_verified_merges), len(attrs)))
         except Exception as exc:  # noqa: BLE001
             self.log(ctx, "⚠ 最终同义独立复核失败，保留原属性: %s" % exc)
+        # ★ 典型取值清洗（2026-12-17 用户口径）: 必须放在全部合并(含最终独立复核)之后执行
+        try:
+            _n_tvc = _clean_typical_values(attrs, log=lambda m: self.log(ctx, m))
+            if _n_tvc:
+                self.log(ctx, "典型取值清洗: %d 个属性去掉与当前属性不符的取值" % _n_tvc)
+        except Exception as exc:  # noqa: BLE001
+            self.log(ctx, "⚠ 典型取值清洗失败(忽略): %s" % exc)
+        # ★ 数值属性按声明单位归一（2026-12-18 用户口径）
+        try:
+            _n_numc = _normalize_numeric_hints(attrs, log=lambda m: self.log(ctx, m))
+            if _n_numc:
+                self.log(ctx, "数值属性取值归一: %d 个属性按声明单位统一" % _n_numc)
+        except Exception as exc:  # noqa: BLE001
+            self.log(ctx, "⚠ 数值属性取值归一失败(忽略): %s" % exc)
         # ★ 每属性 → 出现过的价格段(供 Web 按「维度 + 价格段」二次分组)。原始名 → 规范名 → 段。
         raw_to_bands: dict[str, set] = {}
         for lbl, names in band_attrs.items():
@@ -2986,7 +3633,7 @@ class Step16AttributeAnnotation(BaseStep):
         except ValueError as exc:
             raise StepDataError(str(exc)) from exc
         from tools.attr_stability.feature_groups import expand_attributes
-        prev: list[dict] = [a for a in expand_attributes(old.get("attributes") or [])
+        prev: list[dict] = [a for a in step16_attributes(expand_attributes(old.get("attributes") or []))
                             if isinstance(a, dict) and str(a.get("name") or "").strip()]
         if not prev:
             for a in fresh:
@@ -3019,6 +3666,8 @@ class Step16AttributeAnnotation(BaseStep):
                     item["runs"] = a.get("runs") or f.get("runs")
                 if "history_runs" in f:
                     item["history_runs"] = f["history_runs"]
+                if not item.get("dim") and f.get("dim"):
+                    item["dim"] = f["dim"]
                 if not str(a.get("source") or "").strip() and str(f.get("source") or "").strip():
                     item["source"] = f["source"]
                 if not str(a.get("hint") or "").strip() and str(f.get("hint") or "").strip():
@@ -3117,9 +3766,20 @@ class Step16AttributeAnnotation(BaseStep):
             if extractions is not None:
                 runs = sum(bool(members & {_normalize_attr_name(a["name"]) for a in batch})
                            for batch in extractions)
-            out.append({"name": name, "hint": str(it.get("hint") or "").strip(),
-                        "source": "llm", "modified": False, "runs": runs,
-                        "aliases": aliases})
+            _hint_by_nm = {str(a.get("name") or "").strip(): str(a.get("hint") or "") for a in attrs}
+            _member_hints = [_hint_by_nm[m] for m in members if _hint_by_nm.get(m)]
+            _rec_hint = _tv_union_hints(str(it.get("hint") or "").strip(), _member_hints)
+            rec = {"name": name, "hint": _rec_hint,
+                   "source": "llm", "modified": False, "runs": runs,
+                   "aliases": aliases}
+            excl_txt = str(it.get("exclude") or "").strip()
+            if excl_txt:
+                rec["exclude"] = excl_txt
+            from tools.attr_stability.boundary_guard import normalize_exclude_keywords
+            ex_kws = normalize_exclude_keywords(it.get("exclude_keywords"))
+            if ex_kws:
+                rec["exclude_keywords"] = ex_kws
+            out.append(rec)
             if aliases:
                 self.__dict__.setdefault("_merge_audit", []).append({
                     "规范名": name, "并入": list(aliases),
@@ -3246,7 +3906,15 @@ class Step16AttributeAnnotation(BaseStep):
         供步骤17 注入标注提示词用(省 token 且保留判定要点)。总结失败不阻断:
         步骤17 会兜底用完整 hint。只对「有 hint」的属性总结; 无 hint 的跳过。
         """
-        candidates = [a for a in attrs if str(a.get("hint") or "").strip()]
+        candidates = [
+            a for a in attrs
+            if str(a.get("hint") or "").strip()
+            and not (
+                isinstance(a.get("hint_schema"), dict)
+                and a["hint_schema"].get("kind") in ("number", "enum", "multi_enum")
+                and str(a.get("hint_short") or "").strip()
+            )
+        ]
         if not candidates:
             return
         try:
@@ -3274,6 +3942,67 @@ class Step16AttributeAnnotation(BaseStep):
                 a["hint_short"] = summary_map[key]
                 n += 1
         self.log(ctx, f"属性说明精简完成: {n}/{len(attrs)} 个属性生成 hint_short")
+
+    def _merge_schema_overlaps(self, ctx: StepContext, attrs: list[dict]) -> list[dict]:
+        """基于 hint_schema 的 3 路联合召回（取值交集 / 布尔↔枚举 / 区分词）+ 小批 LLM 裁决 + 硬护栏合并。"""
+        from tools.attr_stability.hint_schema import (
+            apply_schema_overlap_merges,
+            find_schema_overlap_pairs,
+        )
+
+        pairs = find_schema_overlap_pairs(attrs, max_pairs=45)
+        if not pairs:
+            return attrs
+        by_name = {str(a.get("name") or "").strip(): a for a in attrs}
+        all_decisions: list[dict] = []
+        batch_size = 15
+        for start in range(0, len(pairs), batch_size):
+            chunk = pairs[start:start + batch_size]
+            lines = [
+                "你是电商选品属性体系审校专家。下面每对属性通过「取值交集 / 布尔↔枚举配对 / 共用区分词」被召回，",
+                "请逐对判断应「merge（合并为一列）」还是「keep_both（保留两列）」，并给出置信度 confidence。",
+                "",
+                "判定规则（跨类目通用）：",
+                "1. 必合并（merge, confidence=high）：",
+                "   - 同义异名或同量纲重复（同一维度的不同叫法）；",
+                "   - 布尔开关被枚举/多选覆盖（非布尔属性的取值已包含该开关的正向项或无此项），keep 一律选非布尔属性名。",
+                "2. 必保留（keep_both）：",
+                "   - 指向**不同部件/不同对象**的属性绝不合并（如整机主体 vs 局部接触部件）；",
+                "   - 不同物理量纲/不同维度绝不合并（如容量 vs 续航、功能有无 vs 角度/尺寸）；",
+                "   - 语义有独立区分价值、合并不无损的保留两列。",
+                "3. 拿不准时不要硬合：可标 action=merge 但 confidence=medium/low（系统只自动合并 high，其余转人工审查）。",
+                "",
+                "严格输出 JSON（不要其他文字）：",
+                '{"decisions":[{"a":"属性A","b":"属性B","action":"merge|keep_both","keep":"保留名","confidence":"high|medium|low","reason":"一句话理由"}]}',
+                "",
+                "待判定属性对：",
+            ]
+            for idx, p in enumerate(chunk, 1):
+                aa, bb = by_name.get(p["a"], {}), by_name.get(p["b"], {})
+                ha = str(aa.get("hint_short") or aa.get("hint") or "").replace("\n", " ")[:120]
+                hb = str(bb.get("hint_short") or bb.get("hint") or "").replace("\n", " ")[:120]
+                lines.append(f"{idx}) A「{p['a']}」({ha})")
+                lines.append(f"   B「{p['b']}」({hb})")
+                lines.append(f"   召回通道={','.join(p['channels'])}；重叠线索={'、'.join(p['evidence'][:6])}")
+            try:
+                raw = ctx.llm().chat_json("\n".join(lines), temperature=0.0, max_tokens=2000)
+                decs = raw.get("decisions") if isinstance(raw, dict) else None
+                if isinstance(decs, list):
+                    all_decisions.extend(d for d in decs if isinstance(d, dict))
+            except Exception as exc:  # noqa: BLE001
+                self.log(ctx, f"⚠ 结构化重叠合并批次 {start // batch_size + 1} 失败(跳过): {exc}")
+
+        if not all_decisions:
+            return attrs
+        new_attrs, applied, suggestions = apply_schema_overlap_merges(attrs, all_decisions)
+        if suggestions:
+            self.__dict__.setdefault("_merge_suggestions", []).extend(suggestions)
+        if applied:
+            self.__dict__.setdefault("_merge_audit", []).extend(applied)
+            self.log(ctx, f"结构化重叠合并完成: 高置信自动合并 {len(applied)} 组，待人工复核建议 {len(suggestions)} 组（{len(attrs)} → {len(new_attrs)} 个属性）")
+        elif suggestions:
+            self.log(ctx, f"结构化重叠合并: 无高置信自动合并，生成 {len(suggestions)} 组待人工复核建议")
+        return new_attrs
 
     @staticmethod
     def _cfg_num(ctx: StepContext, key: str, default: int) -> int:
@@ -3369,7 +4098,7 @@ class Step16AttributeAnnotation(BaseStep):
             # ★ 提示词里"从 X/Y/Z 判断"的那串措辞**由 `ATTR_SAMPLE_COLS` 拼出来** ——
             #   唯一真值，杜绝"prompt 承诺了输入里没有的列"（2026-10-12 之前就是这个毛病）。
             _cols_txt = sample_cols_text()
-            prompt = f"""你是亚马逊类目产品属性分析助手。
+            prompt = MULTI_VALUE_GUIDANCE + "\n" + f"""你是亚马逊类目产品属性分析助手。
 类目: {cat}
 以下是该类目多个变体商品的{_cols_txt}样本:
 {sample}
@@ -3408,7 +4137,7 @@ class Step16AttributeAnnotation(BaseStep):
 2. 输出 name(**中文属性名, 2-10 字**), hint(取值提示, 见第 4 条)
    **属性名必须自带"对象"**——只看名字就知道在数/说什么, 禁止光杆名：
    ❌ 「数量」→ ✅「喷嘴数量 / 配件数量 / 电机数量」(数什么就写什么);
-   ❌ 「规格」→ ✅「尺寸规格」; ❌ 「类型」→ ✅「产品类型」; ❌ 「参数」→ ✅ 具体是什么参数。
+   ❌ 「规格」→ ✅「尺寸规格」; ❌ 「参数」→ ✅ 具体是什么参数。
    **「是否可X」也必须带对象**（2026-10-26 用户口径）——「可叠放」这种**动作没有宾语**,
    读的人不知道叠什么、放哪里:
    ❌ 「是否可叠放」→ ✅「是否可上下叠放收纳」;
@@ -3462,6 +4191,7 @@ class Step16AttributeAnnotation(BaseStep):
         （例: 典型取值只有「不锈钢 / 铝」，但原文是 Alloy Steel → 写「合金钢」）;
       · 只有原文确实是上位词（metal / 金属 / plastic / 塑料）**没有更细信息**时，才写上位词;
       · **禁止为了让值"落在典型取值里"而把具体种类降级成上位词**。
+      · **分部件材质必须写明部件边界**：当类目同时存在主体与接触面/食碗/内胆/配件（如机身主体材质 vs 食碗材质）时，hint 中必须明确「严禁将详细参数中笼统的整品 `Material` 字段单独作为机身主体材质的判定依据」（卖家常把食碗/配件材质填进整品 `Material`）。
    ③ 易混属性区分 —— 与相邻属性怎么分(如 材质 vs 木材种类: 前者是主体大类, 后者仅木质时细到树种);
    ④ "未明确"的适用情形 —— 什么情况下写 未明确;
    ⑤ **取值形态与书写格式**（2026-11-11 用户口径: 下游同一个值出现几十种写法, 根源在这里没定格式）:
@@ -3475,7 +4205,7 @@ class Step16AttributeAnnotation(BaseStep):
    不要只写一两个词(那会让整列标注含糊)
 5. **一律用中文表示**: 属性名、取值提示、示例都写中文(不要输出英文 key / 拼音);
    只有品牌名、英文专有名词、单位等无法翻译的照原样保留
-6. **产品类型** 是通用维度, 默认包含; **严禁输出平台/卖家字段**: 品牌、产地（含「是否X国制造」「是否美国制造」等产地布尔写法）、卖家、店铺、ASIN、价格、评分、评论数、运费、库存 —— 这些不是产品属性, 属于禁止维度, 输出即违规
+6. **禁止输出产品类型、产品细分类型及整品分类同义列**，由步骤18归纳； **严禁输出平台/卖家字段**: 品牌、产地（含「是否X国制造」「是否美国制造」等产地布尔写法）、卖家、店铺、ASIN、价格、评分、评论数、运费、库存 —— 这些不是产品属性, 属于禁止维度, 输出即违规
 7. 详细程度示例(仅示范 hint 的写法与颗粒度, 不要照抄这两条):
    {{"name": "是否带汁槽", "hint": "标题/五点出现 juice groove / Saftrille / collects juices 等词即写 是; "
      "典型取值 是 / 否 / 未明确; 与 防溢边缘 区分: 汁槽是板面凹槽导流, 防溢边缘是外沿挡边; 图文都看不出时写 未明确"}}
@@ -3503,7 +4233,7 @@ class Step16AttributeAnnotation(BaseStep):
                 # 规范化保留中文(_normalize_attr_name)。属性名同时充当 JSON 键与表格列名。
                 display = str(item.get("name") or item.get("key") or "").strip()
                 key = _normalize_attr_name(display)
-                if not key or key in keys:
+                if not key or is_product_type(display) or key in keys:
                     continue
                 keys.append(key)
                 hint = str(item.get("hint") or "").strip()
@@ -3540,7 +4270,7 @@ class Step16AttributeAnnotation(BaseStep):
             return {}
         try:
             lines = "\n".join(f"- {a}" for a in known)
-            prompt = f"""你是亚马逊类目产品属性分析助手。
+            prompt = MULTI_VALUE_GUIDANCE + "\n" + f"""你是亚马逊类目产品属性分析助手。
 类目: {ctx.config.cat}
 以下是该类目已确定的属性名:
 {lines}
@@ -3558,6 +4288,7 @@ class Step16AttributeAnnotation(BaseStep):
    语义写法会让每行各写一套、无法汇总; 「没有/不是」写 `否`, 只有确实看不出时才写 `未明确`
    名称、形态、典型值必须一致；多功能、二合一、组合、一体式只是线索，具体对象及其关系须有直接证据，无法确认时写未明确。
    质量 kg/lb/g 不得直接换算为体积；仅明确为液量盎司 fl oz 才按液量换算，未限定的 oz 不可默认是液量，体积证据不足时写未明确并保留原文依据。
+   分部件材质属性（如机身主体材质 vs 食碗/内胆/配件材质）须写明部件边界，严禁将详细参数中笼统的整品 Material 字段单独作为机身主体材质的判定依据。
 4. 一律用中文表示(name 与 hint 都写中文; 只有品牌名/英文专有名词/单位可保留原文)
 5. 只输出 JSON, 不要输出其他任何文字:
 {{"attributes": [{{"key": "...", "name": "...", "hint": "..."}}]}}

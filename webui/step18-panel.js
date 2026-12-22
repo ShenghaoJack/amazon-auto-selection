@@ -1,9 +1,11 @@
 /* Live Step18 panel. The server owns every effective value and history entry. */
 window.Step18Panel = (() => {
-  let host, options, data = null, file = "", generation = 0, timer = null, jobPollSeq = 0, jobsSignature = null;
-  let fields = new Set(), filters = new Map(), rowIds = null, proposal = null, active = false;
+  let host, options, data = null, file = "", generation = 0;
+  let proposal = null, active = false;
   let selectedChanges = null, pagedPreview = null;
-  const numericGroups = new Map(), numericSearch = new Map();
+  let gridData = null, gridPage = 0, gridSearch = "", gridOnlyChanged = false, activeSugAttr = "";
+  let chatPending = null, activeChatJobId = "", chatSending = false, chatPollTimer = null;
+  const GRID_PAGE_SIZE = 100;
   const exportingFiles = new Set();
   let loadPromise = null, loadFile = "";
   let exportTimer = null;
@@ -53,12 +55,7 @@ window.Step18Panel = (() => {
   }
   const q = s => host.querySelector(s), qa = s => [...host.querySelectorAll(s)];
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  const kinds = {import:"导入原始标注",merge:"同义归并",reannotate:"按要求重判",delete_row:"删除商品行",delete_rows_value:"按属性值删除商品",delete_attribute:"删除属性列",undo:"仅撤销某次操作",rollback:"恢复历史版本"};
-  function jobTime(value) {
-    const date=new Date(value || "");
-    if(Number.isNaN(date.getTime()))return "时间未知";
-    return new Intl.DateTimeFormat("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(date);
-  }
+  const kinds = {import:"导入原始标注",merge:"同义归并",reannotate:"按要求重判",std_plan:"按标准值方案表标准化",redefine_product_type:"全属性归纳产品类型",audit:"二审「否」依据",delete_row:"删除商品行",delete_rows_value:"按属性值删除商品",delete_attribute:"删除属性列",undo:"仅撤销某次操作",rollback:"恢复历史版本",dsh_chat:"DeepSeek CLI对话标准化",manual_edit:"表格手改单元格"};
   function timingText(t) {
     if(!t || typeof t!=="object")return "";
     const fmt=ms=>`${(Number(ms)/1000).toFixed(2)}秒`;
@@ -69,17 +66,6 @@ window.Step18Panel = (() => {
     if(Number.isFinite(t.apply))parts.push(`应用 ${fmt(t.apply)}`);
     if(Number.isFinite(t.refresh))parts.push(`后台刷新 ${fmt(t.refresh)}`);
     return parts.join(" · ");
-  }
-  function jobTags(job) {
-    const values=job.selection?.values || {};
-    return (job.selection?.attributes || []).filter(name=>Array.isArray(values[name]) && values[name].length)
-      .map(name=>`${name}：${values[name].map(v=>v===""?"（空）":String(v)).join("、")}`).join("；");
-  }
-  function jobRequirement(job, expanded) {
-    const req=String(job.requirement || "");
-    if(!req)return "<p>处理要求：未记录</p>";
-    if(req.length<=120)return `<p class="s18-job-request">处理要求：${esc(req)}</p>`;
-    return `<p class="s18-job-request">处理要求：${esc(req.slice(0,120))}…</p><details data-job-details="${esc(job.id)}" ${expanded.has(job.id)?"open":""}><summary>展开完整要求</summary><p class="s18-job-request">${esc(req)}</p></details>`;
   }
   function historyContent(v) {
     const selected=v.selected_attributes||[], affected=v.affected_attributes||[];
@@ -97,7 +83,6 @@ window.Step18Panel = (() => {
     q("#s18Message").textContent = text;
   }
   function invalidate() { proposal = null; selectedChanges = null; pagedPreview = null; q("#s18Preview").hidden = true; }
-  function selection() { return {attributes:[...fields], values:Object.fromEntries([...filters].map(([n,v]) => [n,[...v]])), ...(rowIds ? {row_ids:rowIds} : {})}; }
   function body(extra = {}) { return {config_file:file, expected_version:data?.version, ...extra}; }
   async function post(action, extra = {}) {
     const selectedFile = file;
@@ -110,12 +95,17 @@ window.Step18Panel = (() => {
     qa("button,input,textarea,select").forEach(el => { el.disabled = active || exporting || el.dataset.unavailable === "true"; });
     q("#s18Reload").disabled = false;
     if (!active && !exporting) {
-      q("#s18Start").disabled = !data?.ready || data.stale || !fields.size;
-      q("#s18Export").disabled = !data?.ready || data.stale || !!(data.export?.filename && !data.export.stale);
-      q("#s18RefreshInput").disabled = !data?.ready;
-      q("#s18AuditNegative").disabled = !data?.ready || data.stale;
-      q("#s18ReviewColumns").disabled = !data?.ready || data.stale || fields.size < 2;
-      if(pagedPreview && (!pagedPreview.valid || (pagedPreview.total>0 && !pagedPreview.selectedCount)))q("#s18Apply").disabled=true;
+      if (q("#s18Export")) q("#s18Export").disabled = !data?.ready || data.stale || !!(data.export?.filename && !data.export.stale);
+      const redefineBtn = q("#s18RedefineProductType");
+      if (redefineBtn) redefineBtn.disabled = !data?.ready || data.stale || !data?.attributes?.length;
+      const chatSendBtn = q("#s18ChatSend");
+      if (chatSendBtn) chatSendBtn.disabled = !data?.ready || data.stale || chatSending || (gridData && !gridData.dsh_available);
+      const chatResetBtn = q("#s18ChatReset");
+      if (chatResetBtn) chatResetBtn.disabled = !data?.ready || chatSending;
+      qa("[data-chat-apply]").forEach(btn => { btn.disabled = !data?.ready || data.stale || !chatPending?.id || chatSending; });
+      const copyAllBtn = q("#s18CopyAllSuggestions");
+      if (copyAllBtn) copyAllBtn.disabled = !gridData?.columns?.length;
+      if(pagedPreview && (!pagedPreview.valid || (pagedPreview.total>0 && !pagedPreview.selectedCount)) && q("#s18Apply"))q("#s18Apply").disabled=true;
     }
     updateExportButton();
   }
@@ -124,125 +114,59 @@ window.Step18Panel = (() => {
     const exported=data?.export;
     q("#s18Export").textContent=exported?.filename ? (exported.stale ? "重新导出交付" : "当前结果已导出") : "确认当前结果并导出交付";
   }
-  function selectedCount() {
-    if (rowIds) return rowIds.length;
-    // Marginal distributions cannot determine intersections. The server computes
-    // the exact count in the preview; never add counts from different columns.
-    if (filters.size === 1) {
-      const [name, vals] = [...filters][0];
-      return (data.attributes.find(a => a.name === name)?.values || []).filter(v=>vals.has(v.value)).reduce((n,v)=>n+v.count,0);
-    }
-    return filters.size ? null : data.row_count;
-  }
-  function renderScope() {
-    const n = selectedCount(), count = n === null ? "多列筛选，预览时核对行数" : `${n}行`;
-    q("#s18Scope").innerHTML = (fields.size ? `${esc([...fields].join("＋"))} · ${count}` : "尚未选择属性")
-      + ([...filters].map(([name, vals]) => ` · ${esc(name)}：${esc([...vals].join("、"))}`).join(""))
-      + (filters.size || rowIds ? ' <button class="btn-sm btn-ghost" id="s18Clear">清除筛选</button>' : "");
-    q("#s18Clear")?.addEventListener("click", () => { filters.clear(); rowIds = null; invalidate(); render(); });
-    const name = fields.size === 1 ? [...fields][0] : "", vals = filters.get(name);
-    q("#s18MergeSelected").hidden = !(vals && vals.size >= 2);
-    if (vals) q("#s18MergeSelected").textContent = `归并选中的 ${vals.size} 个值（可改统一名称）`;
-  }
-  function render(onlyNames = null) {
-    const query=q("#s18Find").value.trim().toLocaleLowerCase();
-    const rowsScroll=q("#s18Rows").scrollTop;
-    const valueScroll=new Map([...q("#s18Rows").querySelectorAll("[data-numeric-values]")].map(el=>[el.dataset.numericValues,el.scrollTop]));
-    const openDetails=new Map([...q("#s18Rows").querySelectorAll("[data-s18-attribute]")].map(el=>[el.dataset.s18Attribute,[...el.querySelectorAll("details")].map(d=>d.open)]));
-    const visibleAttrs=(data?.attributes || []).filter(attr=>!query||attr.name.toLocaleLowerCase().includes(query)||(attr.values||[]).some(v=>v.value.toLocaleLowerCase().includes(query)));
-    const attributeMarkup = attr => {
-      const items = attr.values || [], visible = items.slice(0, 32), rest = items.slice(32);
-      const values = (list,term="") => list.map(v => `<button type="button" class="s18-value" data-name="${esc(attr.name)}" data-value="${esc(v.value)}" aria-pressed="${filters.get(attr.name)?.has(v.value) || false}" ${term&&!v.value.toLocaleLowerCase().includes(term)?"hidden":""}>${esc(v.value || "(空)")} ×${v.count}</button>`).join("");
-      const numeric=(data.issues?.numeric||[]).filter(x=>x.属性===attr.name), cross=(data.issues?.cross||[]).filter(x=>x.左属性===attr.name||x.右属性===attr.name);
-      const isNumeric=attr.rule==="numeric";
-      const groups=new Map();
-      if(isNumeric)items.forEach(v=>{const group=v.unit_group||"其他／无单位";if(!groups.has(group))groups.set(group,[]);groups.get(group).push(v);});
-      const group=numericGroups.get(attr.name), activeGroup=groups.has(group)?group:null;
-      const groupItems=activeGroup?groups.get(activeGroup):items;
-      const search=(numericSearch.get(attr.name)||"").toLocaleLowerCase();
-      const matching=groupItems.filter(v=>v.value.toLocaleLowerCase().includes(search));
-      const chosen=filters.get(attr.name)||new Set();
-      const groupChips=[...groups].map(([g,list])=>`<button type="button" class="s18-unit-chip" data-unit-filter-attr="${esc(attr.name)}" data-unit-filter="${esc(g)}" aria-pressed="${activeGroup===g}">${esc(g)} <span>${list.length}</span></button>`).join("");
-      const groupMarkup=`<div class="s18-numeric-picker"><div class="s18-unit-filters" aria-label="按单位筛选"><button type="button" class="s18-unit-chip" data-unit-filter-attr="${esc(attr.name)}" data-unit-filter="" aria-pressed="${activeGroup===null}">全部 <span>${items.length}</span></button>${groupChips}</div><div class="s18-numeric-tools"><label class="s18-visually-hidden" for="numeric-search-${esc(attr.name)}">搜索${esc(attr.name)}取值</label><input id="numeric-search-${esc(attr.name)}" type="search" data-numeric-search="${esc(attr.name)}" value="${esc(numericSearch.get(attr.name)||"")}" placeholder="搜索取值"><button type="button" class="btn-sm btn-ghost" title="选择当前单位下全部取值，不受搜索影响" data-group-attr="${esc(attr.name)}" data-group-key="${esc(activeGroup||"")}">${groupItems.length && groupItems.every(v=>chosen.has(v.value))?"取消本组":"选择本组"}</button></div><div class="s18-numeric-count">${esc(activeGroup||"全部单位")} · ${groupItems.length}种取值${chosen.size?` · 已选${chosen.size}种`:""}</div><div class="s18-values s18-numeric-values" data-numeric-values="${esc(attr.name)}">${values(groupItems,search)}</div><p class="s18-numeric-empty" ${matching.length?"hidden":""}>没有匹配的取值</p></div>`;
-      const tags=isNumeric?`<div class="s18-numeric-heading"><span>${items.length}种取值${attr.unit?` · 目标单位 ${esc(attr.unit)}`:""}${chosen.size?` · 已选 ${chosen.size}种`:""}</span><button class="btn-sm btn-ghost" data-unit-attr="${esc(attr.name)}">统一单位</button></div><details class="s18-numeric-details" ${chosen.size?"open":""}><summary>查看和选择取值</summary>${groupMarkup}</details>`:`<div class="s18-values">${values(visible)}</div>${rest.length?`<details><summary>更多取值（${rest.length}）</summary><div class="s18-values">${values(rest)}</div></details>`:""}`;
-      const selected=filters.get(attr.name);
-      const deleteControl=selected?.size?`<p class="s18-help"><button type="button" class="btn-sm btn-ghost" data-delete-value-attr="${esc(attr.name)}">删除所选 ${selected.size} 个取值对应的商品</button> <span data-delete-value-message role="status"></span></p>`:"";
-      return `<div class="s18-attr" data-s18-attribute="${esc(attr.name)}"><div class="s18-row s18-between"><label><input type="checkbox" data-attr="${esc(attr.name)}" ${fields.has(attr.name)?"checked":""}> ${esc(attr.name)} ${data.changed_attributes?.[attr.name]?`<span class="s18-changed">本次更新 ${data.changed_attributes[attr.name]} 格</span>`:""}</label><span class="s18-row">${numeric.length?`<button class="btn-sm btn-ghost" data-issue-attr="${esc(attr.name)}" data-issue-kind="numeric">数值待核${numeric.length}处</button>`:""}${cross.length?`<button class="btn-sm btn-ghost" data-issue-attr="${esc(attr.name)}" data-issue-kind="cross">跨列问题${cross.length}处</button>`:""}<button type="button" class="btn-sm btn-ghost" data-delete-attribute="${esc(attr.name)}" aria-label="删除属性 ${esc(attr.name)}">删除属性</button></span></div>${tags}${deleteControl}</div>`;
-    };
-    const rows=q("#s18Rows"), empty=`<div class="s18-loading">${data?.ready?"没有匹配的属性或取值，已选范围保持不变。":"尚无可用输入，请先完成步骤16确认与步骤17标注。"}</div>`;
-    if(!onlyNames) rows.innerHTML=visibleAttrs.map(attributeMarkup).join("") || empty;
-    else {
-      const scrollTop=rows.scrollTop;
-      const visible=new Map(visibleAttrs.map(a=>[a.name,a]));
-      for(const name of onlyNames){
-        const old=[...rows.querySelectorAll("[data-s18-attribute]")].find(el=>el.dataset.s18Attribute===name);
-        const attr=visible.get(name);
-        if(!attr){old?.remove();continue;}
-        const template=document.createElement("template");template.innerHTML=attributeMarkup(attr);
-        const updated=template.content.firstElementChild;
-        if(old){
-          const oldDetails=[...old.querySelectorAll("details")],newDetails=[...updated.querySelectorAll("details")];
-          oldDetails.forEach((d,i)=>{if(d.open && newDetails[i])newDetails[i].open=true;});
-          old.replaceWith(updated);
-        } else {
-          rows.querySelector(".s18-loading")?.remove();
-          const position=visibleAttrs.findIndex(a=>a.name===name);
-          const after=visibleAttrs.slice(position+1).map(a=>[...rows.querySelectorAll("[data-s18-attribute]")].find(el=>el.dataset.s18Attribute===a.name)).find(Boolean);
-          rows.insertBefore(updated,after || null);
-        }
-      }
-      if(!rows.querySelector("[data-s18-attribute]"))rows.innerHTML=empty;
-      rows.scrollTop=scrollTop;
-    }
-    if(!onlyNames)[...rows.querySelectorAll("[data-s18-attribute]")].forEach(el=>{const saved=openDetails.get(el.dataset.s18Attribute);if(saved)[...el.querySelectorAll("details")].forEach((d,i)=>{if(saved[i])d.open=true;});});
-    rows.scrollTop=rowsScroll;
-    rows.querySelectorAll("[data-numeric-values]").forEach(el=>{if(valueScroll.has(el.dataset.numericValues))el.scrollTop=valueScroll.get(el.dataset.numericValues);});
-    qa("[data-attr]").forEach(el => el.onchange = () => { if(el.checked) fields.add(el.dataset.attr); else {fields.delete(el.dataset.attr); filters.delete(el.dataset.attr);} invalidate();render([el.dataset.attr]); });
-    qa("[data-unit-filter-attr]").forEach(el=>el.onclick=()=>{const name=el.dataset.unitFilterAttr; if(el.dataset.unitFilter)numericGroups.set(name,el.dataset.unitFilter);else numericGroups.delete(name);render([name]);});
-    qa("[data-numeric-search]").forEach(el=>el.oninput=()=>{const name=el.dataset.numericSearch,term=el.value.toLocaleLowerCase();numericSearch.set(name,el.value);const section=el.closest(".s18-numeric-picker");let count=0;section.querySelectorAll("[data-value]").forEach(button=>{button.hidden=!button.dataset.value.toLocaleLowerCase().includes(term);if(!button.hidden)count++;});section.querySelector(".s18-numeric-empty").hidden=count>0;});
-    qa("[data-group-attr]").forEach(el=>el.onclick=()=>{
-      const name=el.dataset.groupAttr, group=el.dataset.groupKey;
-      const items=(data.attributes.find(a=>a.name===name)?.values||[]).filter(v=>!group||(v.unit_group||"其他／无单位")===group);
-      const vals=filters.get(name)||new Set(), all=items.every(v=>vals.has(v.value));
-      items.forEach(v=>all?vals.delete(v.value):vals.add(v.value));
-      if(vals.size){filters.set(name,vals);fields.add(name);}else{filters.delete(name);fields.delete(name);}
-      rowIds=null;invalidate();render([name]);
-    });
-    qa("[data-name]").forEach(el => el.onclick = () => {
-      const {name,value} = el.dataset, vals = filters.get(name) || new Set();
-      fields.add(name); rowIds=null;
-      if(vals.has(value)) vals.delete(value); else vals.add(value);
-      if(vals.size) filters.set(name,vals); else filters.delete(name);
-      invalidate();render([name]);
-    });
-    qa("[data-delete-value-attr]").forEach(el=>el.onclick=()=>deleteValueRows(el.dataset.deleteValueAttr));
-    qa("[data-delete-attribute]").forEach(el=>el.onclick=()=>deleteAttribute(el.dataset.deleteAttribute));
-    qa("[data-unit-attr]").forEach(el=>el.onclick=()=>{
-      const name=el.dataset.unitAttr, unit=data.attributes.find(a=>a.name===name)?.unit;
-      fields=new Set([name]);filters.clear();rowIds=null;
-      q("#s18Request").value=unit?`将${name}统一为${unit}，根据商品原文换算，不猜测；证据不足时保留原值并说明。`:`将${name}统一为【填写目标单位】，根据商品原文换算；证据不足时保留原值并说明。`;
-      invalidate();render();q("#s18Request").focus();
-    });
-    qa("[data-issue-attr]").forEach(el=>el.onclick=()=>{
-      const name=el.dataset.issueAttr, numeric=el.dataset.issueKind==="numeric";
-      const hits=(numeric?data.issues.numeric:data.issues.cross).filter(x=>numeric?x.属性===name:x.左属性===name||x.右属性===name);
-      fields=new Set(numeric?[name]:hits.flatMap(x=>[x.左属性,x.右属性])); filters.clear();
-      rowIds=[...new Set(hits.map(x=>String(numeric?x.行:x.行号)))];
-      q("#s18Request").value=numeric?"核查这些数值问题，按商品原文与属性单位纠正；证据不足时保留原值并说明。":"联合复核所选属性的跨列冲突，只按同一商品证据纠正，无法判断时保留原值并说明。";
-      invalidate();render();
-    });
-    renderScope();
-    q("#stdStatusHint").textContent = data?.ready ? `${data.row_count}件商品 · ${data.attributes.length}个属性 · 当前版本 ${data.version.slice(0,9)}${data.stale?" · 上游已变化":""}` : "等待步骤17输入";
+  function render() {
+    if (q("#stdStatusHint")) q("#stdStatusHint").textContent = data?.ready ? `${data.row_count}件商品 · ${data.attributes.length}个属性 · 当前版本 ${data.version.slice(0,9)}${data.stale?" · 上游已变化":""}` : "等待步骤17输入";
     const exported = data?.export;
-    if(!exportingFiles.has(file))q("#s18OutputStatus").textContent = exported?.filename ? (exported.stale?(exported.exists===false?"交付文件不存在，请重新导出。":"已有交付与当前版本不一致，请重新导出。"): `已导出当前版本，可继续运行步骤18：${exported.filename}`) : "尚未导出当前版本。";
-    q("#s18Download").hidden = !exported?.filename || exported.stale;
-    if(exported?.filename) q("#s18Download").href = `/api/download?file=${encodeURIComponent(file)}&step=18&name=${encodeURIComponent("18_标准化/"+exported.filename)}`;
-    else q("#s18Download").removeAttribute("href");
-    q("#s18History").innerHTML = (data?.history || []).map(v => `<div class="s18-history-item"><div class="s18-row s18-between"><strong>${esc(kinds[v.kind] || v.kind)} · ${esc(v.version.slice(0,9))} · ${v.changed_cells}格${v.changed_rows?` · ${v.changed_rows}行`:""}${v.changed_columns?` · ${v.changed_columns}列`:""}</strong><span class="s18-row">${v.can_undo?`<button class="btn-sm btn-ghost" data-restore="${esc(v.version)}" data-selective="yes">仅撤销本次</button>`:""}${v.parent?`<button class="btn-sm btn-ghost" data-restore="${esc(v.version)}" data-selective="no">整体回到此操作前</button>`:""}</span></div><p>${esc(jobTime(v.created_at))}</p>${historyContent(v)}</div>`).join("");
-    qa("[data-restore]").forEach(el => el.onclick=()=>restore(el.dataset.restore,el.dataset.selective==="yes"));
-    const cross = data?.issues?.cross || [];
-    q("#s18Issues").textContent = cross.length ? `检测到${cross.length}条跨列问题，可选择相关属性后输入纠正要求。` : "未明确与词表外值保留；多选属性可联合核对。";
+    if(!exportingFiles.has(file) && q("#s18OutputStatus")) q("#s18OutputStatus").textContent = exported?.filename ? (exported.stale?(exported.exists===false?"交付文件不存在，请重新导出。":"已有交付与当前版本不一致，请重新导出。"): `已导出当前版本，可继续运行步骤18：${exported.filename}`) : "尚未导出当前版本。";
+    if (q("#s18Download")) {
+      q("#s18Download").hidden = !exported?.filename || exported.stale;
+      if(exported?.filename) q("#s18Download").href = `/api/download?file=${encodeURIComponent(file)}&step=18&name=${encodeURIComponent("18_标准化/"+exported.filename)}`;
+      else q("#s18Download").removeAttribute("href");
+    }
+    if (q("#s18History")) {
+      q("#s18History").innerHTML = (data?.history || []).map(v => `<div class="s18-history-item"><div class="s18-row s18-between"><strong>${esc(kinds[v.kind] || v.kind)} · ${esc(v.version.slice(0,9))} · ${v.changed_cells}格${v.changed_rows?` · ${v.changed_rows}行`:""}${v.changed_columns?` · ${v.changed_columns}列`:""}</strong><span class="s18-row">${v.can_undo?`<button class="btn-sm btn-ghost" data-restore="${esc(v.version)}" data-selective="yes">仅撤销本次</button>`:""}${v.parent?`<button class="btn-sm btn-ghost" data-restore="${esc(v.version)}" data-selective="no">恢复到此操作前</button>`:""}</span></div>${historyContent(v)}</div>`).join("") || '<p class="s18-help">尚无操作记录。</p>';
+      qa("[data-restore]").forEach(el => el.onclick = () => restore(el.dataset.restore, el.dataset.selective === "yes"));
+    }
     controls();
+  }
+  function taxonomyHtml(taxonomy, correctionReport) {
+    let html = "";
+    if (taxonomy && Array.isArray(taxonomy.types) && taxonomy.types.length) {
+      const keys = (taxonomy.key_attributes || []).join("、") || "自动识别";
+      const hasHier = Boolean(taxonomy.has_hierarchy) || taxonomy.types.some(t => t.parent_type && t.parent_type !== t.name);
+      if (hasHier) {
+        const rows = taxonomy.types.map((t, i) => `<tr>
+          <td>P${esc(t.priority ?? (i + 1))}</td>
+          <td><strong>${esc(t.parent_type || t.name)}</strong></td>
+          <td>${esc(t.name)}</td>
+          <td>${t.count != null ? t.count : "—"}</td>
+          <td>${esc(t.criteria || "")}</td>
+        </tr>`).join("");
+        html += `<details open><summary>全属性归纳二级产品类型体系（${taxonomy.types.length} 个细分 · 关键属性：${esc(keys)}）</summary>`
+          + (taxonomy.rationale ? `<p class="s18-help">${esc(taxonomy.rationale)}</p>` : "")
+          + `<div class="s18-table-wrap"><table class="s18-table"><thead><tr><th>优先级</th><th>一级产品大类</th><th>二级产品细分类型</th><th>商品数</th><th>判定边界</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+      } else {
+        const items = taxonomy.types.map(t =>
+          `<li><b>${esc(t.name)}</b>${t.count != null ? `（${t.count} 个商品）` : ""} — ${esc(t.criteria || "")}</li>`
+        ).join("");
+        html += `<details open><summary>重新定义的产品类型体系（${taxonomy.types.length} 类 · 依据关键属性：${esc(keys)}）</summary>`
+          + (taxonomy.rationale ? `<p class="s18-help">${esc(taxonomy.rationale)}</p>` : "")
+          + `<ol>${items}</ol></details>`;
+      }
+    }
+    if (correctionReport && typeof correctionReport === "object") {
+      const trans = (correctionReport.top_transitions || []).map(tr =>
+        `<tr><td>${esc(tr.before)}</td><td>${esc(tr.after_major)}${correctionReport.has_hierarchy ? ` / <strong>${esc(tr.after_subtype)}</strong>` : ""}</td><td>${tr.count}</td></tr>`
+      ).join("");
+      const samples = (correctionReport.sample_corrections || []).slice(0, 30).map(s =>
+        `<tr><td>${esc(s.row_id)}${s.asin ? `<br><span class="s18-help">${esc(s.asin)}</span>` : ""}</td><td>${esc(s.title)}</td><td>${esc(s.before)} → <strong>${esc(s.after_major)}</strong>${correctionReport.has_hierarchy ? ` / ${esc(s.after_subtype)}` : ""}</td><td>${esc(s.basis)}</td></tr>`
+      ).join("");
+      html += `<div class="s18-corr-box"><details open><summary>与原「产品类型」的纠偏对比报告（共纠偏 ${correctionReport.changed_rows || 0} / ${correctionReport.total_rows || 0} 行）</summary>`
+        + (trans ? `<p class="s18-help">分类流向汇总（前30组）：</p><div class="s18-table-wrap"><table class="s18-table"><thead><tr><th>原产品类型</th><th>新产品大类 / 细分类型</th><th>商品数</th></tr></thead><tbody>${trans}</tbody></table></div>` : "")
+        + (samples ? `<details style="margin-top:8px"><summary>查看纠偏明细样本（前 ${Math.min(30, (correctionReport.sample_corrections || []).length)} 条）</summary><div class="s18-table-wrap"><table class="s18-table"><thead><tr><th>行号 / ASIN</th><th>商品标题</th><th>原分类 → 新分类</th><th>判定依据</th></tr></thead><tbody>${samples}</tbody></table></div></details>` : "")
+        + `</details></div>`;
+    }
+    return html;
   }
   function showProposal(result) {
     pagedPreview = null;
@@ -259,6 +183,7 @@ window.Step18Panel = (() => {
     const scope=Object.entries(result.scope_counts||{}).map(([name,count])=>`${esc(name)} ${count}格`).join(" · ");
     q("#s18PreviewContent").innerHTML = `<p>${esc(result.requirement)}</p><p class="s18-help">${cells.length}格实际修改 · ${defs.length}项词表/映射调整${result.reviewed_rows!==undefined?` · 已选择${result.reviewed_rows}行`:""}</p>`
       + (scope?`<p class="s18-help">选中范围：${scope}</p>`:"")
+      + taxonomyHtml(result.taxonomy, result.correction_report)
       + (planDetails?`<details open><summary>识别的处理计划（${plan.length}项）</summary><ol>${planDetails}</ol></details>`:"")
       + (unavailable.size?`<p class="s18-help">有 ${unavailable.size} 个商品行已删除，涉及的修改已自动取消选择，不会应用。其他冲突仍需重新预览。</p>`:"")
       + (missingAttributes.size?`<p class="s18-help">属性已删除：${esc([...missingAttributes].join("、"))}。相关修改已自动取消选择，其他属性仍可应用。</p>`:"")
@@ -281,11 +206,14 @@ window.Step18Panel = (() => {
     }
   }
   async function showPagedJob(jobId) {
+    const epoch=generation;
     const first=await post("preview-page",{job_id:jobId,page:0,term:"",selection_rules:[]});
+    if(epoch!==generation)return;
     const result=first.result, noncells=result.non_cell_patches||[];
     // Structural rollback/delete previews retain the existing complete flow.
     if(noncells.some(p=>p.type==="row" || p.type==="attribute")) {
       const job=await options.api(`/api/std-workspace/job?file=${encodeURIComponent(file)}&id=${encodeURIComponent(jobId)}`);
+      if(epoch!==generation)return;
       if(job.status!=="done")throw new Error("任务状态已变化，请重新加载");
       showProposal(job.result);return;
     }
@@ -298,6 +226,7 @@ window.Step18Panel = (() => {
     const warnings=(result.warnings||[]).map(w=>{const detail=[w.proposed_value?`模型给出的值：${esc(w.proposed_value)}`:"",w.basis?`模型写的依据：${esc(w.basis)}`:"",w.claimed_source?`它自称的来源：${esc(w.claimed_source)}`:"",w.source_text?`该字段原文：${esc(w.source_text)}`:""].filter(Boolean).join("<br>");return `<details class="s18-warn"><summary class="s18-help">${esc(w.row_id)} · ${esc(w.attribute)}：${esc(w.reason)}</summary><div class="s18-help">${detail||"没有更多细节"}</div></details>`;}).join("");
     q("#s18PreviewContent").innerHTML=`<p>${esc(result.requirement)}</p><p class="s18-help">${first.total}格实际修改 · ${defs.length}项词表/映射调整${result.reviewed_rows!==undefined?` · 已选择${result.reviewed_rows}行`:""}</p>`
       +(scope?`<p class="s18-help">选中范围：${scope}</p>`:"")
+      +taxonomyHtml(result.taxonomy)
       +(plan?`<details open><summary>识别的处理计划（${(result.plan||[]).length}项）</summary><ol>${plan}</ol></details>`:"")
       +`<p id="s18Unavailable" class="s18-help"></p>`
       +(first.total?`<p id="s18SelectedCount" class="s18-help" aria-live="polite"></p><div class="s18-row"><label>查找行号、属性或取值 <input id="s18ChangeSearch" type="search" placeholder="例如 593"></label><button type="button" class="btn-sm btn-ghost" id="s18SelectAll">全选筛选结果</button><button type="button" class="btn-sm btn-ghost" id="s18SelectNone">取消筛选结果</button></div><div class="s18-table-wrap"><table class="s18-table"><thead><tr><th>应用</th><th>商品行 / 属性</th><th>修改前 → 后</th><th>来源与依据</th></tr></thead><tbody id="s18ChangeRows"></tbody></table></div><div class="s18-row"><button type="button" class="btn-sm btn-ghost" id="s18ChangePrev">上一页</button><span id="s18ChangePage" class="s18-help"></span><button type="button" class="btn-sm btn-ghost" id="s18ChangeNext">下一页</button></div>`:'<p class="s18-help">本次未发现需要改写的值；确认后仍会记录复核过程。</p>')
@@ -334,83 +263,17 @@ window.Step18Panel = (() => {
     }
     draw(first);
   }
-  function resumeProposal(result) {
-    if(result.selection){
-      fields=new Set(result.selection.attributes||[]);
-      filters=new Map(Object.entries(result.selection.values||{}).map(([name,vals])=>[name,new Set(vals)]));
-      rowIds=result.selection.row_ids||null;
-      q("#s18Request").value=result.requirement||"";
-      q("#s18Source").value=result.mode||"auto";
-      render();
-    }
-    showProposal(result);
-  }
   function mergePartialResult(result) {
     const previous=data, newAttrs=new Map((result.attributes||[]).map(a=>[a.name,a]));
-    const changed=new Set(newAttrs.keys());
-    const removedFilters=[];
     const scope=new Set(result.issues?.scope||[]);
     const issues=Array.isArray(result.issues?.scope)?{
       ...result.issues,
       numeric:[...(previous.issues?.numeric||[]).filter(x=>!scope.has(x.属性)),...(result.issues.numeric||[])],
       cross:[...(previous.issues?.cross||[]).filter(x=>!scope.has(x.左属性)&&!scope.has(x.右属性)),...(result.issues.cross||[])]
     }:result.issues;
-    const issueFor=(issues,name)=>JSON.stringify({
-      numeric:(issues?.numeric||[]).filter(x=>x.属性===name),
-      cross:(issues?.cross||[]).filter(x=>x.左属性===name||x.右属性===name)
-    });
-    for(const attr of previous.attributes)if(issueFor(previous.issues,attr.name)!==issueFor(issues,attr.name))changed.add(attr.name);
-    for(const [name,attr] of newAttrs){
-      const selected=filters.get(name);
-      if(selected){
-        const allowed=new Set((attr.values||[]).map(v=>v.value));
-        const kept=new Set([...selected].filter(v=>allowed.has(v)));
-        if(kept.size!==selected.size)removedFilters.push(name);
-        if(kept.size)filters.set(name,kept);else {filters.delete(name);fields.delete(name);}
-      }
-    }
     data={...previous,...result,issues,history:result.history_partial?[...(result.history||[]),...(previous.history||[])]:result.history,
           attributes:previous.attributes.map(a=>newAttrs.get(a.name)||a)};
-    qa(".s18-changed").forEach(el=>el.remove());
-    render(changed);
-    return removedFilters;
-  }
-  async function deleteAttribute(name) {
-    if(!data?.ready || data.stale || active){notice("请先加载当前步骤18数据。",true);return;}
-    if(!confirm(`确定删除属性「${name}」？\n\n步骤18当前结果及导出将移除该列和全部 ${data.row_count} 行的属性值、来源与依据。其他属性保留；可在操作记录中撤销。步骤16、17原始数据不变。`))return;
-    const retainedFilters=new Map([...filters].filter(([n])=>n!==name));
-    const retainedRows=rowIds;
-    active=true;controls();
-    try{
-      await post("delete-attribute",{attribute:name});
-      fields.delete(name);invalidate();await load();
-      filters=retainedFilters;rowIds=retainedRows;render();
-      notice(`已删除属性「${name}」，旧任务中的该属性不会默认应用；可在操作记录中撤销。`);
-    }catch(e){notice(e.message,true);}finally{active=false;controls();}
-  }
-  async function deleteValueRows(attribute) {
-    if(!data?.ready || data.stale || active){notice("请先加载当前步骤18数据。",true);return;}
-    const selectedValues=[...(filters.get(attribute)||[])];
-    if(!selectedValues.length){notice("请先选择要删除的属性值。",true);return;}
-    const msg=[...qa("[data-delete-value-attr]")].find(el=>el.dataset.deleteValueAttr===attribute)?.parentElement?.querySelector("[data-delete-value-message]");
-    if(msg)msg.textContent="正在核对选中商品…";
-    active=true;controls();
-    try{
-      const info=await post("value-rows-info",{attribute,values:selectedValues});
-      if(!info.count)throw new Error("该属性值没有对应商品，请重新加载。");
-      if(info.count===info.total)throw new Error("此操作会删除全部商品；至少需要保留一行。");
-      const examples=(info.examples||[]).map(r=>`第 ${r.row_id} 行：${r.title||"（无标题）"}`).join("\n");
-      const label=selectedValues.map(v=>v||"（空）").join("、");
-      if(!confirm(`确定删除「${attribute}」中任一所选取值对应的全部 ${info.count} 行商品？\n所选 ${selectedValues.length} 个取值：${label}\n\n${examples}${info.count>5?"\n…":""}\n\n每行的所有属性和值都会从步骤18当前结果及导出中移除；此操作不受其他属性筛选影响，可在操作记录中撤销。步骤17原始数据保留。`))return;
-      await post("delete-value-rows",{attribute,values:selectedValues});
-      filters.delete(attribute);rowIds=null;invalidate();await load();
-      notice(`已删除「${attribute}：${label}」对应的 ${info.count} 行商品，可在操作记录中撤销；请重新导出。`);
-    }catch(e){
-      const message=e.message==="属性或取值格式无效" && selectedValues.length>1
-        ? "后台可能仍是旧版，请重启网页服务并刷新页面后重试；本次未删除。" : e.message;
-      if(msg)msg.textContent=message;
-      notice(message,true);options.toast?.(message,"err");
-    }finally{if(msg && msg.textContent==="正在核对选中商品…")msg.textContent="";active=false;controls();}
+    render();
   }
   async function deleteRow(rowId) {
     rowId=String(rowId||"").trim();
@@ -433,66 +296,60 @@ window.Step18Panel = (() => {
       else showProposal(result);
     } catch(e) {notice(e.message,true);} finally {active=false;controls();}
   }
-  function startJobPolling(epoch) { clearTimeout(timer); const seq=++jobPollSeq; pollJobs(epoch,seq); }
-  async function pollJobs(epoch, seq) {
-    if(epoch!==generation || seq!==jobPollSeq || file!==options.getFile())return;
-    try {
-      const result=await options.api(`/api/std-workspace/jobs?file=${encodeURIComponent(file)}`);
-      if(epoch!==generation || seq!==jobPollSeq)return;
-      const labels={pending:"等待处理",running:"处理中",cancelling:"正在取消",cancelled:"已取消",done:"预览已完成 · 未应用",failed:"处理失败",interrupted:"已中断",applied:"已应用"};
-      const jobs=[...(result.jobs||[])].sort((a,b)=>{
-        const at=Date.parse(a.created_at)||0, bt=Date.parse(b.created_at)||0;
-        return bt-at || String(b.created_at||"").localeCompare(String(a.created_at||""));
-      });
-      // The badge follows the most recently submitted preview, not progress,
-      // completion time, or a separate latest item for each attribute.
-      const newest=jobs.find(j=>j.created_at && !Number.isNaN(Date.parse(j.created_at)));
-      const signature=JSON.stringify(result.jobs||[]);
-      if(signature!==jobsSignature){
-        const panel=q("#s18Jobs"), scrollTop=panel.scrollTop;
-        const expanded=new Set([...panel.querySelectorAll("details[data-job-details][open]")].map(el=>el.dataset.jobDetails));
-        panel.innerHTML=jobs.map(j=>`<div class="s18-job ${j.status==="done"?"is-unapplied":j.status==="applied"?"is-applied":j.status==="failed"?"is-failed":""}"><div class="s18-row s18-between"><strong>${esc((j.selection?.attributes||[]).join("＋")||"处理任务")} · ${esc(labels[j.status]||j.status)}${newest && j.id===newest.id?'<span class="s18-job-latest">最新</span>':""}</strong><span class="s18-row">${j.status==="done"?`<button class="btn-sm btn-ghost" data-job-id="${esc(j.id)}">查看预览${j.changed_cells===null||j.changed_cells===undefined?"":`（${j.changed_cells}格）`}</button>`:""}${["pending","running"].includes(j.status)?`<button type="button" class="btn-sm btn-ghost" data-cancel-job="${esc(j.id)}">取消</button>`:""}${["done","failed","interrupted","cancelled","applied"].includes(j.status)?`<button type="button" class="btn-sm btn-ghost" data-retry-job="${esc(j.id)}">重新执行</button>`:""}</span></div><p class="s18-job-time">提交时间：${esc(jobTime(j.created_at))}</p><p>${esc(j.message||"")}${j.row_count?` · ${j.row_count}行`:""}</p>${j.plan?.length?`<p class="s18-help">识别结果：${esc(j.plan.map(p=>p.type).join(" · "))}</p>`:""}${jobTags(j)?`<p class="s18-job-tags">选中标签：${esc(jobTags(j))}</p>`:""}${jobRequirement(j,expanded)}${timingText(j.timings_ms)?`<p class="s18-help">耗时：${esc(timingText(j.timings_ms))}</p>`:""}${(j.sample_changes||[]).slice(0,1).map(c=>`<p>${esc(c.row_id)} · ${esc(c.attribute)}：${esc(c.before)} → ${esc(c.after)}${c.evidence_only?"（来源或依据更新）":""}</p>`).join("")}</div>`).join("")||"暂无处理任务";
-        panel.scrollTop=scrollTop; jobsSignature=signature;
-        qa("[data-job-id]").forEach(el=>el.onclick=async()=>{const label=el.textContent;el.disabled=true;el.textContent="正在加载预览…";notice("正在加载任务预览，请稍候…");try{await showPagedJob(el.dataset.jobId);notice("预览已显示，确认应用后才会更新数据。");q("#s18Preview").scrollIntoView({block:"start",behavior:"instant"});q("#s18Preview").focus({preventScroll:true});}catch(e){notice(e.message,true);}finally{el.disabled=false;el.textContent=label;}});
-        qa("[data-cancel-job]").forEach(el=>el.onclick=async()=>{try{await post("cancel-job",{job_id:el.dataset.cancelJob});const job=jobs.find(j=>j.id===el.dataset.cancelJob);if(job?.proposal_id===proposal?.id)invalidate();notice("已提交取消；正在进行的模型请求结束后停止。");jobsSignature=null;startJobPolling(generation);}catch(e){notice(e.message,true);}});
-        qa("[data-retry-job]").forEach(el=>el.onclick=async()=>{try{await post("retry-job",{job_id:el.dataset.retryJob});notice("已重新提交任务，完成后可查看新预览。");jobsSignature=null;startJobPolling(generation);}catch(e){notice(e.message,true);}});
-        controls();
-      }
-    } catch(e){if(epoch===generation && seq===jobPollSeq){jobsSignature=null;q("#s18Jobs").textContent="任务进度读取失败："+e.message;}}
-    if(epoch===generation && seq===jobPollSeq)timer=setTimeout(()=>pollJobs(epoch,seq),2000);
+  function classificationMatches(job, version) {
+    return job?.job_type === "redefine_product_type" && job.base_version === version
+      && ["pending","running","done"].includes(job.status);
   }
-  async function preview() {
-    const requirement=q("#s18Request").value.trim();
-    if(!requirement || !fields.size){notice("请选择属性并填写处理要求。",true);return;}
-    if(requirement.includes("【填写目标单位】")){notice("请先在要求中填写目标单位。",true);return;}
-    if(options.isRunning()){notice("当前有流水线运行，请结束后再操作步骤18。",true);return;}
-    const epoch=generation;
-    invalidate();active=true;controls();
+
+  let jobLookup = 0;
+  async function findClassificationJob(epoch, selectedFile) {
+    const lookup = ++jobLookup;
+    const button = q("#s18ResumeClassification");
+    button.hidden = true;
+    if (!data?.ready || data.stale) return;
+    const version = data.version;
+    const current = () => lookup === jobLookup && epoch === generation
+      && selectedFile === options.getFile() && version === data?.version;
     try {
-      const extra={requirement,selection:selection(),mode:q("#s18Source").value};
-      const explicit=requirement.match(/^把选中的值统一成[「“]([^」”]+)[」”][。.!！]?$/);
-      if(explicit && fields.size===1) {
-        const name=[...fields][0], values=filters.get(name);
-        if(!values?.size)throw new Error("请先选择需要归并的取值。");
-        extra.mapping={[name]:Object.fromEntries([...values].map(v=>[v,explicit[1].trim()]))};
+      const query = encodeURIComponent(selectedFile);
+      const result = await options.api("/api/std-workspace/jobs?file=" + query);
+      if (!current()) return;
+      let job = result.jobs?.find(item => classificationMatches(item, version));
+      if (!job) {
+        let id;
+        try { id = localStorage.getItem("s18-classification:" + selectedFile); } catch {}
+        if (id && !result.jobs?.some(item => item.id === id))
+          job = await options.api("/api/std-workspace/job?file=" + query + "&id=" + encodeURIComponent(id));
       }
-      notice("正在提交处理任务，请稍候…");
-      const taskPanel=q("#s18Jobs");
-      const pending=document.createElement("div");
-      pending.className="s18-job";pending.setAttribute("role","status");
-      pending.textContent="正在提交处理任务…";taskPanel.prepend(pending);
-      try { await post("preview",extra); } finally { pending.remove(); }
-      if(epoch!==generation)return;
-      fields.clear();filters.clear();rowIds=null;render();
-      notice("任务已提交，已清空所选属性和取值；进度和结果见处理任务列表。");
-      startJobPolling(generation);
-    } catch(e){
-      if(String(e.message||"").includes("当前版本已更新")){
-        await load();
-        if(data?.ready)notice("数据已更新，页面已刷新。处理要求已保留，请检查属性并重新选择取值后再次预览。",true);
-      }else notice(e.message,true);
-    } finally {active=false;controls();}
+      if (!current() || !classificationMatches(job, version)) return;
+      button.dataset.jobId = job.id;
+      button.textContent = job.status === "done" ? "恢复分类预览" : "查看归纳进度";
+      button.hidden = false;
+    } catch {
+      // 任务列表暂时不可用时仍可打开工作表。
+    }
   }
+
+  async function openClassificationJob(id, epoch, selectedFile) {
+    const version = data.version;
+    const current = () => epoch === generation && selectedFile === options.getFile() && version === data?.version;
+    while (current()) {
+      const job = await options.api("/api/std-workspace/job?file=" + encodeURIComponent(selectedFile) + "&id=" + encodeURIComponent(id));
+      if (!current()) return;
+      if (!classificationMatches(job, version)) throw Error(job.message || "分类任务状态或工作区版本已变化，请重新加载。");
+      if (job.status === "done") {
+        await showPagedJob(id);
+        if (!current()) return;
+        notice("请核对分类预览，确认应用后才会写入表格。");
+        q("#s18Preview")?.scrollIntoView({block:"start",behavior:"smooth"});
+        q("#s18Preview")?.focus({preventScroll:true});
+        return;
+      }
+      notice("二级产品类型归纳中：" + (job.message || "请稍候…"));
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+  }
+
   function load() {
     const selectedFile=options.getFile();
     if(loadPromise && loadFile===selectedFile)return loadPromise;
@@ -504,55 +361,34 @@ window.Step18Panel = (() => {
   }
   async function loadImpl() {
     const epoch=++generation, selectedFile=options.getFile(), switching=file!==selectedFile;
-    clearTimeout(timer);active=true;file=selectedFile;invalidate();
+    q("#s18ResumeClassification").hidden=true;active=true;file=selectedFile;invalidate();
     clearTimeout(exportTimer);
-    if(switching){fields.clear();filters.clear();numericGroups.clear();numericSearch.clear();rowIds=null;q("#s18Request").value="";q("#s18Find").value="";data=null;jobsSignature=null;}
+    if(switching){data=null;gridData=null;gridPage=0;gridSearch="";gridOnlyChanged=false;activeSugAttr="";chatPending=null;activeChatJobId="";clearTimeout(chatPollTimer);const gs=q("#s18GridSearch");if(gs)gs.value="";const go=q("#s18GridOnlyChanged");if(go)go.checked=false;}
     controls();
-    q("#s18Rows").innerHTML='<div class="s18-loading">正在加载步骤17标注和步骤18有效版本…</div>';
     try {
       const exporting=await pollExport(selectedFile);
       if(epoch!==generation || selectedFile!==options.getFile())return;
       if(exporting){active=false;controls();return;}
       const result=await options.api(`/api/std-workspace?file=${encodeURIComponent(selectedFile)}&include_job=0`);
       if(epoch!==generation || file!==options.getFile())return;
-      if(data?.version!==result.version){filters.clear();rowIds=null;}
       data=result;
       active=false;
-      const names=new Set((data.attributes||[]).map(a=>a.name));
-      fields=new Set([...fields].filter(a=>names.has(a)));
       render();
+      loadGrid(selectedFile, epoch);
       // 上游尚未生成步骤17输入属于等待状态，面板已显示“等待步骤17输入”。
       // 只隐藏这两种已知情况，其他数据异常仍应原样展示。
       if(!result.ready && /^缺少步骤18输入：(input|result)$/.test(result.error || "")) q("#s18Message").hidden=true;
       else if(!result.ready)notice(result.error||"请先完成步骤17。",true);
       else if(result.stale)notice("上游标注或规则已更新。请点击重新导入步骤17；现有历史保留。",true);
       else q("#s18Message").hidden=true;
-      startJobPolling(epoch);
-    }catch(e){if(epoch===generation){active=false;data=null;q("#s18Rows").textContent="加载失败："+e.message;notice(e.message,true);controls();}}
+      findClassificationJob(epoch, selectedFile);
+    }catch(e){if(epoch===generation){active=false;data=null;notice(e.message,true);controls();}}
   }
   function mount(opts) {
     options=opts;host=document.getElementById("secStd");
-    q("#s18Reload").onclick=load;
-    q("#s18Find").oninput=()=>render();
-    q("#s18Start").onclick=preview;
-    q("#s18ReviewColumns").onclick=()=>{
-      if(fields.size<2)return;
-      filters.clear();rowIds=null;
-      q("#s18Request").value="逐行联合审核所选整列的跨属性冲突与一致性，覆盖全部商品及已有明确值。结合每行同一商品资料核对属性组合，按证据纠正；兼有多种模式或不同部件不直接判冲突，证据不足时保留原值并说明。";
-      invalidate();render();
-      notice(`已选中 ${fields.size} 个整列、全部 ${data.row_count} 行，已清除取值和行筛选。可补充具体冲突要求，再点击预览处理。`);
-      q("#s18Request").focus();
-    };
-    q("#s18Request").oninput=invalidate;
-    q("#s18Source").onchange=invalidate;
-    q("#s18Cancel").onclick=invalidate;
-    q("#s18MergeSelected").onclick=()=>{
-      const name=[...fields][0], values=filters.get(name);if(!values?.size)return;
-      const counts=new Map(data.attributes.find(a=>a.name===name).values.map(v=>[v.value,v.count]));
-      const target=[...values].sort((a,b)=>(counts.get(b)||0)-(counts.get(a)||0))[0];
-      q("#s18Request").value=`把选中的值统一成「${target}」。`;invalidate();q("#s18Request").focus();
-    };
-    q("#s18Apply").onclick=async()=>{
+    if(q("#s18Reload"))q("#s18Reload").onclick=load;
+    if(q("#s18Cancel"))q("#s18Cancel").onclick=invalidate;
+    if(q("#s18Apply"))q("#s18Apply").onclick=async()=>{
       if(!proposal)return;
       const cells=(proposal.patches||[]).filter(p=>p.type==="cell");
       const chosen=pagedPreview ? null : selectedChanges===null || selectedChanges.size===cells.length ? null : cells.filter((_,i)=>selectedChanges.has(i)).map(p=>({row_id:p.row_id,attribute:p.attribute}));
@@ -564,12 +400,13 @@ window.Step18Panel = (() => {
         if(result.refresh_required){data.stale=true;notice("修改已保存，但局部刷新失败；请点击重新加载查看最新数据。",true);return;}
         if(result.rows_changed){await load();notice("商品行变更已应用，相关数据已刷新；交付文件需重新导出。");return;}
         if(!result.partial){data.stale=true;notice("修改已保存。服务版本较旧，请重启后重新加载查看最新数据。",true);return;}
-        const removed=mergePartialResult(result);
-        notice(`已应用：${count}格更新，相关属性已刷新；交付文件需重新导出。${timingText(result.timings_ms)?` ${timingText(result.timings_ms)}。`:""}${removed.length?` 已移除${removed.join("、")}中不再存在的取值筛选。`:""}`);
-        startJobPolling(generation);
+        mergePartialResult(result);
+        loadGrid(file, generation);
+        notice(`已应用：${count}格更新，相关属性已刷新；交付文件需重新导出。${timingText(result.timings_ms)?` ${timingText(result.timings_ms)}。`:""}`);
+        findClassificationJob(generation, file);
       }catch(e){notice(e.message,true);}finally{active=false;controls();}
     };
-    q("#s18Export").onclick=async()=>{
+    if(q("#s18Export"))q("#s18Export").onclick=async()=>{
       if(options.isRunning()){notice("流水线运行期间请勿导出。",true);return;}
       const selectedFile=file;
       exportingFiles.add(selectedFile);active=true;controls();
@@ -580,19 +417,511 @@ window.Step18Panel = (() => {
       catch(e){if(selectedFile===options.getFile()){notice(`导出未完成：${e.message}`,true);await pollExport(selectedFile,true,e.message);}}
       finally{if(selectedFile===options.getFile()){active=false;controls();}}
     };
-    q("#s18RefreshInput").onclick=async()=>{
-      if(!confirm("重新读取步骤17作为新的基准？当前版本及历史会保留，其他步骤文件不会修改。"))return;
-      active=true;controls();try{await post("refresh-input");await load();}catch(e){notice(e.message,true);}finally{active=false;controls();}
+    const redefineBtn=q("#s18RedefineProductType");
+    if(redefineBtn)redefineBtn.onclick=async()=>{
+      if(options.isRunning()){notice("当前有流水线运行，请结束后再操作步骤18。",true);return;}
+      if(!confirm(`将基于全表已标准化的属性，一键归纳互斥的二级产品类型（产品大类 + 产品细分类型）并生成纠偏对比预览（共 ${data?.row_count||0} 个商品）。\n（只生成预览，确认应用后才改数据）`))return;
+      const epoch=generation;
+      invalidate();active=true;controls();
+      try {
+        const result = await post("redefine-product-type", {key_attributes:[], guidance:"", hierarchy:true});
+        if (epoch !== generation) return;
+        if (!result.job_id) { await load(); return; }
+        try { localStorage.setItem("s18-classification:" + file, result.job_id); } catch {}
+        await openClassificationJob(result.job_id, epoch, file);
+      } catch (e) {
+        if (epoch === generation) notice(e.message, true);
+      } finally {
+        if (epoch === generation) { active=false; controls(); findClassificationJob(epoch, file); }
+      }
     };
-    q("#s18AuditNegative").onclick=async()=>{
-      if(!confirm("二审所有「否/不适用」的依据是否真的支持该取值？只生成预览，确认后才改数据。"))return;
-      active=true;controls();
-      try{
-        const r=await post("audit");
-        notice(`已提交二审：${r.candidate_cells||0} 个候选格，结果会在任务列表里显示。`);
-        await load();
-      }catch(e){notice(e.message,true);}finally{active=false;controls();}
+    q("#s18ResumeClassification").onclick = async event => {
+      const id = event.currentTarget.dataset.jobId;
+      if (!id || active || options.isRunning()) return;
+      const epoch = generation;
+      active=true; controls();
+      try { await openClassificationJob(id, epoch, file); }
+      catch(e) { if(epoch === generation) notice(e.message, true); }
+      finally { if(epoch === generation) { active=false; controls(); findClassificationJob(epoch, file); } }
     };
+    bindExcelAndChatControls();
+  }
+
+  function appendToChatInput(text) {
+    const input = q("#s18ChatInput");
+    if (!input || !text) return;
+    const cur = input.value.trim();
+    input.value = cur ? `${cur}\n${text}` : text;
+    input.focus();
+    input.scrollTop = input.scrollHeight;
+  }
+
+  function previewChangeMaps() {
+    const cellMap = new Map();
+    const deletedSet = new Set();
+    if (chatPending) {
+      for (const c of chatPending.cell_preview || []) {
+        cellMap.set(`${c.row_id}\0${c.attribute}`, c);
+      }
+      for (const d of chatPending.deleted_rows || []) {
+        deletedSet.add(String(d.row_id));
+      }
+    }
+    return { cellMap, deletedSet };
+  }
+
+  function renderAttrSuggestion(attrName) {
+    const card = q("#s18AttrSugCard");
+    if (!card) return;
+    const sug = attrName && gridData?.suggestions ? gridData.suggestions[attrName] : null;
+    if (!sug) {
+      activeSugAttr = "";
+      card.hidden = true;
+      return;
+    }
+    activeSugAttr = attrName;
+    card.hidden = false;
+    q("#s18AttrSugTitle").innerHTML = `${esc(attrName)} <span class="s18-plan-badge ${sug.needs_fix ? "fix" : "clean"}">${sug.needs_fix ? "建议标准化" : "较规范"}</span> <span class="s18-help" style="margin:0">（${sug.unique_count || 0} 种唯一值${sug.unit ? ` · 目标单位 ${esc(sug.unit)}` : ""}）</span>`;
+    const chips = (sug.unique_values || []).map(u => `<span class="s18-sug-chip">${esc(u.value || "(空)")} ×${esc(u.count)}</span>`).join("");
+    q("#s18AttrSugBody").innerHTML =
+      `<div><strong>全表唯一值 · 商品行数</strong><div class="s18-sug-chips" tabindex="0" aria-label="全表唯一值与频次">${chips || "暂无取值"}</div></div>` +
+      `<div><strong>诊断：</strong>${esc(sug.diagnosis || "无")}</div>` +
+      `<div style="margin-top:4px"><strong>建议方案：</strong>${esc(sug.recommended_plan || "按需规范")}</div>` +
+      (sug.std_values?.length ? `<div style="margin-top:4px"><strong>建议标准值：</strong>${esc(sug.std_values.join("、"))}</div>` : "");
+  }
+
+  function renderExcelGrid() {
+    const head = q("#s18ExcelHead"), bodyEl = q("#s18ExcelBody"), meta = q("#s18GridMeta"), pager = q("#s18GridPager");
+    if (!head || !bodyEl) return;
+    if (!gridData || !gridData.columns?.length) {
+      head.innerHTML = "";
+      bodyEl.innerHTML = `<tr><td class="s18-loading">${data?.ready ? "正在加载 Excel 工作表…" : "尚无可用输入，请先完成步骤16确认与步骤17标注。"}</td></tr>`;
+      if (meta) meta.textContent = "";
+      if (pager) pager.innerHTML = "";
+      return;
+    }
+    const cols = gridData.columns;
+    const sugs = gridData.suggestions || {};
+    const { cellMap, deletedSet } = previewChangeMaps();
+    const changedRowIds = new Set();
+    for (const c of chatPending?.cell_preview || []) changedRowIds.add(String(c.row_id));
+    for (const r of deletedSet) changedRowIds.add(r);
+
+    const term = gridSearch.trim().toLocaleLowerCase();
+    const filtered = (gridData.rows || []).filter(row => {
+      if (gridOnlyChanged && !changedRowIds.has(String(row.row_id))) return false;
+      if (!term) return true;
+      if ((row.asin || "").toLocaleLowerCase().includes(term) || (row.parent_asin || "").toLocaleLowerCase().includes(term)) return true;
+      return cols.some(c => String(row.values?.[c] || "").toLocaleLowerCase().includes(term));
+    });
+
+    const totalPages = Math.max(1, Math.ceil(filtered.length / GRID_PAGE_SIZE));
+    if (gridPage >= totalPages) gridPage = totalPages - 1;
+    const slice = filtered.slice(gridPage * GRID_PAGE_SIZE, (gridPage + 1) * GRID_PAGE_SIZE);
+
+    head.innerHTML = `<tr>
+      <th class="s18-col-asin">ASIN</th>
+      <th class="s18-col-parent">父ASIN</th>
+      <th class="s18-col-link">ASIN链接</th>
+      ${cols.map(name => {
+        const sug = sugs[name] || {};
+        const cls = activeSugAttr === name ? "s18-attr-th-btn is-active" : "s18-attr-th-btn";
+        return `<th><button type="button" class="${cls}" aria-controls="s18AttrSugCard" aria-expanded="${activeSugAttr === name}" data-grid-attr="${esc(name)}" title="点击查看「${esc(name)}」的标准化建议（${sug.unique_count || 0}种唯一值）"><span class="s18-attr-dot ${sug.needs_fix ? "" : "is-clean"}"></span>${esc(name)} <small class="s18-unique-count">${esc(sug.unique_count ?? "—")} 种值</small></button></th>`;
+      }).join("")}
+    </tr>`;
+
+    bodyEl.innerHTML = slice.map(row => {
+      const del = deletedSet.has(String(row.row_id));
+      const linkHtml = row.url
+        ? `<a class="s18-asin-link" href="${esc(row.url)}" target="_blank" rel="noopener noreferrer" title="${esc(row.url)}">打开↗</a>`
+        : "-";
+      return `<tr class="${del ? "s18-row-deleted" : ""}" data-grid-row="${esc(row.row_id)}">
+        <td class="s18-col-asin" title="${esc(row.asin)}">${esc(row.asin || "-")}</td>
+        <td class="s18-col-parent" title="${esc(row.parent_asin)}">${esc(row.parent_asin || "-")}</td>
+        <td class="s18-col-link">${linkHtml}</td>
+        ${cols.map(name => {
+          const val = row.values?.[name] ?? "";
+          const ch = cellMap.get(`${row.row_id}\0${name}`);
+          if (ch) {
+            return `<td class="s18-cell-changed" data-cell-row="${esc(row.row_id)}" data-cell-attr="${esc(name)}" title="预览变更：${esc(ch.before || "(空)")} → ${esc(ch.after || "(空)")}"><span class="s18-cell-old">${esc(ch.before || "(空)")}</span>→<span class="s18-cell-new">${esc(ch.after || "(空)")}</span></td>`;
+          }
+          return `<td data-cell-row="${esc(row.row_id)}" data-cell-attr="${esc(name)}" title="${esc(val || "(空)")}（双击可手改）">${esc(val || "")}</td>`;
+        }).join("")}
+      </tr>`;
+    }).join("") || `<tr><td colspan="${cols.length + 3}" class="s18-loading">没有匹配的商品行</td></tr>`;
+
+    if (meta) {
+      meta.textContent = `共 ${gridData.row_count} 行 · ${cols.length} 属性${filtered.length !== gridData.row_count ? ` · 筛选后 ${filtered.length} 行` : ""}`;
+    }
+    if (pager) {
+      pager.innerHTML = totalPages > 1
+        ? `<button type="button" class="btn-sm btn-ghost" id="s18GridPrev" ${gridPage <= 0 ? "disabled" : ""}>上一页</button><span class="s18-help" style="margin:0">第 ${gridPage + 1}/${totalPages} 页</span><button type="button" class="btn-sm btn-ghost" id="s18GridNext" ${gridPage >= totalPages - 1 ? "disabled" : ""}>下一页</button>`
+        : "";
+      q("#s18GridPrev")?.addEventListener("click", () => { if (gridPage > 0) { gridPage--; renderExcelGrid(); } });
+      q("#s18GridNext")?.addEventListener("click", () => { if (gridPage < totalPages - 1) { gridPage++; renderExcelGrid(); } });
+    }
+
+    head.querySelectorAll("[data-grid-attr]").forEach(btn => {
+      btn.onclick = () => {
+        const name = btn.dataset.gridAttr;
+        if (activeSugAttr === name) renderAttrSuggestion("");
+        else renderAttrSuggestion(name);
+        renderExcelGrid();
+        head.querySelector(`[data-grid-attr="${CSS.escape(name)}"]`)?.focus({preventScroll:true});
+      };
+    });
+
+    bodyEl.querySelectorAll("td[data-cell-row]").forEach(td => {
+      td.ondblclick = () => startInlineCellEdit(td);
+    });
+  }
+
+  function startInlineCellEdit(td) {
+    if (!data?.ready || data.stale || active || chatSending || td.querySelector("input")) return;
+    const rowId = td.dataset.cellRow, attr = td.dataset.cellAttr;
+    const row = (gridData?.rows || []).find(r => String(r.row_id) === String(rowId));
+    if (!row) return;
+    const oldVal = String(row.values?.[attr] ?? "");
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "s18-cell-editor";
+    input.value = oldVal;
+    td.innerHTML = "";
+    td.appendChild(input);
+    input.focus();
+    input.select();
+
+    let settled = false;
+    const finish = async save => {
+      if (settled) return;
+      settled = true;
+      const nextVal = input.value.trim();
+      if (!save || nextVal === oldVal.trim()) {
+        renderExcelGrid();
+        return;
+      }
+      try {
+        const res = await post("cell-edit", { row_id: rowId, attribute: attr, value: nextVal });
+        if (res.changed) {
+          options.toast?.(`已更新「${attr}」：${oldVal || "(空)"} → ${nextVal || "(空)"}`, "ok");
+          await load();
+        } else {
+          renderExcelGrid();
+        }
+      } catch (e) {
+        notice(`修改单元格失败：${e.message}`, true);
+        renderExcelGrid();
+      }
+    };
+    input.onkeydown = e => {
+      if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    };
+    input.onblur = () => finish(true);
+  }
+
+  function renderUniqueDiffMarkup(diffs) {
+    if (!diffs?.length) return "";
+    const renderCol = list => (list || []).map(u => `<div class="s18-diff-item"><span>${esc(u.value || "(空)")}</span><span>×${esc(u.count)}</span></div>`).join("") || `<div class="s18-help">无</div>`;
+    return `<div class="s18-dsh-section">
+      <div class="s18-dsh-section-title"><span>改动前后唯一值对比（涉及 ${diffs.length} 个属性）</span></div>
+      <div class="s18-diff-grid">${diffs.map(d => {
+        const mappingHtml = (d.value_changes || []).slice(0, 12).map(vc => `<span class="s18-sug-chip">${esc(vc.before || "(空)")} → ${esc(vc.after || "(空)")} ×${vc.count}</span>`).join("");
+        return `<div class="s18-diff-attr">
+          <div class="s18-row s18-between">
+            <strong>${esc(d.attribute)}</strong>
+            <span class="s18-help" style="margin:0">唯一值 ${d.before_distinct} → ${d.after_distinct} 种 · 变更 ${d.changed_cells} 格</span>
+          </div>
+          ${mappingHtml ? `<div class="s18-sug-chips">${mappingHtml}</div>` : ""}
+          <div class="s18-diff-cols">
+            <div class="s18-diff-col"><div class="s18-diff-col-title">改动前唯一值（${d.before_distinct}种）</div>${renderCol(d.before_unique)}</div>
+            <div class="s18-diff-col"><div class="s18-diff-col-title">改动后唯一值（${d.after_distinct}种）</div>${renderCol(d.after_unique)}</div>
+          </div>
+        </div>`;
+      }).join("")}</div>
+    </div>`;
+  }
+
+  function renderInlineDiffExcelMarkup(cellPreview, deletedRows) {
+    const changes = cellPreview || [];
+    const dels = deletedRows || [];
+    if (!changes.length && !dels.length) return "";
+    const rowById = new Map((gridData?.rows || []).map(r => [String(r.row_id), r]));
+    const attrs = [...new Set(changes.map(c => c.attribute))];
+    const rowIds = [...new Set([...changes.map(c => String(c.row_id)), ...dels.map(d => String(d.row_id))])];
+    const changeMap = new Map(changes.map(c => [`${c.row_id}\0${c.attribute}`, c]));
+    const delSet = new Set(dels.map(d => String(d.row_id)));
+    const shownIds = rowIds.slice(0, 60);
+
+    const bodyHtml = shownIds.map(rid => {
+      const r = rowById.get(rid);
+      const asin = r?.asin || changes.find(c => String(c.row_id) === rid)?.asin || dels.find(d => String(d.row_id) === rid)?.asin || "-";
+      const parentAsin = r?.parent_asin || "-";
+      const url = r?.url || "";
+      const linkHtml = url ? `<a class="s18-asin-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开↗</a>` : "-";
+      const isDel = delSet.has(rid);
+      return `<tr class="${isDel ? "s18-row-deleted" : ""}">
+        <td class="s18-col-asin">${esc(asin)}</td>
+        <td class="s18-col-parent">${esc(parentAsin)}</td>
+        <td class="s18-col-link">${linkHtml}</td>
+        ${attrs.map(a => {
+          const ch = changeMap.get(`${rid}\0${a}`);
+          if (ch) return `<td class="s18-cell-changed"><span class="s18-cell-old">${esc(ch.before || "(空)")}</span>→<span class="s18-cell-new">${esc(ch.after || "(空)")}</span></td>`;
+          return `<td>${esc(r?.values?.[a] ?? "")}</td>`;
+        }).join("")}
+      </tr>`;
+    }).join("");
+
+    return `<div class="s18-dsh-section">
+      <div class="s18-dsh-section-title">
+        <span>本次变更 Excel 预览（共 ${rowIds.length} 行 · ${changes.length} 格${dels.length ? ` · 删行 ${dels.length}` : ""}${rowIds.length > shownIds.length ? `，此处展示前 ${shownIds.length} 行` : ""}）</span>
+      </div>
+      <div class="s18-excel-wrap is-compact">
+        <table class="s18-excel-table">
+          <thead><tr>
+            <th class="s18-col-asin">ASIN</th>
+            <th class="s18-col-parent">父ASIN</th>
+            <th class="s18-col-link">ASIN链接</th>
+            ${attrs.map(a => `<th>${esc(a)}</th>`).join("")}
+          </tr></thead>
+          <tbody>${bodyHtml}</tbody>
+        </table>
+      </div>
+    </div>`;
+  }
+
+  async function applyChatProposal() {
+    if (!chatPending?.id) return;
+    active = true;
+    controls();
+    const statusEl = q("#s18ChatStatus");
+    if (statusEl) statusEl.textContent = "正在应用修改到步骤18工作区…";
+    try {
+      await post("apply", { proposal_id: chatPending.id });
+      const cells = chatPending.changed_cells || 0;
+      const attrsCount = (chatPending.unique_value_diff || []).length;
+      chatPending = null;
+      await load();
+      if (statusEl) statusEl.textContent = `已应用：${attrsCount} 个属性、${cells} 格已更新（可撤销，导出前需重新导出交付）。`;
+      options.toast?.(`已应用对话标准化修改（${attrsCount} 个属性，${cells} 格）`, "ok");
+    } catch (e) {
+      if (statusEl) statusEl.textContent = `应用失败：${e.message}`;
+      notice(`应用失败：${e.message}`, true);
+    } finally {
+      active = false;
+      controls();
+    }
+  }
+
+  function renderChatLog() {
+    const log = q("#s18ChatLog"), stream = q("#s18ChatStream"), meta = q("#s18ChatSessionMeta");
+    if (!log) return;
+    const msgs = gridData?.chat?.messages || [];
+    const sid = gridData?.chat?.session_id || "";
+    if (meta) meta.textContent = sid ? `会话 ${sid.slice(0, 18)}… · 上下对话结构 · 支持多轮及同时修改全部属性` : "上下对话结构 · 支持同时修改多个或全部属性；Excel 工作表与改动前后唯一值直接展示在对话流中";
+    if (!msgs.length) {
+      log.innerHTML = `<div class="s18-chat-empty">在下方输入框发送自然语言要求，或点击上方 Excel 表格的任意属性表头将标准化建议一键复制过来。例如：<br>• 把「材质」中的 304不锈钢/不锈钢统一为「不锈钢」，同时把「水箱容量」全部统一为 L 单位<br>• 逐行核查「整机结构形态」第1/2/3次分歧的商品，结合标题、五点描述和图片链接重新判定</div>`;
+      return;
+    }
+    log.innerHTML = msgs.map((m, idx) => {
+      if (m.role === "user") {
+        return `<div class="s18-dsh-turn user"><div class="s18-dsh-bubble">${esc(m.text || "")}</div></div>`;
+      }
+      const isPending = Boolean(chatPending?.id && m.proposal_id && chatPending.id === m.proposal_id);
+      const diffs = isPending ? (chatPending.unique_value_diff || []) : (m.unique_value_diff || []);
+      const cells = isPending ? (chatPending.cell_preview || []) : (m.cell_preview || []);
+      const dels = isPending ? (chatPending.deleted_rows || []) : (m.deleted_rows || []);
+      const actionsHtml = isPending
+        ? `<div class="s18-dsh-actions">
+            <span class="s18-plan-badge fix">预览未应用（${chatPending.changed_cells || 0} 格${chatPending.changed_rows ? ` · 删行 ${chatPending.changed_rows}` : ""}）</span>
+            <div class="s18-row">
+              <button type="button" class="btn-sm btn-ghost" data-chat-discard="${idx}">取消预览</button>
+              <button type="button" class="btn-sm btn-ok" data-chat-apply="${esc(chatPending.id)}">确认应用到表格</button>
+            </div>
+          </div>`
+        : (m.changed_cells || m.changed_rows ? `<div class="s18-dsh-actions"><span class="s18-help" style="margin:0">涉及 ${(m.affected_attributes || []).length} 个属性 · ${m.changed_cells || 0} 格${m.changed_rows ? ` · 删行 ${m.changed_rows}` : ""}</span></div>` : "");
+
+      return `<div class="s18-dsh-turn assistant">
+        <div class="s18-dsh-avatar">DS</div>
+        <div class="s18-dsh-bubble is-full">
+          <div class="s18-dsh-reply-text">${esc(m.text || "")}</div>
+          ${renderUniqueDiffMarkup(diffs)}
+          ${renderInlineDiffExcelMarkup(cells, dels)}
+          ${actionsHtml}
+        </div>
+      </div>`;
+    }).join("");
+
+    log.querySelectorAll("[data-chat-discard]").forEach(btn => {
+      btn.onclick = async () => {
+        chatPending = null;
+        if (gridData?.chat) gridData.chat.pending_proposal = null;
+        try { await post("dsh-chat-discard"); } catch (_) {}
+        renderChatLog();
+        renderExcelGrid();
+        const statusEl = q("#s18ChatStatus");
+        if (statusEl) statusEl.textContent = "已取消本次预览，数据未修改。";
+      };
+    });
+    log.querySelectorAll("[data-chat-apply]").forEach(btn => {
+      btn.onclick = () => applyChatProposal();
+    });
+    if (stream && msgs.length) stream.scrollTop = stream.scrollHeight;
+    controls();
+  }
+
+  function renderChatDiff() {
+    renderChatLog();
+  }
+
+  async function loadGrid(selectedFile, epoch) {
+    try {
+      const res = await options.api(`/api/std-workspace/grid?file=${encodeURIComponent(selectedFile)}`);
+      if (epoch !== generation || selectedFile !== options.getFile()) return;
+      gridData = res;
+      const badge = q("#s18DshBadge");
+      if (badge) {
+        badge.className = `s18-plan-badge ${res.dsh_available ? "clean" : "fix"}`;
+        badge.textContent = res.dsh_available ? "DeepSeek CLI 就绪" : "未检测到 dsh.cmd";
+        badge.title = res.dsh_path || "";
+      }
+      if (activeSugAttr && !res.suggestions?.[activeSugAttr]) activeSugAttr = "";
+      if (!chatSending) {
+        chatPending = res.chat?.pending_proposal || null;
+      }
+      renderAttrSuggestion(activeSugAttr);
+      renderExcelGrid();
+      renderChatLog();
+      renderChatDiff();
+      controls();
+    } catch (e) {
+      if (epoch === generation) {
+        const bodyEl = q("#s18ExcelBody");
+        if (bodyEl) bodyEl.innerHTML = `<tr><td class="s18-error">工作表加载失败：${esc(e.message)}</td></tr>`;
+      }
+    }
+  }
+
+  async function pollChatJob(jobId, epoch) {
+    clearTimeout(chatPollTimer);
+    if (epoch !== generation || !jobId || jobId !== activeChatJobId) return;
+    try {
+      const job = await options.api(`/api/std-workspace/job?file=${encodeURIComponent(file)}&id=${encodeURIComponent(jobId)}`);
+      if (epoch !== generation || jobId !== activeChatJobId) return;
+      const statusEl = q("#s18ChatStatus");
+      if (job.status === "pending" || job.status === "running") {
+        if (statusEl) statusEl.textContent = job.message || "DeepSeek CLI 处理中…";
+        chatPollTimer = setTimeout(() => pollChatJob(jobId, epoch), 1500);
+        return;
+      }
+      chatSending = false;
+      activeChatJobId = "";
+      if (job.status === "done" && job.result) {
+        const res = job.result;
+        if (gridData) {
+          gridData.chat = { session_id: res.session_id || gridData.chat?.session_id || "", messages: res.messages || gridData.chat?.messages || [] };
+        }
+        chatPending = res.proposal ? {
+          id: res.proposal.id,
+          reply: res.reply,
+          unique_value_diff: res.unique_value_diff || [],
+          cell_preview: res.cell_preview || [],
+          deleted_rows: res.deleted_rows || [],
+          warnings: res.warnings || [],
+          changed_cells: res.changed_cells || 0,
+          changed_rows: res.changed_rows || 0,
+        } : null;
+        if (statusEl) statusEl.textContent = chatPending ? `预览已生成（${chatPending.changed_cells} 格），请核对改动前后唯一值后确认应用。` : "已回复（无单元格变更）。";
+        renderChatLog();
+        renderChatDiff();
+        renderExcelGrid();
+      } else {
+        if (statusEl) statusEl.textContent = `失败：${job.message || job.status}`;
+        notice(`DeepSeek CLI 对话失败：${job.message || job.status}`, true);
+      }
+      controls();
+    } catch (e) {
+      if (epoch === generation && jobId === activeChatJobId) {
+        chatSending = false;
+        activeChatJobId = "";
+        const statusEl = q("#s18ChatStatus");
+        if (statusEl) statusEl.textContent = `查询失败：${e.message}`;
+        controls();
+      }
+    }
+  }
+
+  async function sendDshChat() {
+    const input = q("#s18ChatInput");
+    const msg = (input?.value || "").trim();
+    if (!msg) { notice("请先在下方对话框输入标准化要求，或点击属性表头复制建议。", true); return; }
+    if (options.isRunning()) { notice("当前有流水线运行，请结束后再操作步骤18。", true); return; }
+    chatSending = true;
+    controls();
+    const statusEl = q("#s18ChatStatus");
+    if (statusEl) statusEl.textContent = "正在发送给 DeepSeek Harness CLI…";
+    try {
+      const r = await post("dsh-chat", { message: msg, selected_attrs: activeSugAttr ? [activeSugAttr] : [] });
+      chatPending = null;
+      renderChatLog();
+      renderExcelGrid();
+      input.value = "";
+      activeChatJobId = r.job_id;
+      pollChatJob(r.job_id, generation);
+    } catch (e) {
+      chatSending = false;
+      if (statusEl) statusEl.textContent = `提交失败：${e.message}`;
+      notice(`DeepSeek CLI 调用失败：${e.message}`, true);
+      controls();
+    }
+  }
+
+  function bindExcelAndChatControls() {
+    q("#s18GridRefresh")?.addEventListener("click", () => loadGrid(file, generation));
+    q("#s18GridSearch")?.addEventListener("input", e => { gridSearch = e.target.value; gridPage = 0; renderExcelGrid(); });
+    q("#s18GridOnlyChanged")?.addEventListener("change", e => { gridOnlyChanged = !!e.target.checked; gridPage = 0; renderExcelGrid(); });
+    q("#s18AttrSugClose")?.addEventListener("click", () => { renderAttrSuggestion(""); renderExcelGrid(); });
+    q("#s18AttrSugCopy")?.addEventListener("click", () => {
+      const sug = activeSugAttr ? gridData?.suggestions?.[activeSugAttr] : null;
+      if (sug?.copy_prompt) {
+        appendToChatInput(sug.copy_prompt);
+        options.toast?.(`已将「${activeSugAttr}」的标准化建议复制到对话框`, "ok");
+      }
+    });
+    q("#s18CopyAllSuggestions")?.addEventListener("click", () => {
+      const sugs = gridData?.suggestions || {};
+      const lines = (gridData?.columns || [])
+        .map(c => sugs[c])
+        .filter(s => s && s.needs_fix && s.copy_prompt)
+        .map(s => s.copy_prompt);
+      if (!lines.length) {
+        options.toast?.("当前没有待清洗的属性建议", "info");
+        return;
+      }
+      appendToChatInput(`请一次性对以下 ${lines.length} 个属性执行标准化：\n` + lines.join("\n"));
+      options.toast?.(`已将 ${lines.length} 个待清洗属性的建议复制到对话框`, "ok");
+    });
+    q("#s18ChatSend")?.addEventListener("click", sendDshChat);
+    q("#s18ChatInput")?.addEventListener("keydown", e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !q("#s18ChatSend")?.disabled) {
+        e.preventDefault();
+        sendDshChat();
+      }
+    });
+    q("#s18ChatClearInput")?.addEventListener("click", () => { const el = q("#s18ChatInput"); if (el) { el.value = ""; el.focus(); } });
+    q("#s18ChatReset")?.addEventListener("click", async () => {
+      if (!confirm("确定清空当前 DeepSeek CLI 对话记录并开启新会话？（已应用的表格数据不受影响）")) return;
+      try {
+        await post("dsh-chat-reset");
+        chatPending = null;
+        if (gridData) gridData.chat = { session_id: "", messages: [] };
+        renderChatLog();
+        renderChatDiff();
+        renderExcelGrid();
+        const statusEl = q("#s18ChatStatus");
+        if (statusEl) statusEl.textContent = "已开启新会话";
+      } catch (e) { notice(e.message, true); }
+    });
   }
   return {mount,load,isExporting:selectedFile=>exportingFiles.has(selectedFile)};
 })();

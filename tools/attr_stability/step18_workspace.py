@@ -548,20 +548,22 @@ class Workspace:
 
     def _baseline(self):
         sources = self.sources()
-        inputs = read_json(self.root / "17_属性标注/input.json").get("rows")
+        snapshot = read_json(self.root / "17_属性标注/input.json")
+        inputs = snapshot.get("rows")
         raw = read_json(self.root / "17_属性标注/稳定性结果.json")
         spec = read_json(self.spec_path)
         if spec.get("status") != "confirmed":
             raise ValueError("步骤16属性集尚未确认")
-        from .feature_groups import expand_attributes
-        attributes = [a for a in expand_attributes(spec.get("attributes", [])) if isinstance(a, dict) and a.get("name")]
+        from .feature_groups import annotation_attributes
+        attributes = [a for a in annotation_attributes(spec.get("attributes", [])) if isinstance(a, dict) and a.get("name")]
         names = [a["name"] for a in attributes]
         if not names or len(names) != len(set(names)):
             raise ValueError("属性集为空或有重复属性")
         definitions = read_json(self.rules_path)
         from .spec_io import verify_annotation_contract
+        from tools.brand_monthly_split.config import annotation_source
         verify_annotation_contract(spec, definitions, raw, inputs,
-                source_path=self.root / "14_流量拆分/流量拆分数据-需人工补充.xlsx")
+                source_path=self.root / annotation_source(snapshot))
         from .rule_pipeline import rule_configs
         rule_configs(definitions)  # Reject malformed definitions before any write.
         delivered = raw.get("deliverable") or []
@@ -1951,4 +1953,8 @@ class Workspace:
                         "filename": output.name, "validation": {"issues": self.issues(state),
                         "derived_issues": [r for r in execution if r.get("问题")]}}
             write_files_atomic({output: buf.getvalue(), self.store / "export.json": json_bytes(metadata)})
+            from tools.brand_monthly_split.config import UNIQUE_REL, annotation_source
+            if annotation_source(read_json(self.root / "17_属性标注/input.json")) == UNIQUE_REL:
+                from tools.brand_monthly_split.attributes import publish_standardized
+                publish_standardized(self.root, output)
             return {"ok": True, **metadata}

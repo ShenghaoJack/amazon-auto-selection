@@ -1,0 +1,331 @@
+{
+  "run": {
+    "run_id": "12345678-1234-4234-8234-123456789001",
+    "category_id": "Contract Demo-US-202610",
+    "workspace_id": "12345678-1234-4234-8234-123456789002",
+    "execution_id": null,
+    "template_id": "agent-v3",
+    "mode": "legacy-compatible",
+    "status": "WAITING_HUMAN",
+    "state_version": 7,
+    "current_node_ids": [
+      "attribute"
+    ],
+    "node_summary": [
+      {
+        "node_id": "collect",
+        "status": "SUCCEEDED",
+        "attempt": 1,
+        "step_numbers": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "input_refs": [
+          "12345678-1234-4234-8234-123456789002"
+        ],
+        "output_refs": [],
+        "started_at": null,
+        "finished_at": null,
+        "error_code": null
+      },
+      {
+        "node_id": "keyword",
+        "status": "SUCCEEDED",
+        "attempt": 1,
+        "step_numbers": [
+          4,
+          5,
+          6,
+          7,
+          8
+        ],
+        "input_refs": [
+          "12345678-1234-4234-8234-123456789002"
+        ],
+        "output_refs": [],
+        "started_at": null,
+        "finished_at": null,
+        "error_code": null
+      },
+      {
+        "node_id": "market",
+        "status": "SUCCEEDED",
+        "attempt": 1,
+        "step_numbers": [
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "input_refs": [
+          "12345678-1234-4234-8234-123456789002"
+        ],
+        "output_refs": [],
+        "started_at": null,
+        "finished_at": null,
+        "error_code": null
+      },
+      {
+        "node_id": "attribute",
+        "status": "WAITING_HUMAN",
+        "attempt": 1,
+        "step_numbers": [
+          16,
+          17,
+          18,
+          19
+        ],
+        "input_refs": [
+          "12345678-1234-4234-8234-123456789002"
+        ],
+        "output_refs": [],
+        "started_at": null,
+        "finished_at": null,
+        "error_code": null
+      },
+      {
+        "node_id": "voc",
+        "status": "PENDING",
+        "attempt": 0,
+        "step_numbers": [
+          20
+        ],
+        "input_refs": [
+          "12345678-1234-4234-8234-123456789002"
+        ],
+        "output_refs": [],
+        "started_at": null,
+        "finished_at": null,
+        "error_code": null
+      },
+      {
+        "node_id": "opportunity",
+        "status": "PENDING",
+        "attempt": 0,
+        "step_numbers": [],
+        "input_refs": [
+          "12345678-1234-4234-8234-123456789002"
+        ],
+        "output_refs": [],
+        "started_at": null,
+        "finished_at": null,
+        "error_code": null
+      },
+      {
+        "node_id": "quality",
+        "status": "PENDING",
+        "attempt": 0,
+        "step_numbers": [
+          21
+        ],
+        "input_refs": [
+          "12345678-1234-4234-8234-123456789002"
+        ],
+        "output_refs": [],
+        "started_at": null,
+        "finished_at": null,
+        "error_code": null
+      },
+      {
+        "node_id": "report",
+        "status": "PENDING",
+        "attempt": 0,
+        "step_numbers": [],
+        "input_refs": [
+          "12345678-1234-4234-8234-123456789002"
+        ],
+        "output_refs": [],
+        "started_at": null,
+        "finished_at": null,
+        "error_code": null
+      }
+    ],
+    "allowed_actions": [
+      "stop",
+      "cancel"
+    ],
+    "wait_reason": "Waiting for vocabulary revision 7.",
+    "resource_refs": [],
+    "input_manifest_id": "12345678-1234-4234-8234-123456789002",
+    "updated_at": "2026-10-17T00:00:00Z",
+    "last_event_seq": 12
+  },
+  "review": {
+    "request_id": "12345678-1234-4234-8234-123456789003",
+    "run_id": "12345678-1234-4234-8234-123456789001",
+    "artifact_id": "12345678-1234-4234-8234-123456789004",
+    "kind": "standard_vocabulary",
+    "revision": 7,
+    "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "input_manifest_id": "12345678-1234-4234-8234-123456789002",
+    "status": "OPEN",
+    "created_at": "2026-10-17T00:00:00Z"
+  },
+  "list": {
+    "items": [
+      {
+        "run_id": "12345678-1234-4234-8234-123456789001",
+        "category_id": "Contract Demo-US-202610",
+        "workspace_id": "12345678-1234-4234-8234-123456789002",
+        "execution_id": null,
+        "template_id": "agent-v3",
+        "mode": "legacy-compatible",
+        "status": "WAITING_HUMAN",
+        "state_version": 7,
+        "current_node_ids": [
+          "attribute"
+        ],
+        "node_summary": [
+          {
+            "node_id": "collect",
+            "status": "SUCCEEDED",
+            "attempt": 1,
+            "step_numbers": [
+              0,
+              1,
+              2,
+              3
+            ],
+            "input_refs": [
+              "12345678-1234-4234-8234-123456789002"
+            ],
+            "output_refs": [],
+            "started_at": null,
+            "finished_at": null,
+            "error_code": null
+          },
+          {
+            "node_id": "keyword",
+            "status": "SUCCEEDED",
+            "attempt": 1,
+            "step_numbers": [
+              4,
+              5,
+              6,
+              7,
+              8
+            ],
+            "input_refs": [
+              "12345678-1234-4234-8234-123456789002"
+            ],
+            "output_refs": [],
+            "started_at": null,
+            "finished_at": null,
+            "error_code": null
+          },
+          {
+            "node_id": "market",
+            "status": "SUCCEEDED",
+            "attempt": 1,
+            "step_numbers": [
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15
+            ],
+            "input_refs": [
+              "12345678-1234-4234-8234-123456789002"
+            ],
+            "output_refs": [],
+            "started_at": null,
+            "finished_at": null,
+            "error_code": null
+          },
+          {
+            "node_id": "attribute",
+            "status": "WAITING_HUMAN",
+            "attempt": 1,
+            "step_numbers": [
+              16,
+              17,
+              18,
+              19
+            ],
+            "input_refs": [
+              "12345678-1234-4234-8234-123456789002"
+            ],
+            "output_refs": [],
+            "started_at": null,
+            "finished_at": null,
+            "error_code": null
+          },
+          {
+            "node_id": "voc",
+            "status": "PENDING",
+            "attempt": 0,
+            "step_numbers": [
+              20
+            ],
+            "input_refs": [
+              "12345678-1234-4234-8234-123456789002"
+            ],
+            "output_refs": [],
+            "started_at": null,
+            "finished_at": null,
+            "error_code": null
+          },
+          {
+            "node_id": "opportunity",
+            "status": "PENDING",
+            "attempt": 0,
+            "step_numbers": [],
+            "input_refs": [
+              "12345678-1234-4234-8234-123456789002"
+            ],
+            "output_refs": [],
+            "started_at": null,
+            "finished_at": null,
+            "error_code": null
+          },
+          {
+            "node_id": "quality",
+            "status": "PENDING",
+            "attempt": 0,
+            "step_numbers": [
+              21
+            ],
+            "input_refs": [
+              "12345678-1234-4234-8234-123456789002"
+            ],
+            "output_refs": [],
+            "started_at": null,
+            "finished_at": null,
+            "error_code": null
+          },
+          {
+            "node_id": "report",
+            "status": "PENDING",
+            "attempt": 0,
+            "step_numbers": [],
+            "input_refs": [
+              "12345678-1234-4234-8234-123456789002"
+            ],
+            "output_refs": [],
+            "started_at": null,
+            "finished_at": null,
+            "error_code": null
+          }
+        ],
+        "allowed_actions": [
+          "stop",
+          "cancel"
+        ],
+        "wait_reason": "Waiting for vocabulary revision 7.",
+        "resource_refs": [],
+        "input_manifest_id": "12345678-1234-4234-8234-123456789002",
+        "updated_at": "2026-10-17T00:00:00Z",
+        "last_event_seq": 12
+      }
+    ],
+    "next_cursor": null,
+    "updated_at": "2026-10-17T00:00:00Z"
+  }
+}

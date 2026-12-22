@@ -151,7 +151,7 @@ class Step13CompetitorDownload(BaseStep):
                 raise StepDataError('下载目录有无法对应本次提交组的文件，请核对后再合并')
             for g in groups:
                 output = Path(step13_dir) / f"组{g['group']}.xlsx"
-                if not output.is_file() or not self._matches_manifest(output, set(g.get('asins') or [])):
+                if not output.is_file() or workbook_state(output, expected_asins=g.get('asins') or []) != 'nonempty':
                     raise StepFailedError(f"组{g['group']}尚未下载或未通过本组 ASIN 校验，请稍后续跑")
         if kept < len(groups):
             self.log(ctx, "存在未下载完成的组, 平台可能仍在处理, 可重跑补齐")
@@ -202,7 +202,7 @@ class Step13CompetitorDownload(BaseStep):
                     recorded_identity = str((g.get('download') or {}).get('identity') or '')
                     if not recorded_hash or recorded_identity != _download_identity(ctx, g) or checksum(output) != recorded_hash:
                         raise WaitingForHuman(f"步骤13组{g['group']}已有文件但缺少可验证的下载记录", hint='请核对历史文件和任务归属')
-                    if workbook_state(output) != 'nonempty' or not expected_asins or not self._matches_manifest(output, expected_asins):
+                    if workbook_state(output, expected_asins=expected_asins) != 'nonempty':
                         raise StepDataError(f"已存在的组{g['group']}文件无法与本组清单核对，请先检查，避免覆盖")
                 else:
                     pending.append(g)
@@ -215,7 +215,7 @@ class Step13CompetitorDownload(BaseStep):
             account_dir = ensure_dir(os.path.join(step13_dir, '_a', key[:20], batch_id[:12]))
             acct = accounts[key]
             self.log(ctx, f"切换账号[{acct['note']}]下载 {len(pending)} 组竞品任务")
-            with ctx.browser('sellersprite', downloads_path=account_dir) as b:
+            with ctx.browser('sellersprite', downloads_path=account_dir, account=acct['account']) as b:
                 page = b.new_page()
                 b.set_download_dir(page, account_dir)
                 page = login_as_account(b, page, acct) or page
@@ -230,7 +230,9 @@ class Step13CompetitorDownload(BaseStep):
                 target = os.path.join(step13_dir, filename)
                 if not os.path.isfile(source):
                     raise StepFailedError(f"步骤13组{group['group']}未找到对应下载文件")
-                quality = workbook_state(source)
+                quality = workbook_state(source, expected_asins=group['asins'])
+                if quality == 'mismatch':
+                    raise StepDataError(f"步骤13组{group['group']}文件含本组以外的 ASIN，停止合并")
                 if quality == 'invalid':
                     raise StepFailedError(f"步骤13组{group['group']}下载文件损坏或缺少 ASIN 列")
                 if quality == 'empty':
@@ -247,8 +249,6 @@ class Step13CompetitorDownload(BaseStep):
                     self._resubmit_empty_group(ctx, group, accounts)
                     # Re-enter using the new task and account; completed groups stay untouched.
                     return self._download_by_account(ctx, step13_dir, groups, manifest)
-                if not self._matches_manifest(Path(source), set(group.get('asins') or [])):
-                    raise StepDataError(f"步骤13组{group['group']}的文件与该组 ASIN 不匹配")
                 group['download'] = {'sha256': checksum(source), 'identity': _download_identity(ctx, group),
                                      'task_name': group['task_name'], 'account_id': group['account_id']}
                 self._save_submission(ctx)
@@ -284,8 +284,6 @@ class Step13CompetitorDownload(BaseStep):
             if is_recent30(context['period']) and original_time.date() != datetime.now().date():
                 raise EmptyExportPause(f"步骤13组{group['group']}等待账号期间已跨日，无法保证最近30天周期相同", hint='核对原任务周期')
             aid = account_id(acct['account'])
-            group['empty_retry'] = {'state': 'submitting', 'attempt': 1, 'original': original, 'account_id': aid}
-            self._save_submission(ctx)
             wait = float(ctx.config.get('SS_BROWSER_LOCK_WAIT', DEFAULT_WAIT_SECONDS) or 0)
             lease = acquire(wait_seconds=wait, label=f'{ctx.config.cat}·空文件重导',
                             resource='export-account:' + aid, log=lambda msg: self.log(ctx, msg))
@@ -293,9 +291,13 @@ class Step13CompetitorDownload(BaseStep):
                 lease.release()
                 raise EmptyExportPause(f"步骤13组{group['group']}无法取得账号锁，停止重导")
             try:
-                with lease, ctx.browser('sellersprite') as browser:
+                with lease, ctx.browser('sellersprite', account=acct['account']) as browser:
                     page = browser.new_page()
                     page = login_as_account(browser, page, acct) or page
+                    if is_recent30(context['period']) and original_time.date() != datetime.now().date():
+                        raise EmptyExportPause("重导前已跨日，无法保证最近30天周期相同", hint="核对原任务周期")
+                    group['empty_retry'] = {'state': 'submitting', 'attempt': 1, 'original': original, 'account_id': aid}
+                    self._save_submission(ctx)
                     task = submitter._submit_group(ctx, browser, page, context['site'], list(group['asins']), group['asins'][0], True)
             except QuotaExhausted:
                 # No submission occurred: quota is checked before clicking export.
@@ -304,6 +306,8 @@ class Step13CompetitorDownload(BaseStep):
                 self.log(ctx, f"组{group['group']}当前账号配额耗尽，按现有规则切换账号")
                 continue
             except Exception as exc:
+                if (group.get('empty_retry') or {}).get('state') != 'submitting':
+                    raise
                 raise EmptyExportPause(f"步骤13组{group['group']}重导提交状态不确定：{type(exc).__name__}", hint='请核对平台任务，避免重复提交') from exc
             group['task_name'] = task
             group['time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -833,8 +837,8 @@ class Step13CompetitorDownload(BaseStep):
         if b.check_sellersprite_login(page):
             self.log(ctx, "卖家精灵已登录")
             return
-        account = str(ctx.config.get("SS_ACCOUNT", "") or "")
-        password = str(ctx.config.get("SS_PASSWORD", "") or "")
+        from core.ss_account_plan import main_credentials
+        account, password = main_credentials(ctx.config)
         if account and password and b.login_sellersprite(page, account, password):
             self.log(ctx, "卖家精灵自动登录成功")
             return

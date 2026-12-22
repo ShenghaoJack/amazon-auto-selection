@@ -93,3 +93,76 @@
 }
 
 @media(pointer:coarse){#secStd .s18-task-resize-hint{display:none}}
+
+/* New Step18 primary flow: LLM standardization plan table & 2-level hierarchy */
+#secStd .s18-plan-box,#secStd .s18-hierarchy-box{margin-bottom:14px}
+#secStd .s18-plan-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:10px 0 8px}
+#secStd .s18-plan-wrap{max-height:560px;overflow:auto;border:1px solid var(--line);border-radius:8px;margin-top:8px}
+#secStd .s18-plan-table textarea{box-sizing:border-box;width:100%;min-height:92px;padding:8px 10px;font:inherit;font-size:13px;line-height:1.55;color:var(--txt);background:var(--bg);border:1px solid var(--line);border-radius:6px;resize:vertical}
+#secStd .s18-plan-table textarea.is-edited{border-color:var(--acc);box-shadow:0 0 0 1px color-mix(in srgb,var(--acc) 35%,transparent)}
+#secStd .s18-plan-badge{display:inline-block;font-size:11px;padding:1px 6px;border-radius:999px;margin-top:4px;border:1px solid var(--line);color:var(--dim)}
+#secStd .s18-plan-badge.fix{color:#fbbf24;border-color:rgba(251,191,36,.35);background:rgba(251,191,36,.1)}
+#secStd .s18-plan-badge.clean{color:#34d399;border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.1)}
+#secStd .s18-plan-badge.edited{color:var(--acc);border-color:color-mix(in srgb,var(--acc) 45%,transparent);background:color-mix(in srgb,var(--acc) 12%,transparent)}
+#secStd .s18-type-input{box-sizing:border-box;width:100%;padding:8px 11px;font:inherit;font-size:13px;color:var(--txt);background:var(--bg);border:1px solid var(--line);border-radius:8px}
+#secStd .s18-advanced{margin-top:16px;padding:10px 12px;border:1px dashed var(--line);border-radius:10px}
+#secStd .s18-corr-box{margin:10px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+
+/* DeepSeek-style vertical conversational standardization (Excel sheet + unique value diff inline) */
+#secStd .s18-dsh-shell{display:flex;flex-direction:column;margin-bottom:16px;padding:0;overflow:hidden}
+#secStd .s18-dsh-topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel,var(--bg))}
+#secStd .s18-dsh-stream{display:flex;flex-direction:column;gap:14px;padding:16px;background:var(--bg);max-height:74vh;min-height:460px;overflow-y:auto;overscroll-behavior:contain}
+#secStd .s18-dsh-turns{display:flex;flex-direction:column;gap:14px}
+#secStd .s18-dsh-turn{display:flex;gap:10px;align-items:flex-start;min-width:0}
+#secStd .s18-dsh-turn.user{justify-content:flex-end}
+#secStd .s18-dsh-avatar{flex:none;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;background:color-mix(in srgb,var(--acc,#4d6bfe) 18%,var(--panel,var(--bg)));color:var(--acc,#60a5fa);border:1px solid color-mix(in srgb,var(--acc,#4d6bfe) 45%,var(--line))}
+#secStd .s18-dsh-bubble{min-width:0;border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.6;border:1px solid var(--line);background:var(--panel,var(--bg))}
+#secStd .s18-dsh-bubble.is-full{flex:1 1 auto;width:100%}
+#secStd .s18-dsh-turn.user .s18-dsh-bubble{max-width:82%;background:color-mix(in srgb,var(--acc,#4d6bfe) 15%,var(--panel,var(--bg)));border-color:color-mix(in srgb,var(--acc,#4d6bfe) 42%,var(--line));white-space:pre-wrap;overflow-wrap:anywhere}
+#secStd .s18-dsh-reply-text{white-space:pre-wrap;overflow-wrap:anywhere}
+#secStd .s18-dsh-section{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+#secStd .s18-dsh-section-title{font-size:12px;font-weight:600;color:var(--dim);margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#secStd .s18-dsh-actions{margin-top:12px;padding-top:10px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#secStd .s18-grid-search{width:220px;max-width:100%;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--txt);font:inherit;font-size:12px}
+#secStd .s18-grid-toggle{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--dim);cursor:pointer;user-select:none}
+#secStd .s18-sug-card{margin-bottom:10px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--acc) 55%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--acc) 7%,var(--bg))}
+#secStd .s18-sug-body{margin-top:8px;font-size:12px;line-height:1.55;max-height:190px;overflow:auto}
+#secStd .s18-sug-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+#secStd .s18-sug-chip{display:inline-block;padding:2px 7px;border-radius:999px;border:1px solid var(--line);background:var(--bg);font-size:11px;color:var(--txt)}
+#secStd .s18-excel-wrap{position:relative;max-height:420px;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+#secStd .s18-excel-wrap.is-compact{max-height:260px}
+#secStd .s18-excel-table{border-collapse:separate;border-spacing:0;width:max-content;min-width:100%;font-size:12px}
+#secStd .s18-excel-table th,#secStd .s18-excel-table td{padding:6px 9px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis;background:var(--panel,var(--bg));color:var(--txt)}
+#secStd .s18-excel-table thead th{position:sticky;top:0;z-index:3;background:var(--bg);color:var(--dim);font-weight:600;text-align:left}
+#secStd .s18-excel-table .s18-col-asin{position:sticky;left:0;z-index:2;min-width:112px;max-width:112px;font-family:ui-monospace,Consolas,monospace}
+#secStd .s18-excel-table .s18-col-parent{position:sticky;left:112px;z-index:2;min-width:112px;max-width:112px;font-family:ui-monospace,Consolas,monospace;color:var(--dim)}
+#secStd .s18-excel-table .s18-col-link{position:sticky;left:224px;z-index:2;min-width:74px;max-width:74px;box-shadow:2px 0 6px rgba(0,0,0,.18)}
+#secStd .s18-excel-table thead .s18-col-asin,#secStd .s18-excel-table thead .s18-col-parent,#secStd .s18-excel-table thead .s18-col-link{z-index:5}
+#secStd .s18-excel-table a.s18-asin-link{color:var(--acc,#60a5fa);text-decoration:none}
+#secStd .s18-excel-table a.s18-asin-link:hover{text-decoration:underline}
+#secStd .s18-attr-th-btn{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:inherit;font:inherit;font-weight:600;cursor:pointer;padding:0;text-align:left}
+#secStd .s18-unique-count{color:var(--txt-2);font-weight:400;white-space:nowrap}
+#secStd #s18AttrSugBody .s18-sug-chips{max-height:9rem;overflow:auto;margin-bottom:8px}
+#secStd .s18-attr-th-btn:hover{color:var(--acc,#60a5fa)}
+#secStd .s18-attr-th-btn.is-active{color:var(--acc,#60a5fa);text-decoration:underline}
+#secStd .s18-attr-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#fbbf24;flex:none}
+#secStd .s18-attr-dot.is-clean{background:#34d399;opacity:.65}
+#secStd .s18-excel-table td.s18-cell-changed{background:rgba(251,191,36,.14);white-space:normal;min-width:150px}
+#secStd .s18-excel-table tr.s18-row-deleted td{background:rgba(239,68,68,.12);text-decoration:line-through;opacity:.75}
+#secStd .s18-cell-old{color:var(--dim);text-decoration:line-through;margin-right:4px}
+#secStd .s18-cell-new{color:#34d399;font-weight:600}
+#secStd .s18-cell-editor{box-sizing:border-box;width:100%;min-width:110px;padding:3px 6px;border:1px solid var(--acc);border-radius:4px;background:var(--bg);color:var(--txt);font:inherit;font-size:12px}
+#secStd .s18-excel-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px}
+#secStd .s18-chat-empty{font-size:12px;color:var(--dim);line-height:1.65;padding:12px 14px;border:1px dashed var(--line);border-radius:10px;background:var(--panel,var(--bg))}
+#secStd .s18-diff-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px}
+#secStd .s18-diff-attr{border:1px solid var(--line);border-radius:8px;padding:9px 10px;background:var(--bg);font-size:12px}
+#secStd .s18-diff-cols{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px}
+#secStd .s18-diff-col{border:1px solid var(--line);border-radius:6px;padding:6px 8px;background:var(--panel,var(--bg));max-height:145px;overflow:auto}
+#secStd .s18-diff-col-title{font-size:11px;color:var(--dim);margin-bottom:4px;font-weight:600}
+#secStd .s18-diff-item{display:flex;justify-content:space-between;gap:6px;font-size:11px;padding:1px 0}
+#secStd .s18-dsh-composer-wrap{padding:12px 16px 14px;border-top:1px solid var(--line);background:var(--panel,var(--bg))}
+#secStd .s18-dsh-composer{border:1px solid var(--line);border-radius:14px;background:var(--bg);padding:10px 12px;transition:border-color .15s}
+#secStd .s18-dsh-composer:focus-within{border-color:var(--acc,#60a5fa)}
+#secStd .s18-dsh-composer textarea{border:0;background:transparent;padding:0;min-height:68px;max-height:200px;font-size:13px;line-height:1.55;outline:none;box-shadow:none}
+#secStd .s18-dsh-composer-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid color-mix(in srgb,var(--line) 65%,transparent)}
+#secStd .s18-dsh-send{border-radius:999px;padding:6px 16px}

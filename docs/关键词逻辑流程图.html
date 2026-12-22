@@ -1,0 +1,298 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>步骤16 · 关键词逻辑流程图</title>
+<style>
+  :root{
+    --bg:#0b1220; --panel:#111a2b; --panel-2:#16203333; --line:#243349;
+    --txt:#e6edf7; --dim:#8fa0bd; --acc:#7aa2ff; --acc2:#5eead4;
+    --ok:#34d399; --warn:#fbbf24; --bad:#fb7185; --mono:ui-monospace,SFMono-Regular,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; padding:32px 20px 80px;
+    background:radial-gradient(1200px 600px at 50% -10%,#16233a 0%,var(--bg) 55%);
+    color:var(--txt); font:14px/1.7 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+  }
+  h1{font-size:22px;margin:0 0 6px;letter-spacing:.5px}
+  h1 .badge{font-size:11px;color:var(--acc2);border:1px solid #1d3a3a;background:#0d1f1f;padding:2px 8px;border-radius:999px;vertical-align:middle;margin-left:8px}
+  .sub{color:var(--dim);margin:0 0 34px;font-size:13px}
+  .wrap{max-width:1080px;margin:0 auto}
+  section{margin:0 0 44px}
+  h2{font-size:16px;margin:0 0 4px;display:flex;align-items:center;gap:10px}
+  h2 .no{display:inline-flex;width:24px;height:24px;border-radius:7px;background:linear-gradient(135deg,var(--acc),#4f7fe0);
+    color:#0a1020;font-weight:700;font-size:12px;align-items:center;justify-content:center}
+  h2 code{font-family:var(--mono);font-size:12px;color:var(--acc2);background:#0d1a2a;border:1px solid var(--line);padding:1px 7px;border-radius:6px}
+  .hint{color:var(--dim);font-size:12.5px;margin:2px 0 18px}
+
+  .fc{display:flex;flex-direction:column;align-items:center;gap:0}
+  .box{
+    position:relative;min-width:300px;max-width:560px;padding:12px 18px;border-radius:12px;
+    background:linear-gradient(180deg,#16223a,#121b2c);border:1px solid var(--line);
+    box-shadow:0 8px 24px -16px #000, inset 0 1px 0 #ffffff08;
+    text-align:center;font-size:13.5px;
+  }
+  .box small{display:block;color:var(--dim);font-size:11.5px;margin-top:3px;font-family:var(--mono)}
+  .box.start{border-color:#2f5f8a;background:linear-gradient(180deg,#12283d,#101a2b)}
+  .box.end{border-color:#2c6b57;background:linear-gradient(180deg,#102a25,#101a2b)}
+  .box.decision{border-color:#6b5a2c;background:linear-gradient(180deg,#2a2413,#1a1620);border-radius:999px;padding:10px 22px}
+  .box.accent{border-color:#3a4b76;background:linear-gradient(180deg,#182647,#121b2c)}
+  .box code{font-family:var(--mono);font-size:11.5px;color:var(--acc2)}
+
+  .arrow{width:2px;height:26px;background:linear-gradient(180deg,var(--acc),#4f7fe0);position:relative;opacity:.85}
+  .arrow::after{content:"";position:absolute;bottom:-1px;left:50%;transform:translateX(-50%);
+    border-left:6px solid transparent;border-right:6px solid transparent;border-top:9px solid #4f7fe0}
+  .arrow.lbl::before{content:attr(data-l);position:absolute;left:12px;top:50%;transform:translateY(-50%);
+    font-size:11px;color:var(--dim);white-space:nowrap;font-family:var(--mono)}
+  .arrow.no::after{border-top-color:var(--bad)}
+  .arrow.no{background:linear-gradient(180deg,#7a3346,#5b2233)}
+
+  .branch{display:flex;gap:22px;justify-content:center;align-items:flex-start;flex-wrap:wrap}
+  .branch .col{display:flex;flex-direction:column;align-items:center;gap:0}
+  .branch .box{min-width:220px;max-width:300px;font-size:12.5px}
+
+  .footer{color:var(--dim);font-size:12px;text-align:center;margin-top:20px}
+  .tag{display:inline-block;font-family:var(--mono);font-size:11px;padding:1px 7px;border-radius:6px;
+    border:1px solid var(--line);background:#0d1726;color:var(--acc2);margin:0 2px}
+  .tag.bad{color:var(--bad);border-color:#5b2233;background:#1a1014}
+  .tag.ok{color:var(--ok);border-color:#1d4b3a;background:#0d1f18}
+  table{width:100%;border-collapse:collapse;margin-top:8px;font-size:12.5px}
+  th,td{border:1px solid var(--line);padding:7px 10px;text-align:left}
+  th{background:#0f1a2b;color:var(--dim);font-weight:600}
+  td code{font-family:var(--mono);font-size:11.5px;color:var(--acc2)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>步骤16 · 关键词逻辑流程图 <span class="badge">2026-10-21</span></h1>
+  <p class="sub">关键词提取 → 定向核对 → 在主复核中的位置（纯 HTML/CSS，无外部依赖）</p>
+
+  <!-- ================= 1 ================= -->
+  <section>
+    <h2><span class="no">1</span> 关键词提取 <code>_hint_keywords(hint)</code></h2>
+    <p class="hint">从属性的 hint 里抽"英文判定依据"，作为后续定向核对的筛选条件。</p>
+
+    <div class="fc">
+      <div class="box start">输入：hint 文本
+        <small>例：从详细参数 Bristle Material 或五点找 stainless steel、plastic、safety-tipped 等</small>
+      </div>
+      <div class="arrow"></div>
+
+      <div class="branch" style="width:100%">
+        <div class="col">
+          <div class="box accent">① 正则匹配 2+ 词英文短语
+            <small>[A-Za-z][A-Za-z\-]*(\s+[A-Za-z][A-Za-z\-]*)+</small>
+          </div>
+          <div class="arrow"></div>
+          <div class="box">转小写 + 空白归一化
+            <small>"Bristle  Material" → "bristle material"</small>
+          </div>
+          <div class="arrow"></div>
+          <div class="box decision">在停用词表？</div>
+          <div class="arrow no" data-l="是 → 丢弃"></div>
+          <div class="box">加入关键词集合</div>
+        </div>
+
+        <div class="col">
+          <div class="box accent">② 正则匹配 5+ 字母英文单词
+            <small>\b[A-Za-z][A-Za-z\-]{4,}\b</small>
+          </div>
+          <div class="arrow"></div>
+          <div class="box">转小写</div>
+          <div class="arrow"></div>
+          <div class="box decision">在停用词表？</div>
+          <div class="arrow no" data-l="是 → 丢弃"></div>
+          <div class="box">加入关键词集合</div>
+        </div>
+      </div>
+
+      <div class="arrow"></div>
+      <div class="box accent">③ 合并去重 + 排序</div>
+      <div class="arrow"></div>
+      <div class="box end">输出关键词列表
+        <small>['bristle','bristle material','material','plastic','safety-tipped','stainless','stainless steel','steel']</small>
+      </div>
+    </div>
+
+    <table>
+      <tr><th style="width:120px">停用词表</th><td><code>the and for with from this that are was has title bullet points product details detail etc none or of in on to is be if not no any</code></td></tr>
+    </table>
+  </section>
+
+  <!-- ================= 2 ================= -->
+  <section>
+    <h2><span class="no">2</span> 定向核对 <code>_keyword_targeted_check(attr, groups)</code></h2>
+    <p class="hint"><b>对全部属性</b>都跑一遍（不只缺失的）；用该属性自己的关键词筛候选行，再让 LLM 确认，结果与主复核取<b>并集</b>（只加不减）。</p>
+
+    <div class="fc">
+      <div class="box start">输入：attr(name + hint) + groups(各价格段 DataFrame)</div>
+      <div class="arrow"></div>
+
+      <div class="box accent">kws = _hint_keywords(attr.hint)</div>
+      <div class="arrow"></div>
+
+      <div class="box decision">kws 为空？</div>
+      <div class="arrow no" data-l="是 → 返回 []"></div>
+      <div class="arrow" data-l="否 → 遍历每个价格段"></div>
+
+      <div class="box accent">取样本列：标题 / 五点描述 / 详细参数 / SKU</div>
+      <div class="arrow"></div>
+
+      <div class="box decision">样本列为空？</div>
+      <div class="arrow no" data-l="是 → 跳过该段"></div>
+      <div class="arrow" data-l="否"></div>
+
+      <div class="box">该段所有行拼接成小写文本</div>
+      <div class="arrow"></div>
+
+      <div class="box accent">筛选：文本里含任一关键词的行</div>
+      <div class="arrow"></div>
+
+      <div class="box decision">命中行数 = 0？</div>
+      <div class="arrow no" data-l="是 → 跳过该段（判定没有）"></div>
+      <div class="arrow" data-l="否 → 取前 20 个命中行"></div>
+
+      <div class="box accent">构造提示词
+        <small>"这 N 个商品（已按关键词筛出）里「属性」是否真实出现？"</small>
+      </div>
+      <div class="arrow"></div>
+
+      <div class="box">LLM 返回 <code>{"present": true/false}</code></div>
+      <div class="arrow"></div>
+
+      <div class="box decision">present == true？</div>
+      <div class="arrow" data-l="是 → 该段加入结果"></div>
+      <div class="arrow no" data-l="否 → 跳过该段"></div>
+
+      <div class="box end">返回：命中价格段列表</div>
+    </div>
+
+    <table>
+      <tr><th style="width:140px">关键设计</th><td>
+        ① 候选行 = <b>关键词筛选后的行</b>（通常 1~13 行），不是全段 20+ 行；<br>
+        ② 证据直接摆在 LLM 面前 → 不会因为 "1/26 太稀" 被判不确定；<br>
+        ③ 核对范围<b>全属性、写死在代码里</b>（不读配置）；结果只<b>补充</b>主复核，不替换。
+      </td></tr>
+    </table>
+  </section>
+
+  <!-- ================= 3 ================= -->
+  <section>
+    <h2><span class="no">3</span> 在主流水线中的位置</h2>
+    <p class="hint">关键词逻辑在"主复核之后、兜底之前"。</p>
+
+    <div class="fc">
+      <div class="box start">① 抽取 7 段 × 3 轮</div>
+      <div class="arrow"></div>
+      <div class="box">② 全局归并</div>
+      <div class="arrow"></div>
+      <div class="box">③ 频率门槛 runs ≥ 3（功能性豁免 runs ≥ 2）</div>
+      <div class="arrow"></div>
+      <div class="box">④ 并入旧 spec（只增不减）</div>
+      <div class="arrow"></div>
+      <div class="box">⑤ 确定性同义归一化（词库 + 规则 + 同义键）</div>
+      <div class="arrow"></div>
+      <div class="box">⑥ runs &gt; 2 硬过滤</div>
+      <div class="arrow"></div>
+
+      <div class="box accent">⑦ 主复核：每段按 50 行分块，逐块问 LLM → 并集</div>
+      <div class="arrow"></div>
+
+      <div class="box accent" style="border-color:#5b4a8a;background:linear-gradient(180deg,#221a3d,#121b2c)">
+        ⑧ <b>关键词定向核对（全属性）</b>（本章重点）<br>
+        <small>对全部属性逐个：关键词筛候选行 → LLM 确认 → 与主复核取<b>并集</b></small>
+      </div>
+      <div class="arrow"></div>
+
+      <div class="box decision">还有"无 band"的属性？</div>
+      <div class="arrow no" data-l="否 → 写侧车"></div>
+      <div class="arrow" data-l="是（没有英文关键词可筛的）"></div>
+
+      <div class="box">⑨ 兜底：全段最多 60 行再核一次</div>
+      <div class="arrow"></div>
+      <div class="box end">⑩ 写价格段侧车</div>
+    </div>
+  </section>
+
+  <!-- ================= 4 ================= -->
+  <section>
+    <h2><span class="no">4</span> 实测例子（Dog Dryer）</h2>
+    <table>
+      <tr><th>属性</th><th>hint 关键词</th><th>关键词命中行</th><th>LLM 确认结果</th></tr>
+      <tr>
+        <td><b>刷头材质</b></td>
+        <td><code>bristle material / stainless steel / plastic / safety-tipped</code></td>
+        <td>L01: 13 行 · L03: 1 行 · L04: 1 行 · L05: 1 行</td>
+        <td><span class="tag ok">4 段全部确认</span></td>
+      </tr>
+      <tr>
+        <td><b>是否带LED灯</b></td>
+        <td><code>led / light / indicator</code></td>
+        <td>L01: 若干 · L06: 若干</td>
+        <td><span class="tag ok">2 段</span></td>
+      </tr>
+      <tr>
+        <td><b>梳齿材质</b></td>
+        <td><code>bristle material / stainless steel needle comb</code></td>
+        <td>主复核已给 $16-40，定向核对未触发</td>
+        <td><span class="tag">—</span></td>
+      </tr>
+    </table>
+  </section>
+
+  <!-- ================= 5 ================= -->
+  <section>
+    <h2><span class="no">5</span> 为什么"宽预筛"会失败（对比）</h2>
+
+    <div class="branch" style="width:100%">
+      <div class="col">
+        <div class="box" style="border-color:#5b2233;background:linear-gradient(180deg,#2a1419,#121b2c)">
+          ❌ 宽预筛（所有属性关键词并集）
+        </div>
+        <div class="arrow no"></div>
+        <div class="box">253 个关键词（含 material / steel 等通用词）</div>
+        <div class="arrow no"></div>
+        <div class="box">28 / 28 行全命中</div>
+        <div class="arrow no"></div>
+        <div class="box"><span class="tag bad">等于没筛</span></div>
+      </div>
+
+      <div class="col">
+        <div class="box" style="border-color:#1d4b3a;background:linear-gradient(180deg,#0f2a20,#121b2c)">
+          ✅ 定向核对（单属性关键词）
+        </div>
+        <div class="arrow"></div>
+        <div class="box">3~8 个关键词（只属于该属性）</div>
+        <div class="arrow"></div>
+        <div class="box">命中 1~13 行</div>
+        <div class="arrow"></div>
+        <div class="box"><span class="tag ok">精准筛出候选</span></div>
+      </div>
+    </div>
+
+    <table style="margin-top:18px">
+      <tr><th style="width:180px">要点</th><td>关键词必须<b>按属性隔离</b>，不能求并集（并集太宽反而失效）。</td></tr>
+    </table>
+  </section>
+
+  <!-- ================= 6 ================= -->
+  <section>
+    <h2><span class="no">6</span> 代码位置索引</h2>
+    <table>
+      <tr><th style="width:230px">函数 / 常量</th><th>位置</th><th>作用</th></tr>
+      <tr><td><code>_KEYWORD_STOP</code></td><td>step16 L263 附近</td><td>停用词表</td></tr>
+      <tr><td><code>_hint_keywords</code></td><td>step16 L278 附近</td><td>从 hint 抽关键词</td></tr>
+      <tr><td><code>_row_text_blob</code></td><td>step16 L300 附近</td><td>单行拼文本（已修列名 bug）</td></tr>
+      <tr><td><code>_sample_columns</code></td><td>step16 L312 附近</td><td>挑出实际存在的样本列</td></tr>
+      <tr><td><code>_backfill_band_data</code></td><td>step16 L915 附近</td><td>分块复核（50 行/块）</td></tr>
+      <tr><td><code>_keyword_targeted_check</code></td><td>step16 L996 附近</td><td>定向核对（单属性关键词）</td></tr>
+    </table>
+  </section>
+
+  <p class="footer">Auto Workflow · 步骤16 属性集提取 · 关键词逻辑流程图</p>
+</div>
+</body>
+</html>

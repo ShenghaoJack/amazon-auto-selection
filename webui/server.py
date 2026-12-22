@@ -42,6 +42,12 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 # 启动后台预热和接收请求前，先加载类目配置模块，避免并发首次导入。
 import core.category_config  # noqa: E402,F401
+from steps.ids import INNOVATION_STEP, MONITOR_STEP, PIPELINE_STEP_NUMBERS, VOC_STEP  # noqa: E402
+from core.branch_schedule import BRAND_EXPANSION_BEFORE, workflow_description  # noqa: E402
+from tools.brand_monthly_split.config import (  # noqa: E402
+    OUTPUT_DIR_NAME as BRAND_DIR, SPLIT_FILENAME, STANDARDIZED_FILENAME, monthly_path,
+    SUBTASK_IDS, SubtaskStateStore,
+)
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -58,7 +64,12 @@ CONFIG_BACKUP_DIR = PROJECT_ROOT / ".webui" / "config-backups"   # 配置文件�
 RING_MAX = 4000
 LOG_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[(\w+)\] (.*)$")
 
-STEP_COUNT = 20      # 0–19，末步为备份与最终体检
+STEP_COUNT = len(PIPELINE_STEP_NUMBERS)
+INNOVATION_WORKBOOK = "19_新老品四维分析/新老品四维分析.xlsx"
+BRAND_SPLIT_WORKBOOK = f"{BRAND_DIR}/{SPLIT_FILENAME}"
+BRAND_STANDARDIZED = f"{BRAND_DIR}/{STANDARDIZED_FILENAME}"
+# 仅过滤旧配置和旧页面回传的字段，扩搜按固定流程运行。
+RETIRED_CONFIG_KEYS = {"BRAND_MONTHLY_SPLIT_ENABLED", "BRAND_MONTHLY_SPLIT_LIVE"}
 
 # 配置清单扫描缓存(2026-10-09 性能): 键值指纹见 _scan_configs(); 短 TTL 只为兜住"目录改名"这类
 # 不体现在 config.yaml mtime 上的变化(改配置本身会立刻使指纹失效)。
@@ -72,7 +83,7 @@ _SCAN_CONFIGS_TTL = 60.0     # 只用于兜住『目录改名』这类不体现�
 # 2026-09-08: 快照命名剥链式前缀 + 新建类目 core 导入修复后 bump, 便于确认重启生效
 # 2026-10-08: 费用改「类目累计」取数 + 配置保存改「先校验后写盘/失败回滚」+ 关键词清单面板,
 #             故 bump —— 页面会拿 `WUI_EXPECT`(index.html) 对比本值, 不符即提示"请重启服务"。
-WEBUI_VERSION = "2026-11-12.1"
+WEBUI_VERSION = "2026-12-17.7"
 
 # 产物下载白名单 —— 仅保留关键交付报表(2026-09 收窄):
 #   步骤8 关键词报告 / 步骤10 父项变体明细+过滤审计 / 步骤14 流量拆分需人工补充
@@ -85,6 +96,10 @@ ARTIFACT_TABLE: list[tuple[int, str]] = [
     (15, "CAT-初步类目分析报告.xlsx"),
     (16, "CAT-attribute-spec.json"),
     (18, "18_标准化/CAT-属性标注-标准化交付.xlsx"),
+    (18, BRAND_STANDARDIZED),
+    (INNOVATION_STEP, INNOVATION_WORKBOOK),
+    # 保留历史 VOC 产物目录，逻辑顺序和界面编号由 steps.ids 决定。
+    (VOC_STEP, "19_VOC报告/CAT-VOC报告.xlsx"),
 ]
 # 单文件下载大小上限(超出拒绝, 防止误拖超大文件)
 MAX_DOWNLOAD_BYTES = 1_000_000_000
@@ -179,12 +194,17 @@ def coerce_by_existing(key: str, raw: str, existing: dict):
     return str(raw)
 
 
+def _active_config_lines(lines):
+    """过滤已取消的顶层开关，保留其他行的原始文本及缩进。"""
+    return (line for line in lines if line.partition(":")[0].rstrip().strip("\"'") not in RETIRED_CONFIG_KEYS)
+
+
 def patch_yaml_lines(lines, values: dict) -> list:
     """行级改写: 只替换顶层 `KEY:` 的值部分, 保留行内注释与其余所有行。"""
     pat = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):")
     out = []
     replaced = set()
-    for ln in lines:
+    for ln in _active_config_lines(lines):
         m = pat.match(ln)
         if m and m.group(1) in values:
             key = m.group(1)
@@ -197,7 +217,7 @@ def patch_yaml_lines(lines, values: dict) -> list:
         else:
             out.append(ln)
     for key in values:
-        if key not in replaced:
+        if key not in replaced and key not in RETIRED_CONFIG_KEYS:
             out.append(f"{key}: {fmt_yaml_value(values[key])}")
     return out
 
@@ -293,6 +313,33 @@ _HIST_STATUS_CACHE: dict = {}
 # 没有锁时每个请求各自做一遍 ~1.8s 的全量扫描(实测 /api/history 因此 1088ms);
 # 加锁后并发请求排队复用第一份结果。
 _SCAN_LOCK = threading.Lock()
+
+
+def _history_created_ts(created_at_val, cfg_path=None, mtime_str: str = "") -> tuple[float, str]:
+    """类目中心排序时间戳单一真源: 优先 auth.created_at，历史无记录类目用 config.yaml 时间兜底。"""
+    if created_at_val not in (None, ""):
+        try:
+            ts = float(created_at_val)
+            if ts > 0:
+                return ts, datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError, OSError):
+            pass
+    if cfg_path is not None:
+        try:
+            st = Path(cfg_path).stat()
+            ts = min(float(st.st_ctime), float(st.st_mtime))
+            if ts > 0:
+                return ts, datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        except OSError:
+            pass
+    ms = str(mtime_str or "").strip()
+    if ms:
+        try:
+            ts = datetime.strptime(ms, "%Y-%m-%d %H:%M:%S").timestamp()
+            return ts, ms
+        except ValueError:
+            pass
+    return 0.0, ""
 
 
 def _hist_status_snapshot(mdir) -> tuple[str, dict]:
@@ -703,6 +750,8 @@ class Forbidden(UserFacingError):
 # ★ 2026-11-12: 操作日志的动作名（接口路径 → 人类可读动作）
 OP_ACTIONS = {
     "/api/run": "启动流水线",
+    "/api/brand-subtask/run": "运行品牌扩搜子任务",
+    "/api/brand-subtask/reset": "重置品牌扩搜子任务",
     "/api/stop": "中断流水线",
     "/api/config/save": "保存配置",
     "/api/reset-step": "重置步骤",
@@ -729,6 +778,7 @@ OP_ACTIONS = {
     "/api/admin/amazon-login/cancel": "管理员取消亚马逊登录等待",
     "/api/admin/amazon-login/slots/save": "管理员保存亚马逊代理槽位",
     "/api/admin/amazon-login/slots/delete": "管理员删除亚马逊代理槽位",
+    "/api/admin/category/delete": "管理员删除类目任务",
     "/api/step15-review/confirm": "步骤15 确认继续深挖",
     "/api/step15-review/reject": "步骤15 否决（不推荐进入）",
     "/api/step15-settings/save": "保存步骤15选品标准",
@@ -758,6 +808,10 @@ STD_ACTIONS = {
     "value-rows-info": "步骤18 预览删除影响",
     "row-info": "步骤18 查看商品行",
     "preview-page": "步骤18 翻页预览",
+    "dsh-chat": "步骤18 DeepSeek对话标准化",
+    "dsh-chat-reset": "步骤18 重置对话会话",
+    "dsh-chat-discard": "步骤18 取消对话预览",
+    "cell-edit": "步骤18 表格修改单元格",
 }
 
 
@@ -803,7 +857,7 @@ def _run_config_values(run: dict) -> dict:
     return _cat_config_values(str(run.get("cat") or ""), str(run.get("data_root") or "data"))
 
 
-def run_start_guard(cat: str, data_root: str, runner=None, effective_config=None) -> list[dict]:
+def run_start_guard(cat: str, data_root: str, runner=None, effective_config=None, *, workbench_user="") -> list[dict]:
     """启动前的**并行守门**(2026-09-15, 用户需求: 看板里同时跑多个类目)。
 
     规则:
@@ -835,7 +889,7 @@ def run_start_guard(cat: str, data_root: str, runner=None, effective_config=None
     if not others:
         return others
     try:
-        from core.ss_lock import accounts_of, browser_conflict, primary_account
+        from core.ss_lock import accounts_of, browser_conflict, normalize_cdp_url, primary_account
 
         mine = effective_config if effective_config is not None else _cat_config_values(key, data_root)
         for r in others:
@@ -843,6 +897,18 @@ def run_start_guard(cat: str, data_root: str, runner=None, effective_config=None
             if not ocat:
                 continue
             ocfg = _run_config_values(r)
+            if workbench_user and r.get("user"):
+                same_user = workbench_user.strip().casefold() == str(r["user"]).strip().casefold()
+                mine_endpoint = normalize_cdp_url(mine.get("SS_CDP_URL") or "")
+                other_endpoint = normalize_cdp_url(ocfg.get("SS_CDP_URL") or "")
+                if mine_endpoint and other_endpoint:
+                    if same_user and mine_endpoint == other_endpoint:
+                        # Each export verifies its account inside the OS-held browser lease.
+                        continue
+                    if same_user:
+                        raise UserFacingError(f"同一工作台用户已有类目「{ocat}」运行中，请使用该用户已有浏览器端口")
+                    if mine_endpoint == other_endpoint:
+                        raise UserFacingError(f"浏览器端口已由另一工作台用户的类目「{ocat}」使用，请使用自动分配")
             why = browser_conflict(str(mine.get("SS_CDP_URL", "") or ""), primary_account(mine),
                                    accounts_of(mine),
                                    str(ocfg.get("SS_CDP_URL", "") or ""), primary_account(ocfg),
@@ -858,7 +924,7 @@ def run_start_guard(cat: str, data_root: str, runner=None, effective_config=None
                     f"http://127.0.0.1:{port}, 然后执行 "
                     f"python scripts/start_ss_chrome.py --config \"{rel}\" --port {port} 并在该窗口登录"
                     f"本类目账号(首次也可以直接启动运行: 系统会自动拉起 {port} 端口的 Chrome 并自动登录); "
-                    f"两个类目各用一个端口即可**同时**跑, 步骤 0/11/12/13 不再互相等待"
+                    f"两个类目各用一个端口即可**同时**跑, 步骤 0/11/12/13/16 不再互相等待"
                 )
     except RuntimeError:
         raise
@@ -868,7 +934,7 @@ def run_start_guard(cat: str, data_root: str, runner=None, effective_config=None
 
 
 def ss_parallel_notes(cat: str, data_root: str, others: list[dict], effective_config=None) -> list[str]:
-    """并行提示(不阻断): 与在跑类目共用同一个卖家精灵浏览器 → 步骤 0/11/12/13 会排队。"""
+    """并行提示(不阻断): 与在跑类目共用同一个卖家精灵浏览器 → 步骤 0/11/12/13/16 会排队。"""
     notes: list[str] = []
     if not others:
         return notes
@@ -886,7 +952,7 @@ def ss_parallel_notes(cat: str, data_root: str, others: list[dict], effective_co
             if resource_key(my_cdp) == resource_key(o_cdp):
                 where = normalize_cdp_url(my_cdp) or "同一 profile"
                 notes.append(f"与「{ocat}」共用同一个卖家精灵浏览器({where}): "
-                             f"步骤 0/11/12/13 会**排队串行**(同一份登录态/配额不能同时用); "
+                             f"步骤 0/11/12/13/16 会**排队串行**(同一份登录态/配额不能同时用); "
                              f"想真并行请给本类目换一个 SS_CDP_URL 端口")
     except Exception:  # noqa: BLE001
         pass
@@ -1315,13 +1381,13 @@ def integrated_report_status(cat: str, data_root: str = "data") -> dict:
     输入(与脚本门槛同口径, 缺一不可):
       步骤8  `<CAT>-keyword-report.xlsx`
       步骤18 `18_标准化/<CAT>-属性标注-标准化交付.xlsx`
-      外部提供 `19_VOC报告/<CAT>-VOC报告.xlsx`
+      步骤20 `19_VOC报告/<CAT>-VOC报告.xlsx`
     """
     cat_dir = cat_root_dir(cat, data_root)
     inputs = (
         (8, "关键词报告", cat_dir / f"{cat}-keyword-report.xlsx"),
         (18, "属性标注-标准化交付", cat_dir / "18_标准化" / f"{cat}-属性标注-标准化交付.xlsx"),
-        (None, "VOC报告", cat_dir / "19_VOC报告" / f"{cat}-VOC报告.xlsx"),
+        (VOC_STEP, "VOC报告", cat_dir / "19_VOC报告" / f"{cat}-VOC报告.xlsx"),
     )
     missing = [{"step": s, "name": n, "path": str(p)} for s, n, p in inputs if not p.is_file()]
     out_dir = cat_dir / INTEGRATED_REPORT_SUBDIR
@@ -1331,8 +1397,13 @@ def integrated_report_status(cat: str, data_root: str = "data") -> dict:
         st = html.stat()
         html_info = {"path": str(html), "size": st.st_size,
                      "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")}
+    step19_dir = _resolve_step19_dir(cat, data_root)
     return {"cat": cat, "inputs_ok": not missing, "missing": missing, "html": html_info,
             "step15_pdf": (cat_dir / f"{cat}-初步类目分析报告.xlsx").is_file(),
+            "brand_split": monthly_path(cat_dir).is_file(),
+            "brand_standardized": (cat_dir / BRAND_STANDARDIZED).is_file(),
+            "innovation": bool(step19_dir and (step19_dir / "新老品四维分析.xlsx").is_file()),
+            "innovation_json": bool(step19_dir and (step19_dir / "innovation.json").is_file()),
             "json": (out_dir / "report.json").is_file(),
             "log": (out_dir / "构建日志.txt").is_file(),
             "dir": str(out_dir), "progress": integrated_progress(cat, data_root)}
@@ -1340,13 +1411,28 @@ def integrated_report_status(cat: str, data_root: str = "data") -> dict:
 
 INTEGRATED_PROGRESS_NAME = ".build-progress.json"
 INTEGRATED_PROGRESS_STALE_SEC = 180      # 进度文件多久没更新就算"已不在生成"
-# 类目中心「⬇ 下载」的四项: kind → (相对类目根的源文件, 下载时的文件名)
+# 类目中心「⬇ 下载」: kind → (相对类目根的源文件, 下载时的文件名)
 INTEGRATED_DOWNLOADS = {
     "integrated": ("20_整合市场报告/html/index.html", "{cat} 市场调研整合报告.html"),
     "keyword": ("{cat}-keyword-report.xlsx", "{cat}-关键词报告.xlsx"),
     "product": ("18_标准化/{cat}-属性标注-标准化交付.xlsx", "{cat}-属性标注-标准化交付.xlsx"),
+    "brand_split": (BRAND_SPLIT_WORKBOOK, "{cat}-" + SPLIT_FILENAME),
+    "brand_standardized": (BRAND_STANDARDIZED, "{cat}-" + STANDARDIZED_FILENAME),
+    "innovation": (INNOVATION_WORKBOOK, "{cat}-新老品四维分析.xlsx"),
     "voc": ("19_VOC报告/{cat}-VOC报告.xlsx", "{cat}-VOC报告.xlsx"),
 }
+
+
+def _resolve_step19_dir(cat: str, data_root: str) -> Path | None:
+    """定位步骤19(新老品四维分析)目录：优先类目正式目录，次选独立运行输出目录 outputs/step19/<cat>/。"""
+    candidates = [
+        cat_root_dir(cat, data_root) / "19_新老品四维分析",
+        PROJECT_ROOT / "outputs" / "step19" / cat / "19_新老品四维分析",
+    ]
+    for d in candidates:
+        if (d / "innovation.json").is_file() or (d / "新老品四维分析.xlsx").is_file():
+            return d
+    return None
 
 
 def integrated_download_path(cat: str, data_root: str, kind: str) -> Path | None:
@@ -1355,7 +1441,13 @@ def integrated_download_path(cat: str, data_root: str, kind: str) -> Path | None
     if item is None:
         return None
     rel, _name = item
-    return cat_root_dir(cat, data_root) / rel.format(cat=cat)
+    base = cat_root_dir(cat, data_root)
+    primary = monthly_path(base) if rel == BRAND_SPLIT_WORKBOOK else base / rel.format(cat=cat)
+    if not primary.is_file() and str(kind or "").strip().lower() == "innovation":
+        s19 = _resolve_step19_dir(cat, data_root)
+        if s19 and (s19 / "新老品四维分析.xlsx").is_file():
+            return s19 / "新老品四维分析.xlsx"
+    return primary
 
 
 def integrated_progress(cat: str, data_root: str = "data") -> dict:
@@ -1388,7 +1480,7 @@ def integrated_progress(cat: str, data_root: str = "data") -> dict:
 @lru_cache(maxsize=16)
 def _step_declarations_cached(cat: str) -> tuple[tuple[int, tuple[str, ...]], ...]:
     """`_step_declarations()` 的带缓存版本: 声明是静态的(只随 CAT 变), 但构建它要导入并实例化
-    19 个步骤(冷启动含 pandas/openpyxl 等重依赖, 实测首次 ~1s+) —— 弹窗每次打开都算一遍太浪费。
+    所有步骤(冷启动含 pandas/openpyxl 等重依赖, 实测首次 ~1s+) —— 弹窗每次打开都算一遍太浪费。
     """
     return tuple((k, tuple(v)) for k, v in _step_declarations(cat).items())
 
@@ -1504,7 +1596,26 @@ def _archive_step_files(snap: Path, step: int) -> tuple[str, list[dict]]:
     return dname, rows
 
 
-def step_files(cat: str, data_root: str, step: int,
+def _branch_files(cat: str, data_root: str, step: str) -> dict:
+    """14.x 只列出独立扩搜目录中已登记的产物。主表归 14，标准化交付归 18。"""
+    from tools.brand_monthly_split.branch_control import branch_files
+    base = cat_root_dir(cat, data_root)
+    rows = []
+    for sid in SUBTASK_IDS if step == "14.x" else (step,):
+        for path in branch_files(base, sid) if cat else ():
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            rows.append({"step": sid, "name": path.relative_to(base).as_posix(),
+                         "label": f"{sid} · {path.name}", "source": "live", "declared": True,
+                         "size": stat.st_size,
+                         "mtime": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")})
+    return {"step": step, "cat": cat, "source": "live", "dir": BRAND_DIR, "files": rows,
+            "declared_count": len(rows), "extra_count": 0, "unclaimed": []}
+
+
+def step_files(cat: str, data_root: str, step: int | str,
                source: str = "live", snapshot: str = "") -> dict:
     """步骤卡片的内容(2026-09-16: 新增 `source="archive"` —— **读归档快照**, 界面的默认)。
 
@@ -1518,6 +1629,8 @@ def step_files(cat: str, data_root: str, step: int,
         卡片只呈现归档内容本身)。
       * `source="live"` 保留旧行为(声明产物 + 该步骤实时目录 + 未归属列表), 供排查/对比使用。
     """
+    if step in SUBTASK_IDS or step == "14.x":
+        return _branch_files(cat, data_root, step)
     if str(source or "").strip().lower() != "archive":
         data = step_files_live(cat, data_root, step)
         data["source"] = "live"
@@ -1531,7 +1644,7 @@ def step_files(cat: str, data_root: str, step: int,
         for s in get_steps():
             if int(getattr(s, "number", -1)) == int(step):
                 titled = str(getattr(s, "title", "") or "")
-                desc = str(getattr(s, "description", "") or "")
+                desc = workflow_description(s)
                 break
     except Exception:  # noqa: BLE001
         pass
@@ -1552,6 +1665,25 @@ def step_files(cat: str, data_root: str, step: int,
         except OSError:
             snap_synced = ""
     dname, rows = _archive_step_files(snap, step) if snap is not None else ("", [])
+    extra_live_path = None
+    if int(step) == 18:
+        extra_live_path = integrated_download_path(cat, data_root, "brand_standardized")
+    if extra_live_path is not None and extra_live_path.is_file():
+        base = cat_root_dir(cat, data_root)
+        try:
+            rel = extra_live_path.relative_to(base).as_posix()
+            if rel not in {r["name"] for r in rows}:
+                st = extra_live_path.stat()
+                rows.insert(0, {
+                    "name": rel,
+                    "label": extra_live_path.name,
+                    "size": st.st_size,
+                    "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                    "declared": True,
+                    "source": "live",
+                })
+        except (OSError, ValueError):
+            pass
     # 该类目共有几份快照(便于判断"归档是不是旧的")
     snap_n = 0
     try:
@@ -1598,7 +1730,7 @@ def step_files_live(cat: str, data_root: str, step: int) -> dict:
         for s in get_steps():
             if int(getattr(s, "number", -1)) == int(step):
                 titled = str(getattr(s, "title", "") or "")
-                desc = str(getattr(s, "description", "") or "")
+                desc = workflow_description(s)
                 break
     except Exception:  # noqa: BLE001
         pass
@@ -1702,6 +1834,9 @@ def list_artifacts(cat: str, data_root: str = "data") -> list[dict]:
         except OSError:
             continue
         out.append({"step": step, "name": rel, "size": size, "mtime": mtime})
+    for row in _branch_files(cat, data_root, "14.6")["files"]:
+        if row["name"].endswith(".xlsx") and Path(row["name"]).name.startswith(Path(SPLIT_FILENAME).stem):
+            out.append(row)
     return out
 
 
@@ -1715,12 +1850,17 @@ def _artifact_abs(cat: str, data_root: str, step: int, name: str,
     2026-09-16: 卡片改为"读归档"后新增 `source="archive"` —— 允许根变成**该类目的归档快照目录**
     (由 `pick_snapshot` 按精确模式解析, 绝不接受任意路径), 仍做包含性校验。
     """
-    try:
-        step = int(step)
-    except (TypeError, ValueError):
-        return None
-    if not 0 <= step < STEP_COUNT:
-        return None
+    if step in SUBTASK_IDS or step == "14.x":
+        if name not in {r["name"] for r in _branch_files(cat, data_root, step)["files"]}:
+            return None
+        source = "live"
+    else:
+        try:
+            step = int(step)
+        except (TypeError, ValueError):
+            return None
+        if not 0 <= step < STEP_COUNT:
+            return None
     if str(source or "").strip().lower() == "archive":
         snap = pick_snapshot(cat, data_root, snapshot)
         if snap is None:
@@ -2136,7 +2276,8 @@ def parse_step_status(path: Path) -> dict:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
     except Exception:
         return out
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for line in lines:
         parts = [p.strip() for p in line.split("|")]
         if len(parts) < 4:
             continue
@@ -2169,7 +2310,8 @@ def parse_step_status(path: Path) -> dict:
             except (TypeError, ValueError):
                 entry["ints"] = 0
         out[num] = entry
-    return out
+    from core.state import normalize_step_numbers
+    return normalize_step_numbers(out, lines)
 
 
 def tail_text_lines(path: Path, n: int = 300, max_bytes: int = 200_000) -> list:
@@ -2666,6 +2808,66 @@ def _residual_running(run_active: bool, run_started: str, start: str) -> bool:
         except (TypeError, ValueError):
             return False
     return False
+
+
+def _brand_branch_snapshot(root: Path, active: bool, run_started: str | None) -> dict:
+    """只返回画布需要的字段，避免把子任务配置、绝对路径等发到客户端。"""
+    store = SubtaskStateStore(root / BRAND_DIR)
+    if not store.path.is_file():
+        return {}
+    try:
+        manifest = store.load()
+        subs = manifest["subtasks"]
+    except (ValueError, TypeError, KeyError, AttributeError, OSError):
+        return {}
+    result = {}
+    running = []
+    latest = ""
+    for sid in SUBTASK_IDS:
+        sub = subs.get(sid)
+        if not isinstance(sub, dict):
+            continue
+        status = str(sub.get("status") or "PENDING")
+        updated = str(sub.get("updated_at") or "")
+        started = str(sub.get("started_at") or "")
+        elapsed = sub.get("duration_sec")
+        # 旧版中断后重跑只更新当前子任务，可能留下比本轮上游更早的下游状态。
+        stamp = (updated or started).replace("T", " ")[:19]
+        if "branch" not in manifest and stamp and stamp < latest:
+            status, updated, started, elapsed, sub = "PENDING", "", "", None, {}
+        latest = max(latest, stamp)
+        if status == "RUNNING":
+            # 旧记录没有 started_at，RUNNING 时 updated_at 即启动时刻。
+            started = started or updated
+            stamp = started.replace("T", " ")[:19]
+            if not stamp or _residual_running(active, run_started, stamp):
+                status = "INTERRUPTED"
+            else:
+                running.append((stamp, sid))
+        result[sid] = {
+            "status": status, "updated_at": updated, "started_at": started,
+            "duration_sec": elapsed if type(elapsed) in (int, float) and 0 <= elapsed < float("inf") else None,
+            "error": str(sub.get("error") or "")[:500],
+        }
+    # 14.1–14.6 串行，强杀残留与当前子步骤不可能同时在执行。
+    for _, sid in sorted(running)[:-1]:
+        result[sid]["status"] = "INTERRUPTED"
+    return result
+
+
+def _main_step_number(raw) -> int:
+    # JSON 小数不能用 int() 截断，否则 14.1 会误启动或重置主线 14。
+    if type(raw) is int or (isinstance(raw, str) and raw.strip().isdigit()):
+        number = int(raw)
+        if number in PIPELINE_STEP_NUMBERS:
+            return number
+    raise ValueError(f"主流程步骤号必须是 0-{MONITOR_STEP} 的整数")
+
+
+def _branch_step_number(raw) -> str:
+    if not isinstance(raw, str) or raw not in SUBTASK_IDS:
+        raise ValueError("品牌扩搜子任务编号必须为 " + "、".join(SUBTASK_IDS))
+    return raw
 
 
 def status_snapshot(cfg_values: dict, stream_after: int | None,
@@ -3201,6 +3403,14 @@ class Handler(BaseHTTPRequestHandler):
                             "请让管理员或创建人把共享级别改为「可跑」" % (cat or "-"))
         raise Forbidden("无权访问该类目「%s」：请让管理员在账号页为你勾选，或请创建人共享给你" % (cat or "-"))
 
+    def _require_config_field_changes(self, existing: dict, values: dict) -> None:
+        from core.category_config import readonly_category_keys
+        role = str((getattr(self, "_user", None) or {}).get("role") or "")
+        locked = readonly_category_keys(existing, role)
+        changed = [key for key in locked if key in values and existing.get(key) != values[key]]
+        if changed:
+            raise Forbidden("任务创建后，仅 admin 可修改这些设置：%s。请联系管理员调整。" % "、".join(changed))
+
     def _cat_allowed(self, cat: str) -> bool:
         allowed = self._allowed_cats()
         return allowed is None or (bool(cat) and cat in allowed)
@@ -3327,7 +3537,7 @@ class Handler(BaseHTTPRequestHandler):
                 parts.append("步骤=%s" % b.get("step"))
         elif path == "/api/stop":
             parts.append("范围=%s" % (b.get("cat") or b.get("config_file") or "全部在跑"))
-        elif path == "/api/reset-step":
+        elif path in ("/api/reset-step", "/api/brand-subtask/run", "/api/brand-subtask/reset"):
             parts.append("步骤=%s" % (b.get("step") if b.get("step") is not None else ""))
         elif path.startswith("/api/std-workspace/"):
             for k in ("job_id", "proposal_id", "version", "attribute"):
@@ -3374,6 +3584,8 @@ class Handler(BaseHTTPRequestHandler):
         """
         cfg = self._status_cfg(q.get("file", [None])[0])
         raw = (q.get("step", [None])[0] or "").strip()
+        if raw in SUBTASK_IDS or raw == "14.x":
+            return {"ok": True, **_branch_files(cfg["CAT"], cfg["DATA_ROOT"], raw)}
         try:
             step = int(raw)
         except (TypeError, ValueError):
@@ -3387,6 +3599,68 @@ class Handler(BaseHTTPRequestHandler):
         data["ok"] = True
         return data
 
+    def _api_jsonl_preview(self, q) -> dict:
+        """Preview one bounded page of an authorized step artifact."""
+        cfg = self._status_cfg(q.get("file", [None])[0])
+        name = str(q.get("name", [""])[0] or "")
+        source = str(q.get("source", ["archive"])[0] or "archive").lower()
+        snapshot = str(q.get("snapshot", [""])[0] or "")
+        if source not in ("archive", "live") or not name.lower().endswith(".jsonl"):
+            raise ValueError("仅支持预览步骤中的 JSONL 文件")
+        step = q.get("step", [""])[0]
+        listed = self._api_step_files({"file": q.get("file", [None]), "step": [step],
+                                       "source": [source], "snapshot": [snapshot]})
+        if name not in {item["name"] for item in listed.get("files", [])}:
+            raise ValueError("文件不在当前步骤的产物清单中")
+        # Pin the resolved snapshot so a newly created archive cannot change the
+        # file between listing and opening it.
+        resolved_snapshot = listed.get("snapshot", "") if source == "archive" else snapshot
+        path = _artifact_abs(cfg["CAT"], cfg["DATA_ROOT"], step, name, source, resolved_snapshot)
+        if path is None:
+            raise ValueError("文件不存在或不属于当前类目")
+        try:
+            offset = int(q.get("offset", ["0"])[0])
+            line_number = int(q.get("line", ["1"])[0])
+        except (TypeError, ValueError):
+            raise ValueError("预览位置无效")
+        st = path.stat()
+        revision = f"{st.st_size}:{st.st_mtime_ns}"
+        expected = str(q.get("revision", [""])[0] or "")
+        if expected and expected != revision:
+            raise ValueError("文件已更新，请从第一页重新打开预览")
+        if offset < 0 or offset > st.st_size or line_number < 1 or (offset and not expected):
+            raise ValueError("预览位置无效，请从第一页重新打开")
+        rows = []
+        with path.open("rb") as fh:
+            if offset:
+                fh.seek(offset - 1)
+                if fh.read(1) != b"\n":
+                    raise ValueError("预览位置无效，请从第一页重新打开")
+            fh.seek(offset)
+            for _ in range(20):
+                raw = fh.readline(262145)
+                if not raw:
+                    break
+                oversized = len(raw) > 262144 and not raw.endswith(b"\n")
+                if oversized:
+                    while raw and not raw.endswith(b"\n"):
+                        raw = fh.readline(262145)
+                    rows.append({"line": line_number, "error": "该行超过 256 KB，请下载原文件查看完整内容"})
+                else:
+                    text = raw.decode("utf-8-sig" if line_number == 1 else "utf-8", errors="replace").rstrip("\r\n")
+                    try:
+                        rows.append({"line": line_number, "data": json.loads(text), "raw": text})
+                    except (ValueError, RecursionError):
+                        rows.append({"line": line_number, "error": "该行不是有效的 JSON", "raw": text})
+                line_number += 1
+            next_offset = fh.tell()
+        after = path.stat()
+        if f"{after.st_size}:{after.st_mtime_ns}" != revision:
+            raise ValueError("文件已更新，请从第一页重新打开预览")
+        return {"ok": True, "name": name, "source": source, "snapshot": listed.get("snapshot", ""),
+                "revision": revision, "rows": rows, "next_offset": next_offset if next_offset < st.st_size else None,
+                "next_line": line_number}
+
     # ---- 实现: 整合市场报告(HTML, 类目中心入口)
     def _api_integrated_progress(self, q) -> dict:
         """GET /api/integrated-report/progress?cat=… → 生成进度(按钮上直接显示"正在做什么")。"""
@@ -3395,10 +3669,11 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, **integrated_progress(cat, droot)}
 
     def _api_integrated_download(self, q) -> None:
-        """GET /api/integrated-report/download?cat=…&kind=… → 下载整合报告 HTML 或**三份源数据**。
+        """GET /api/integrated-report/download?cat=…&kind=… → 下载整合报告 HTML、源报告和扩搜产物。
 
         kind: integrated(整合报告 HTML) / keyword(步骤8 关键词报告) / product(步骤18 标准化交付) /
-              voc(外部提供的 VOC 报告) —— 白名单之外一律拒; 文件不存在则 404(前端据此置灰)。
+              brand_split(步骤16 前的 14.6 月度拆分) / brand_standardized(步骤18 扩搜交付) /
+              innovation(步骤19 四维分析) / voc(步骤20 VOC报告) —— 白名单之外一律拒; 文件不存在则 404(前端据此置灰)。
         """
         cat = safe_cat_name(q.get("cat", [""])[0])
         kind = str(q.get("kind", [""])[0] or "").strip().lower()
@@ -3411,6 +3686,56 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": f"文件不存在(该步骤可能还没跑): {p}"}, 404)
             return
         self._send_file(p, INTEGRATED_DOWNLOADS[kind][1].format(cat=cat))
+
+    def _api_step19_innovation(self, q) -> dict:
+        """GET /api/step19-innovation?file=…&cat=… → 返回步骤19新老品四维分析结构化数据。"""
+        cat_param = str(q.get("cat", [""])[0] or "").strip()
+        file_param = q.get("file", [None])[0]
+        if cat_param:
+            cat = safe_cat_name(cat_param)
+            droot = str(q.get("data_root", [""])[0] or "").strip() or _cat_data_root(cat)
+        else:
+            cfg = self._status_cfg(file_param)
+            cat = safe_cat_name(str(cfg.get("CAT") or ""))
+            droot = str(cfg.get("DATA_ROOT") or "data")
+        s19_dir = _resolve_step19_dir(cat, droot)
+        if not s19_dir or not (s19_dir / "innovation.json").is_file():
+            return {
+                "ok": True,
+                "ready": False,
+                "cat": cat,
+                "message": "该类目尚未生成步骤19「新老品四维分析」结果（需先完成步骤14.6扩搜月表与步骤18标准化后运行步骤19）。",
+            }
+        json_path = s19_dir / "innovation.json"
+        data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+        st = json_path.stat()
+        std_path = integrated_download_path(cat, droot, "brand_standardized")
+        split_path = integrated_download_path(cat, droot, "brand_split")
+        out = {
+            "ok": True,
+            "ready": True,
+            "cat": cat,
+            "data_root": droot,
+            "dir": str(s19_dir),
+            "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            "has_xlsx": (s19_dir / "新老品四维分析.xlsx").is_file(),
+            "has_brand_standardized": bool(std_path and std_path.is_file()),
+            "has_brand_split": bool(split_path and split_path.is_file()),
+            "summary": data.get("summary") or {},
+            "counts": data.get("counts") or [],
+            "overview": data.get("overview") or [],
+            "matrix": data.get("matrix") or [],
+            "baseline": data.get("baseline") or [],
+            "combos": data.get("combos") or [],
+            "variants": data.get("variants") or [],
+            "deltas": data.get("deltas") or [],
+            "families": data.get("families") or [],
+            "cohorts": data.get("cohorts") or [],
+            "brand_analysis": data.get("brand_analysis") or {},
+        }
+        if str(q.get("include_monthly", ["0"])[0]) in ("1", "true", "yes"):
+            out["monthly"] = data.get("monthly") or []
+        return out
 
     def _api_integrated(self, q) -> dict:
         """GET /api/integrated-report?cat=… → 三份输入是否齐备 + 成品状态(按钮据此显示)。"""
@@ -3589,7 +3914,11 @@ class Handler(BaseHTTPRequestHandler):
         # 运行启动时间: 本类目的 RUNNER 子进程优先; CLI 跑(仅锁可见)用锁内时间做残留判定;
         # 看的是别的类目时两者都不适用(本类目没有进程在跑) → 不传, 残留 RUNNING 一律按中断显示
         run_started = (run.get("started_at") if run_is_here else lock_started)
-        snap = status_snapshot(cfg, after, run_active=active, run_started=run_started, ring=ring)
+        # 分支单跑不接管任何主步骤，不能把上轮强杀的 16 误认成本次运行。
+        main_active = active and not (run_is_here and run.get("mode") == "branch-step")
+        snap = status_snapshot(cfg, after, run_active=main_active, run_started=run_started, ring=ring)
+        snap["brand_branch"] = (_brand_branch_snapshot(cat_root_dir(cfg_cat, cfg_root), active, run_started)
+                                if cfg_cat else {})
         run.pop("effective_conf", None)
         snap["run"] = run
         # 别的类目也在跑(多类目并行, 2026-09-15): 前端在运行横幅里提示"并行中: B, C";
@@ -3633,6 +3962,8 @@ class Handler(BaseHTTPRequestHandler):
             snap["remote_verify"] = list_active_sessions(allowed_cats=self._allowed_cats())
         except Exception:
             snap["remote_verify"] = []
+        s19_dir = _resolve_step19_dir(cfg_cat, cfg_root) if cfg_cat else None
+        snap["has_step19_data"] = bool(s19_dir and (s19_dir / "innovation.json").is_file())
         return snap
 
     def _api_history(self) -> dict:
@@ -3670,6 +4001,8 @@ class Handler(BaseHTTPRequestHandler):
                     # 相对路径按项目根解析 —— 否则 dur_sec 会去默认 "data" 下找状态文件,
                     # 自定义 DATA_ROOT 的类目会恒为 0(2026-09-15 由单测发现)
                     "data_root": str(vals.get("DATA_ROOT", "") or "") or "data",
+                    "_cfg_path": cfg,
+                    "_cfg_mtime": str(it.get("mtime") or ""),
                 }
         except Exception:
             pass
@@ -3679,6 +4012,8 @@ class Handler(BaseHTTPRequestHandler):
         _active_cats = set(RUNNER.active_cats())
         for cat, info in by_cat.items():
             _droot = str(info.pop("data_root", "data") or "data")   # 该类目数据根(原行为: 不返回给前端)
+            _cfg_path = info.pop("_cfg_path", None)
+            _cfg_mtime = str(info.pop("_cfg_mtime", "") or "")
             # 状态文件位置 = **monitor_dir(cat, DATA_ROOT)**(与运行台同源; 2026-10-09 修:
             # 不要用配置所在目录 —— 自定义 DATA_ROOT 的类目/单测夹具里两者并不相同)。
             _mdir = monitor_dir(cat, _droot)
@@ -3699,6 +4034,7 @@ class Handler(BaseHTTPRequestHandler):
                 _rec = {}
             _run_here = bool(_rec.get("active")) and str(_rec.get("cat") or "") == cat
             _alive = _run_here or cat in _active_cats or bool(_lock_alive)
+            _branch_only = _run_here and _rec.get("mode") == "branch-step"
             # 存活进程的启动时刻: RUNNER 记录优先, 否则锁内时刻(都没有 → 空 = 判不出, 保持旧行为)
             _live_started = str(_rec.get("started_at") or "") if _run_here else ""
             if not _live_started:
@@ -3712,7 +4048,7 @@ class Handler(BaseHTTPRequestHandler):
             for _n in range(STEP_COUNT):
                 if st[_n] != "RUNNING":
                     continue
-                if _residual_running(_alive,
+                if _residual_running(_alive and not _branch_only,
                                      _live_started,
                                      str(parsed.get(_n, {}).get("start") or "")):
                     st[_n] = "INTERRUPTED"
@@ -3729,24 +4065,27 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 nxt = next((n for n, s in enumerate(st) if s == "PENDING"), STEP_COUNT)
                 current = f"待续步骤{nxt:02d}"
+            if _alive and not running:
+                branch = _brand_branch_snapshot(cat_root_dir(cat, _droot), _alive, _live_started)
+                active_sid = next((sid for sid, rec in branch.items() if rec["status"] == "RUNNING"), None)
+                if active_sid:
+                    current = f"步骤{active_sid} 运行中"
+                elif _branch_only:
+                    current = "扩搜准备中"
             # ★ 2026-11-12: 归属与共享（类目中心展示「创建人 / 创建时间 / 共享给谁」）
+            _created_raw = None
             try:
                 from webui import auth as _auth
                 _row = _auth.owner_of(cat) or {}
-                if not _row:
-                    # 2026-11-13: 老类目没有归属记录 —— 用目录创建时间回填，避免「创建时间」永远为空
-                    try:
-                        _ct = float((_droot / cat).stat().st_ctime)
-                    except (OSError, AttributeError, TypeError, ValueError):
-                        _ct = 0.0
-                    _auth.set_owner(cat, "admin", _ct)
-                    _row = _auth.owner_of(cat) or {}
-                _owner = str(_row.get("owner") or "") or "admin"
-                _created = (datetime.fromtimestamp(float(_row["created_at"])).strftime("%Y-%m-%d %H:%M:%S")
-                            if _row.get("created_at") else "")
+                _owner = str(_row.get("owner") or "")
+                _task_id = str(_row.get("task_id") or "")
+                _created_raw = _row.get("created_at")
+                _created = (datetime.fromtimestamp(float(_created_raw)).strftime("%Y-%m-%d %H:%M:%S")
+                            if _created_raw else "")
                 _shares = [{"username": s["username"], "level": s["level"]} for s in _auth.shares(cat)]
             except Exception:
-                _owner, _created, _shares = "", "", []
+                _owner, _created, _shares, _task_id = "", "", [], ""
+            _sort_ts, _sort_time = _history_created_ts(_created_raw, _cfg_path, _cfg_mtime)
             info.update({
                 "done": done, "total": STEP_COUNT,
                 "running": [f"{n:02d}" for n in running],
@@ -3768,12 +4107,24 @@ class Handler(BaseHTTPRequestHandler):
                 # 整合报告(HTML)状态(2026-10-09): 类目中心那行的「📊 整合报告」按钮据此显示
                 # ("缺哪一份" / "可生成" / "已生成 + 时间")。
                 "integrated": integrated_report_status(cat, _droot),
-                "owner": _owner, "created_at": _created, "shares": _shares,
+                "owner": _owner, "created_at": _created, "sort_time": _sort_time,
+                "shares": _shares, "task_id": _task_id,
                 # ★ 2026-11-12: 正在跑时是谁启动的（admin 能看到所有类目，用它区分操作人）
                 "operator": str(_rec.get("user") or ""),
+                "_sort_ts": _sort_ts,
             })
             items.append(info)
-        items.sort(key=lambda x: x.get("run_time", ""), reverse=True)
+        items.sort(
+            key=lambda x: (
+                float(x.get("_sort_ts") or 0.0),
+                str(x.get("sort_time") or ""),
+                str(x.get("run_time") or ""),
+                str(x.get("cat") or ""),
+            ),
+            reverse=True,
+        )
+        for _it in items:
+            _it.pop("_sort_ts", None)
         return {"ok": True, "items": items}
 
     def do_GET(self):
@@ -3825,6 +4176,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_files(q))
             elif path == "/api/step-files":
                 self._json(self._api_step_files(q))
+            elif path == "/api/jsonl-preview":
+                self._json(self._api_jsonl_preview(q))
             elif path == "/api/integrated-report":
                 self._json(self._api_integrated(q))
             elif path == "/api/integrated-report/view":
@@ -3845,6 +4198,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._api_step15_pdf(q)
             elif path == "/api/step15-settings":
                 self._json(self._api_step15_settings(q))
+            elif path == "/api/step19-innovation":
+                self._json(self._api_step19_innovation(q))
             elif path == "/api/keyword-lists":
                 cfg = self._status_cfg(q.get("file", [None])[0])
                 raw_preview = q.get("preview_core", [None])[0]
@@ -3879,6 +4234,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, asset.read_bytes(), "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
             elif path == "/api/std-workspace":
                 self._json(self._api_std_workspace(q))
+            elif path == "/api/std-workspace/grid":
+                self._json(self._api_std_workspace_grid(q))
             elif path == "/api/std-workspace/export-status":
                 from tools.attr_stability.export_state import export_status
                 self._json({"ok": True, **export_status(self._std_workspace((q.get("file") or [None])[0]).root)})
@@ -3896,8 +4253,13 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/category/shared":
                 self._json(self._api_category_shared(q))
             elif path == "/api/remote-verify/sessions":
-                from core.remote_verify import list_active_sessions
-                self._json({"ok": True, "sessions": list_active_sessions(allowed_cats=self._allowed_cats())})
+                from core.remote_verify import get_session, list_active_sessions
+                sid = str((q.get("id") or [""])[0] or "").strip()
+                current = get_session(sid) if sid else None
+                if current and current.get("cat"):
+                    self._require_cat(str(current["cat"]))
+                self._json({"ok": True, "sessions": list_active_sessions(allowed_cats=self._allowed_cats()),
+                            "session": current})
             elif path == "/api/remote-verify/frame":
                 from core.remote_verify import get_frame_bytes, get_session
                 sid = str((q.get("id") or [""])[0] or "").strip()
@@ -3934,7 +4296,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             user = self._authorize(path, post=True)
             if user is None: return
-            if not path.startswith("/api/auth/"):
+            if not path.startswith("/api/auth/") and path != "/api/admin/category/delete":
                 self._log_operation(user, path)
             if path == "/api/auth/login":
                 from webui import auth
@@ -3973,6 +4335,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True})
             elif path == "/api/run":
                 self._json(self._api_run(self._read_body()))
+            elif path == "/api/brand-subtask/run":
+                self._json(self._api_branch_run(self._read_body()))
+            elif path == "/api/brand-subtask/reset":
+                self._json(self._api_branch_reset(self._read_body()))
             elif path == "/api/step15-review/confirm":
                 self._json(self._api_step15_review_confirm(self._read_body()))
             elif path == "/api/step15-review/reject":
@@ -4022,14 +4388,6 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/category/create":
                 _r = self._api_category_create(self._read_body())
                 invalidate_config_cache()      # 新类目立刻出现在下拉里
-                # ★ 2026-11-12: 记归属（创建人 + 创建时间），供「创建人」列与共享权限判断
-                try:
-                    from webui import auth as _auth
-                    _newcat = str((_r or {}).get("cat") or "").strip()
-                    if _newcat and not _auth.owner_of(_newcat):
-                        _auth.set_owner(_newcat, str((getattr(self, "_user", None) or {}).get("name") or "admin"))
-                except Exception:
-                    pass
                 self._json(_r)
             elif path == "/api/category/share":
                 self._json(self._api_category_share(self._read_body()))
@@ -4102,6 +4460,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_body()
                 res = _amz_login_manager().delete_slot(slot_id=str(body.get("slot_id") or ""))
                 self._json(res)
+            elif path == "/api/admin/category/delete":
+                body = self._read_body()
+                self._json(self._api_admin_category_delete(body))
             elif path == "/api/admin/amazon-login/cancel":
                 self._json(_amz_login_manager().cancel_login())
             elif path == "/api/remote-verify/action":
@@ -4146,8 +4507,8 @@ class Handler(BaseHTTPRequestHandler):
                 created = datetime.fromtimestamp(float(row["created_at"])).strftime("%Y-%m-%d %H:%M:%S")
             except (TypeError, ValueError, OSError):
                 created = ""
-        return {"ok": True, "cat": cat, "owner": str(row.get("owner") or "") or "admin",
-                "created_at": created, "shares": auth.shares(cat)}
+        return {"ok": True, "cat": cat, "owner": str(row.get("owner") or ""),
+                "created_at": created, "task_id": str(row.get("task_id") or ""), "shares": auth.shares(cat)}
 
     def _api_category_share(self, body: dict) -> dict:
         """POST /api/category/share {cat,username,action:add|remove,level:view|run}。
@@ -4177,10 +4538,134 @@ class Handler(BaseHTTPRequestHandler):
             auth.share(cat, username, level, name)
         return {"ok": True, "cat": cat, "shares": auth.shares(cat)}
 
+    def _api_admin_category_delete(self, body: dict) -> dict:
+        """POST /api/admin/category/delete {cat}：仅管理员可彻底删除类目任务及全部关联数据，并写入系统日志。"""
+        from tools.attr_stability.catalog import resolve_definition_dir
+        from webui import auth
+
+        me = getattr(self, "_user", None) or {}
+        if me.get("role") != "admin":
+            raise Forbidden("仅管理员可以删除类目任务")
+        actor = str(me.get("name") or "admin").strip()
+        cat = str(body.get("cat") or "").strip()
+        reserved = {"archive", "_catalog", ".cache", ".locks", "amz-profile"}
+        if (not cat or cat in (".", "..") or cat.lower() in reserved
+                or "/" in cat or "\\" in cat or ".." in cat
+                or re.search(r"[<>:\"/\\|?*\x00-\x1f]", cat)):
+            raise ValueError(f"非法类目名: {cat}")
+        if cat in RUNNER.active_cats():
+            raise UserFacingError(f"类目「{cat}」正在运行中，请先停止任务后再删除")
+
+        data_root = (PROJECT_ROOT / "data").resolve()
+        cat_dir = (data_root / cat).resolve()
+        if cat_dir.parent != data_root or cat_dir.is_symlink():
+            raise ValueError(f"类目路径越界: {cat}")
+
+        # 匹配该类目的所有时间戳归档快照（严格匹配 <cat>-YYYYMMDD-HHMMSS，避免误删同前缀类目）
+        archive_root = (data_root / "archive").resolve()
+        arch_re = re.compile(rf"^{re.escape(cat)}-\d{{8}}-\d{{6}}$")
+        arch_dirs: list[Path] = []
+        if archive_root.is_dir():
+            for p in sorted(archive_root.iterdir()):
+                if p.is_dir() and not p.is_symlink() and p.resolve().parent == archive_root and arch_re.match(p.name):
+                    arch_dirs.append(p)
+
+        owner_row = auth.owner_of(cat)
+        if not cat_dir.exists() and not arch_dirs and owner_row is None:
+            raise ValueError(f"类目不存在: {cat}")
+
+        shared_dir: Path | None = None
+        catalog_root = (data_root / "_catalog").resolve()
+        try:
+            cand_shared = Path(resolve_definition_dir(data_root, cat)).resolve()
+            if cand_shared.is_dir() and not cand_shared.is_symlink() and cand_shared.parent == catalog_root:
+                shared_dir = cand_shared
+        except Exception:
+            shared_dir = None
+
+        deleted_dir = False
+        if cat_dir.is_dir():
+            shutil.rmtree(cat_dir)
+            deleted_dir = True
+
+        deleted_archives: list[str] = []
+        for ap in arch_dirs:
+            shutil.rmtree(ap)
+            deleted_archives.append(ap.name)
+
+        # 若 _catalog/<基类目> 不再被任何其他剩余类目共用，则一并清除
+        deleted_catalog = ""
+        if shared_dir is not None and shared_dir.is_dir():
+            still_used = False
+            for other in data_root.iterdir():
+                if not other.is_dir() or other.name.lower() in reserved or other.name == cat:
+                    continue
+                if not (other / "config.yaml").is_file():
+                    continue
+                try:
+                    if Path(resolve_definition_dir(data_root, other.name)).resolve() == shared_dir:
+                        still_used = True
+                        break
+                except Exception:
+                    continue
+            if not still_used:
+                shutil.rmtree(shared_dir)
+                deleted_catalog = shared_dir.name
+
+        detail_parts = [
+            f"目录={'已删' if deleted_dir else '无'}",
+            f"归档快照={len(deleted_archives)}",
+            f"共享沉淀={'已删:' + deleted_catalog if deleted_catalog else '保留/无'}",
+            f"ip={self._client_ip() or '-'}",
+        ]
+        auth_res = auth.delete_category(cat, actor=actor, detail=", ".join(detail_parts))
+        invalidate_config_cache()
+
+        # 同步写入系统文件日志 logs/webui_system.log 与服务端 stderr
+        sys_entry = {
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+            "level": "WARNING",
+            "event": "admin_delete_category",
+            "actor": actor,
+            "ip": self._client_ip(),
+            "cat": cat,
+            "owner": auth_res.get("owner", ""),
+            "deleted_dir": deleted_dir,
+            "deleted_archives": deleted_archives,
+            "deleted_catalog": deleted_catalog,
+            "shares_removed": auth_res.get("shares_removed", 0),
+            "whitelist_users": auth_res.get("whitelist_users", 0),
+        }
+        try:
+            sys_log = PROJECT_ROOT / "logs" / "webui_system.log"
+            sys_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(sys_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(sys_entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        print(
+            f"[SYSTEM][ADMIN_DELETE_CATEGORY] {sys_entry['ts']} actor={actor} ip={sys_entry['ip']} "
+            f"cat={cat} owner={sys_entry['owner']} dir={deleted_dir} archives={len(deleted_archives)} "
+            f"catalog={deleted_catalog or '-'} shares={sys_entry['shares_removed']}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return {
+            "ok": True,
+            "cat": cat,
+            "deleted_dir": deleted_dir,
+            "deleted_archives": deleted_archives,
+            "deleted_catalog": deleted_catalog,
+            "auth_cleaned": auth_res,
+        }
+
     def _api_category_create(self, body: dict) -> dict:
         """创建类目并以所选市场、月份和账号覆盖复制源中的对应设置。"""
         from core.category_config import REGION_PROFILE, is_placeholder_cat
 
+        creator = str((getattr(self, "_user", None) or {}).get("name") or "").strip()
+        if not creator:
+            raise Forbidden("缺少当前登录用户，不能创建任务。请重新登录。")
         cat = str(body.get("cat") or "").strip()
         if not cat:
             raise ValueError("缺少类目名 CAT")
@@ -4256,7 +4741,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         out_lines = patch_yaml_lines(lines, patch)
         # 清除旧主账号后保留备用账号，避免复制源的 is_main 覆盖本次输入。
-        from steps._ss_accounts import _parse_accounts
+        from core.ss_account_plan import _parse_accounts
         inherited = _parse_accounts(load_yaml_file(src))
         backups = [item for item in inherited
                    if not item["is_main"] and item["account"].lower() != account.lower()]
@@ -4281,6 +4766,13 @@ class Handler(BaseHTTPRequestHandler):
                 fh.write("\n".join(out_lines) + "\n")
         except FileExistsError:
             raise ValueError(f"该类目配置已存在: data/{cat}/config.yaml(可直接选中使用)") from None
+        from webui import auth
+        try:
+            if not auth.set_owner(cat, creator):
+                raise ValueError("该任务已有归属记录，请恢复原任务配置或使用新的任务名称。")
+        except Exception:
+            target.unlink()
+            raise
         push_cat(cat, f"新建类目: {cat} -> data/{cat}/config.yaml(复制自 {src.name})")
         return {"ok": True, "file": f"data/{cat}/config.yaml", "cat": cat}
 
@@ -4297,6 +4789,9 @@ class Handler(BaseHTTPRequestHandler):
         if not file:
             raise ValueError("缺少 config_file")
         path = safe_config_path(file)
+        existing = load_yaml_file(path)
+        self._require_run(str(existing.get("CAT") or "").strip())
+        self._require_config_field_changes(existing, {key: "最近30天"})
         lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
         out_lines = patch_yaml_lines(lines, {key: "最近30天"})
         path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
@@ -4340,7 +4835,7 @@ class Handler(BaseHTTPRequestHandler):
         return commit_attr_spec(root, spec, expected_revision=expected_revision)
 
     def _spec_add_attribute(self, file_q: str | None, name: str,
-                            hint: str = "", expected_revision=None) -> tuple[bool, list[str]]:
+                            hint: str = "", expected_revision=None, *, dim: str = "") -> tuple[bool, list[str]]:
         """把一个属性**直接加进 spec**（已存在则只补空 hint）。返回 (是否新增, 现有属性名表)。
 
         ★★ 方案 C（2026-10-12 用户口径）：**spec 是唯一真值** —— 【采纳候选】【强制加回】
@@ -4357,7 +4852,10 @@ class Handler(BaseHTTPRequestHandler):
         from tools.attr_stability.spec_io import spec_revision, validate_attr_spec
         validate_attr_spec(spec)
         revision = spec_revision(spec) if expected_revision is None else expected_revision
-        attrs = [a for a in spec["attributes"] if isinstance(a, dict)]
+        from tools.attr_stability.feature_groups import is_product_type, step16_attributes
+        if is_product_type(name):
+            raise ValueError("整品分类由步骤18归纳，请勿在步骤16添加产品类型")
+        attrs = spec["attributes"] = step16_attributes(spec["attributes"])
         from tools.attr_stability.feature_groups import iter_attribute_refs
         for a in attrs + iter_attribute_refs(attrs):
             if str(a.get("name") or "").strip() == name:
@@ -4367,7 +4865,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._commit_attr_spec(file_q, spec, revision)
                 return False, [str(x.get("name")).strip() for x in attrs]
         attrs.append({"name": name, "hint": hint, "source": "manual",
-                      "runs": 1, "modified": True})
+                      "runs": 1, "modified": True, **({"dim": dim} if dim else {})})
         spec["attributes"] = attrs
         spec["status"] = ATTR_SPEC_PENDING
         self._commit_attr_spec(file_q, spec, revision)
@@ -4378,7 +4876,13 @@ class Handler(BaseHTTPRequestHandler):
         cat, path = self._attr_spec_resolve(q.get("file", [None])[0])
         from tools.attr_stability.spec_io import load_attr_spec, spec_revision
         spec = load_attr_spec(path, allow_empty=True) if path.exists() else None
-        attrs_raw = spec.get("attributes") if spec else None
+        from tools.attr_stability.feature_groups import step16_attributes
+        original = spec["attributes"] if spec else []
+        attrs_raw = step16_attributes(original)
+        # 读旧规格只做投影；人工确认时才用原版本写回，避免旧分类字段流入步骤17。
+        needs_review = ([a["name"] for a in attrs_raw] != [a["name"] for a in original]
+                        or any(a.get("group_members") and a.get("hint") != b.get("hint")
+                               for a, b in zip(attrs_raw, original)))
         attrs: list[dict] = []
         if isinstance(attrs_raw, list):
             for a in attrs_raw:
@@ -4387,21 +4891,23 @@ class Handler(BaseHTTPRequestHandler):
                 attrs.append({
                     "name": str(a.get("name") or "").strip(),
                     "hint": str(a.get("hint") or "").strip(),
+                    "dim": str(a.get("dim") or "").strip(),
                     "source": str(a.get("source") or "").strip(),
                     "modified": bool(a.get("modified")),
                     "runs": a.get("runs"),
                     "is_new": bool(a.get("is_new")),
-                    "innovative": False,
+                    "innovative": bool(a.get("innovative")),
+                    "combined": isinstance(a.get("group_members"), list),
+                    "group_members": [
+                        {k: c.get(k) for k in ("name", "hint", "dim", "is_new")}
+                        for c in (a.get("group_members") or []) if isinstance(c, dict)
+                    ],
                     # ★ 2026-10-26: 疑似幻觉（高价段文案提及率 0%）——只标记，不自动删
                     "疑似幻觉": bool(a.get("疑似幻觉")),
                     "疑似幻觉原因": str(a.get("疑似幻觉原因") or ""),
+                    "aliases": list(a.get("aliases") or []),
+                    "hint_schema": a.get("hint_schema") if isinstance(a.get("hint_schema"), dict) else None,
                 })
-                if isinstance(a.get("group_members"), list):
-                    attrs[-1]["group_members"] = [{"name": c.get("name", ""), "hint": c.get("hint", ""),
-                                                     "is_new": c.get("is_new") is True,
-                                                     "innovative": False}
-                                                    for c in a["group_members"] if isinstance(c, dict)]
-                    attrs[-1]["group_reason"] = str(a.get("group_reason") or "")
         # ★ 属性 → 出现过的价格段(供前端按「维度 + 价格段」二次分组), 无清单则不返回
         bands_map: dict[str, list] = {}
         band_order: list[str] = []
@@ -4445,15 +4951,115 @@ class Handler(BaseHTTPRequestHandler):
                                 break
             except Exception:  # noqa: BLE001
                 pass
+        from tools.brand_monthly_split.attributes import DIMS, LABELS
         for a in attrs:
             a["bands"] = bands_map.get(a["name"], [])
+        # ★ 2026-12-21 P1: 透传步骤16新产物（hint_schema验收摘要 / 跨属性约束建议 / 维度分组建议）
+        import json as _json_s16
+        s16_dir = path.parent / "16_产品属性标注"
+        acceptance_summary = None
+        acc_path = s16_dir / "hint_schema验收报告.json"
+        if acc_path.is_file():
+            try:
+                acc_obj = _json_s16.loads(acc_path.read_text(encoding="utf-8-sig"))
+                if isinstance(acc_obj, dict) and isinstance(acc_obj.get("summary"), dict):
+                    acceptance_summary = acc_obj["summary"]
+            except (OSError, ValueError):
+                pass
+        xc_summary = None
+        xc_path = s16_dir / "跨属性约束建议.json"
+        if xc_path.is_file():
+            try:
+                xc_obj = _json_s16.loads(xc_path.read_text(encoding="utf-8-sig"))
+                cands = xc_obj.get("候选") if isinstance(xc_obj, dict) and isinstance(xc_obj.get("候选"), list) else []
+                xc_ok = sum(
+                    1 for c in cands
+                    if isinstance(c, dict) and "OK(" in str(c.get("校验") or "") and "未覆盖" not in str(c.get("校验") or "")
+                )
+                xc_suspect = sum(1 for c in cands if isinstance(c, dict) and "疑似误报" in str(c.get("校验") or ""))
+                xc_insuff = sum(1 for c in cands if isinstance(c, dict) and "证据不足" in str(c.get("校验") or ""))
+                xc_pending = sum(
+                    1 for c in cands
+                    if isinstance(c, dict) and str(c.get("校验") or "").startswith("未过检") and c.get("静态自洽") is True
+                )
+                xc_summary = {
+                    "total": len(cands),
+                    "ok": xc_ok,
+                    "suspect": xc_suspect,
+                    "insufficient": xc_insuff,
+                    "pending_verify": xc_pending,
+                    "static_ok": xc_pending,
+                    "items": [
+                        {
+                            "说明": c.get("说明") or "",
+                            "左": (c.get("左") or {}).get("属性") if isinstance(c.get("左"), dict) else "",
+                            "右": (c.get("右") or {}).get("属性") if isinstance(c.get("右"), dict) else "",
+                            "校验": c.get("校验") or "",
+                            "静态自洽": c.get("静态自洽"),
+                            "已写入规则": c.get("已写入规则"),
+                            "步骤17适用行数": c.get("步骤17适用行数"),
+                            "步骤17违反行数": c.get("步骤17违反行数"),
+                        }
+                        for c in cands if isinstance(c, dict)
+                    ],
+                }
+            except (OSError, ValueError):
+                pass
+        dim_groups: list[dict] = []
+        dg_path = s16_dir / "维度分组建议.json"
+        if dg_path.is_file():
+            try:
+                dg_obj = _json_s16.loads(dg_path.read_text(encoding="utf-8-sig"))
+                cur_names = {a["name"] for a in attrs}
+                raw_groups = dg_obj.get("分组") if isinstance(dg_obj, dict) and isinstance(dg_obj.get("分组"), list) else []
+                for g in raw_groups:
+                    if not isinstance(g, dict):
+                        continue
+                    members = [str(m) for m in (g.get("成员") or []) if str(m) in cur_names]
+                    if len(members) >= 2:
+                        dim_groups.append({**g, "成员": members})
+            except (OSError, ValueError):
+                pass
+        hp_candidates: list[dict] = []
+        hp_path = s16_dir / "高价差异化候选.json"
+        if hp_path.is_file():
+            try:
+                from tools.attr_stability.v2_pipeline import normalize_hp_candidate
+                hp_obj = _json_s16.loads(hp_path.read_text(encoding="utf-8-sig"))
+                cur_names_hp = {a["name"] for a in attrs}
+                cur_aliases_hp = {
+                    str(al).strip()
+                    for a in attrs
+                    for al in (a.get("aliases") or [])
+                    if str(al).strip()
+                }
+                raw_hp = hp_obj.get("candidates") if isinstance(hp_obj, dict) and isinstance(hp_obj.get("candidates"), list) else []
+                for c in raw_hp:
+                    if not isinstance(c, dict):
+                        continue
+                    cnm = str(c.get("name") or "").strip()
+                    if not cnm or cnm in cur_names_hp or cnm in cur_aliases_hp:
+                        continue
+                    hp_candidates.append(normalize_hp_candidate(c))
+                hp_candidates.sort(
+                    key=lambda x: (
+                        0 if x.get("evidence") else (1 if x.get("source_type") == "lossy_bool_merge" else 2),
+                        -int(x.get("high_parent_count") or 0),
+                        -int(x.get("runs") or 0),
+                        str(x.get("name") or ""),
+                    )
+                )
+            except (OSError, ValueError):
+                pass
         return {
             "ok": True,
             "cat": cat,
             "exists": bool(spec),
-            "status": str(spec.get("status") or "") if spec else "",
+            "status": ATTR_SPEC_PENDING if needs_review else str((spec or {}).get("status") or ""),
             "revision": spec_revision(spec),
             "attributes": attrs,
+            "dimensions": DIMS,
+            "dimension_labels": LABELS,
             "band_order": band_order,
             # ★ 2026-10-25: 覆盖率矩阵 = **文案提及率**（不是功能差异化，见步骤16 注释）
             "coverage": coverage,
@@ -4476,12 +5082,16 @@ class Handler(BaseHTTPRequestHandler):
             "stab_min_rate": self._stab_min_rate_info(q.get("file", [None])[0]),
             # ★ 2026-11-12: 属性「合并 / 删除」审查清单（步骤16 运行时生成）
             "review": self._merge_review(path),
+            "acceptance_report": acceptance_summary,
+            "cross_checks_suggestions": xc_summary,
+            "dimension_groups": dim_groups,
+            "high_price_candidates": hp_candidates,
             "step16_run_mode": self._step16_run_mode(q.get("file", [None])[0]),
         }
 
     def _step16_run_mode(self, file_q: str | None) -> str:
-        from steps.step16_attribute_annotation import normalize_step16_run_mode
-        return normalize_step16_run_mode(self._cat_cfg_values(file_q).get("STEP16_RUN_MODE"))
+        from steps.step16_attribute_annotation import step16_mode_for_period
+        return step16_mode_for_period(self._cat_cfg_values(file_q))
 
     @staticmethod
     def _merge_review(spec_path: Path) -> dict:
@@ -4544,6 +5154,7 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             out.append({"name": nm,
                         "runs": it.get("出现次数"),
+                        "dim": str(it.get("dim") or it.get("维度") or "").strip(),
                         "hint": str(it.get("说明") or "")[:180]})
         return out
 
@@ -4576,12 +5187,13 @@ class Handler(BaseHTTPRequestHandler):
         keys: list[str] = []
         if action == "adopt":
             # ★ 方案 C：落点是 **spec**（不再写 `ATTR_KEYS` —— 那个键已移除、没人读了）
-            hint = ""
+            hint = dim = ""
             for c in self._candidates_list(cfg_file):
                 if c.get("name") == name:
                     hint = str(c.get("hint") or "")
+                    dim = c.get("dim", "")
                     break
-            _added, keys = self._spec_add_attribute(cfg_file, name, hint, body.get("expected_revision"))
+            _added, keys = self._spec_add_attribute(cfg_file, name, hint, body.get("expected_revision"), dim=dim)
             if name in exc:
                 exc = [x for x in exc if x != name]
                 note = "已同时移出「不要清单」（它是唯一的删除通道，两边不能同时有）"
@@ -4778,14 +5390,19 @@ class Handler(BaseHTTPRequestHandler):
         previous_spec = load_attr_spec(path, allow_empty=True) if path.exists() else None
         if previous_spec is not None and not isinstance(body.get("expected_revision"), str):
             raise ValueError("保存已有属性集必须携带版本，请刷新页面后再保存")
-        prev_by_name: dict[str, dict] = {}
-        prev_top_names: list[str] = []
-        if previous_spec is not None:
-            prev_by_name = {a["name"]: a for a in previous_spec["attributes"]}
-            prev_top_names = list(prev_by_name)
-            from tools.attr_stability.feature_groups import iter_attribute_refs
-            for child in iter_attribute_refs(previous_spec["attributes"]):
-                prev_by_name.setdefault(child["name"], child)
+        from tools.attr_stability.feature_groups import is_product_type, step16_attributes
+        prev_attrs = step16_attributes((previous_spec or {}).get("attributes"))
+        prev_by_name = {a["name"]: a for a in prev_attrs}
+        from tools.attr_stability.feature_groups import iter_attribute_refs
+        for child in iter_attribute_refs(prev_attrs):
+            prev_by_name.setdefault(child["name"], child)
+        prev_top_names = [a["name"] for a in prev_attrs]
+
+        def update_dimension(entry, submitted):
+            dim = str(submitted.get("dim") or "").strip()
+            if dim and dim != entry.get("dim"):
+                entry.update(dim=dim, modified=True)
+
         attrs: list[dict] = []
         seen: set[str] = set()
         for it in raw:
@@ -4794,6 +5411,8 @@ class Handler(BaseHTTPRequestHandler):
             name = str(it.get("name") or "").strip()
             if not name:
                 raise ValueError("属性名不能为空")
+            if is_product_type(name):
+                raise ValueError("整品分类由步骤18归纳，请勿在步骤16添加产品类型")
             if name in seen:
                 raise ValueError(f"属性名重复: {name}")
             seen.add(name)
@@ -4807,20 +5426,23 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(prev.get("group_members"), list):
                     supplied = it.get("group_members")
                     old_children = prev["group_members"]
-                    if (not isinstance(supplied, list) or len(supplied) != len(old_children)
-                            or any(not isinstance(c, dict) for c in supplied)
-                            or [c.get("name") for c in supplied] != [c.get("name") for c in old_children]):
-                        raise ValueError(f"功能组 {name} 的子属性已变化，请刷新后再保存")
-                    children = []
-                    for old_child, new_child in zip(old_children, supplied):
-                        child = dict(old_child)
-                        child_hint = str(new_child.get("hint") or "").strip()
-                        if child_hint != str(old_child.get("hint") or "").strip():
-                            child["hint"] = child_hint
-                            child["modified"] = True
-                            child.pop("hint_short", None)
-                        children.append(child)
-                    entry["group_members"] = children
+                    if supplied is not None:
+                        if (not isinstance(supplied, list) or
+                                any(not isinstance(c, dict) for c in supplied) or
+                                [c.get("name") for c in supplied] != [c.get("name") for c in old_children]):
+                            raise ValueError(f"属性 {name} 的子项已变化，请刷新后保存")
+                        children = []
+                        for old_child, new_child in zip(old_children, supplied):
+                            child = dict(old_child)
+                            hint_value = str(new_child.get("hint") or "").strip()
+                            if hint_value != str(old_child.get("hint") or "").strip():
+                                child.update(hint=hint_value, modified=True)
+                                child.pop("hint_short", None)
+                            update_dimension(child, new_child)
+                            children.append(child)
+                        entry["group_members"] = children
+                elif it.get("group_members"):
+                    raise ValueError("无法直接添加合并属性的子项")
                 entry.update({
                     "name": name,
                     "hint": hint,
@@ -4832,15 +5454,51 @@ class Handler(BaseHTTPRequestHandler):
                 entry.pop("hint_short", None)
                 if hint_short:
                     entry["hint_short"] = hint_short
-                attrs.append(entry)
             else:
-                attrs.append({"name": name, "hint": hint, "source": "manual",
-                              "runs": 1, "modified": True})
+                # 新增属性若与现有属性的同义别名冲突，直接阻止重复建列
+                for _pn, _pa in prev_by_name.items():
+                    if _pn != name and name in {str(al).strip() for al in (_pa.get("aliases") or []) if str(al).strip()}:
+                        raise ValueError(f"属性「{name}」已是现有属性「{_pn}」的同义别名，请勿重复建列")
+                entry = {"name": name, "hint": hint, "source": "manual", "runs": 1, "modified": True}
+            update_dimension(entry, it)
+            # ★ 2026-12-21 P2/P3: 编辑 hint 或新增属性时同步重建 hint_schema 与 hint_short，失败阻断保存
+            hint_changed = (prev is None) or (str(prev.get("hint") or "").strip() != hint)
+            if hint_changed or not isinstance(entry.get("hint_schema"), dict):
+                from tools.attr_stability.hint_schema import build_hint_schema, render_hint_short, validate_hint_schema
+                try:
+                    hs = build_hint_schema(entry)
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(f"属性「{name}」的结构化定义构造失败: {exc}") from exc
+                if entry.get("modified") or entry.get("source") == "manual":
+                    hs.setdefault("provenance", {})["source"] = "manual"
+                hs_errs = validate_hint_schema(hs)
+                if hs_errs:
+                    raise ValueError(f"属性「{name}」的结构化定义无效: {'; '.join(hs_errs)}")
+                entry["hint_schema"] = hs
+                rs = render_hint_short(entry)
+                if rs:
+                    entry["hint_short"] = rs
+            attrs.append(entry)
         spec = dict(previous_spec or {})
-        spec.update({"cat": cat, "status": ATTR_SPEC_PENDING, "attributes": attrs})
+        spec.update({"cat": cat, "status": ATTR_SPEC_PENDING, "attributes": step16_attributes(attrs)})
         committed = self._commit_attr_spec(
             str(body.get("config_file") or "").strip() or None, spec,
             body.get("expected_revision", spec_revision(previous_spec)))
+        # ★ 2026-12-21 P4: 保存/增删属性后自动刷新 16_产品属性标注/hint_schema验收报告.json
+        try:
+            import json as _json_acc
+            from tools.attr_stability.hint_schema import build_acceptance_report
+            from tools.attr_stability.spec_io import write_json_atomic
+            _rules_obj = None
+            _rp = committed.get("rules_path")
+            if _rp and Path(_rp).is_file():
+                _rules_obj = _json_acc.loads(Path(_rp).read_text(encoding="utf-8-sig"))
+            _acc_report = build_acceptance_report(committed["spec"], rules=_rules_obj)
+            _acc_dir = path.parent / "16_产品属性标注"
+            _acc_dir.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(_acc_dir / "hint_schema验收报告.json", _acc_report)
+        except (OSError, ValueError):
+            pass
         # ★★ **Web 删除 = 自动加入「不要清单」**（2026-10-09 用户口径）
         #   为什么必须自动（2026-10-09 用户口径）：人工删掉的属性只管一轮的话，
         #   下一轮步骤16 会按数据重新抽出来（实测 `厚度` 被删后又回来）。
@@ -4873,6 +5531,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("确认属性集必须携带版本，请刷新页面后再确认")
         from tools.attr_stability.spec_io import spec_revision
         previous_revision = spec_revision(spec)
+        from tools.attr_stability.feature_groups import step16_attributes
+        spec["attributes"] = step16_attributes(spec["attributes"])
+        if not spec["attributes"]:
+            raise ValueError("剔除整品分类后没有可确认属性，请重新提取或补充属性")
         spec["status"] = ATTR_SPEC_CONFIRMED
         committed = self._commit_attr_spec(str(body.get("config_file") or "").strip() or None, spec,
                                            body.get("expected_revision", previous_revision))
@@ -4906,7 +5568,7 @@ class Handler(BaseHTTPRequestHandler):
         return Workspace(root, spec_path=spec, rules_path=self._std_rules_path(cat, data_root))
 
     def _api_std_workspace(self, query):
-        from webui.step18_api import latest_job
+        from webui.step18_api import latest_job, load_std_plan
         file = (query.get("file") or [None])[0]
         workspace = self._std_workspace(file)
         try:
@@ -4914,16 +5576,28 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             # A missing upstream is an empty panel, not an endless load error.
             if not workspace.pointer.exists():
-                return {"ok": True, "ready": False, "error": str(exc), "attributes": [], "history": []}
+                return {"ok": True, "ready": False, "error": str(exc), "attributes": [], "history": [], "std_plan": None}
             raise
         include_job = (query.get("include_job") or ["1"])[0] != "0"
-        return {**result, "ready": True,
+        return {**result, "ready": True, "std_plan": load_std_plan(workspace),
                 **({"job": latest_job(workspace)} if include_job else {})}
 
     def _api_std_workspace_job(self, query):
         from webui.step18_api import job_status
         workspace = self._std_workspace((query.get("file") or [None])[0])
         return job_status(workspace, (query.get("id") or [""])[0])
+
+    def _api_std_workspace_grid(self, query):
+        from webui.step18_api import get_grid_payload
+        file = (query.get("file") or [None])[0]
+        workspace = self._std_workspace(file)
+        try:
+            cfg = load_yaml_file(safe_config_path(file or "config.yaml"))
+            return get_grid_payload(workspace, config_values=cfg)
+        except ValueError as exc:
+            if not workspace.pointer.exists():
+                return {"ok": True, "ready": False, "error": str(exc), "columns": [], "rows": [], "suggestions": {}, "chat": {"session_id": "", "messages": []}}
+            raise
 
     def _api_std_workspace_action(self, action, body):
         from webui.step18_api import start_preview
@@ -4937,6 +5611,12 @@ class Handler(BaseHTTPRequestHandler):
         if action == "cancel-job":
             from webui.step18_api import cancel_job
             return cancel_job(workspace, body.get("job_id"))
+        if action == "dsh-chat-reset":
+            from webui.step18_dsh_chat import reset_dsh_chat
+            return reset_dsh_chat(workspace)
+        if action == "dsh-chat-discard":
+            from webui.step18_dsh_chat import discard_dsh_pending
+            return discard_dsh_pending(workspace)
         lock_alive, _, lock_unknown = _lock_live_started(workspace.cat, str(workspace.root.parent))
         if RUNNER.active_for(workspace.cat) or lock_alive or lock_unknown:
             raise UserFacingError("当前类目流水线正在运行，请结束后再操作步骤18")
@@ -4950,6 +5630,27 @@ class Handler(BaseHTTPRequestHandler):
         if action == "audit":
             from webui.step18_api import start_audit
             return start_audit(workspace, body, load_yaml_file(safe_config_path(file)))
+        if action == "redefine-product-type":
+            from webui.step18_api import start_redefine_product_type
+            return start_redefine_product_type(workspace, body, load_yaml_file(safe_config_path(file)))
+        if action == "std-plan":
+            from webui.step18_api import start_std_plan
+            return start_std_plan(workspace, body, load_yaml_file(safe_config_path(file)))
+        if action == "apply-std-plan":
+            from webui.step18_api import start_apply_std_plan
+            return start_apply_std_plan(workspace, body, load_yaml_file(safe_config_path(file)))
+        if action == "dsh-chat":
+            from webui.step18_api import start_dsh_chat
+            return start_dsh_chat(workspace, body, load_yaml_file(safe_config_path(file)))
+        if action == "cell-edit":
+            from webui.step18_dsh_chat import apply_cell_edit
+            return apply_cell_edit(
+                workspace,
+                body.get("row_id"),
+                body.get("attribute"),
+                body.get("value"),
+                expected,
+            )
         if action == "row-info":
             current = workspace.open()
             workspace._fresh(current, expected)
@@ -6374,29 +7075,33 @@ class Handler(BaseHTTPRequestHandler):
                 "truncated": False}
 
     def _api_config_get(self, file: str) -> dict:
+        from core.category_config import readonly_category_keys
         path = safe_config_path(file)
         vals = load_yaml_file(path)
         # ★ 2026-11-12: 类目白名单 —— 非 admin 不能读未授权类目的配置（含密钥）
         self._require_cat(str(vals.get("CAT", "") or "").strip())
         scalars = {}
         for k, v in vals.items():
+            if k in RETIRED_CONFIG_KEYS:
+                continue
             if v is None or isinstance(v, (str, bool, int, float)):
                 scalars[k] = v
+        raw = path.read_text(encoding="utf-8-sig", errors="replace")
         return {
             "ok": True,
             "file": file,
             "abs_path": str(path),
             "mtime": datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
             "values": scalars,
+            "readonly_keys": readonly_category_keys(vals, str((getattr(self, "_user", None) or {}).get("role") or "")),
             # 列表型键单独返回(前端专用编辑器); 键缺失为 null
             "lists": {"SS_ACCOUNTS": parse_ss_accounts(vals.get("SS_ACCOUNTS"))},
-            "raw": path.read_text(encoding="utf-8-sig", errors="replace"),
+            "raw": "".join(_active_config_lines(raw.splitlines(keepends=True))),
         }
 
     # ---- 实现: 启动运行
     def _build_run_config(self, base_path: Path, overrides: dict) -> Path:
         """生成临时有效配置: 基础配置 + 本次覆盖(行级改写保留注释)。"""
-        RUN_DIR.mkdir(parents=True, exist_ok=True)
         text = base_path.read_text(encoding="utf-8-sig", errors="replace")
         lines = text.splitlines(keepends=True)
         plain = [ln.rstrip("\r\n") for ln in lines]
@@ -6409,6 +7114,8 @@ class Handler(BaseHTTPRequestHandler):
                 coerced[k] = coerce_by_existing(k, v, existing)
             else:
                 coerced[k] = v
+        self._require_config_field_changes(existing, coerced)
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
         new_lines = patch_yaml_lines(plain, coerced)
         # 快照命名只保留真源名(2026-09-08): 剥掉链式 run-<ts>- 前缀——源若为上一份
         # 快照时旧逻辑会拼出 run-新ts-run-旧ts-… 无限套娃(曾链 10 层到 259 字符;
@@ -6464,30 +7171,45 @@ class Handler(BaseHTTPRequestHandler):
         with _RUN_START_LOCK:
             return self._api_run_locked(body)
 
-    def _api_run_locked(self, body: dict) -> dict:
+    def _api_branch_run(self, body: dict) -> dict:
+        sid = _branch_step_number(body.get("step"))
+        with _RUN_START_LOCK:
+            return self._api_run_locked(body, branch_step=sid)
+
+    def _api_run_locked(self, body: dict, *, branch_step: str | None = None) -> dict:
         file = str(body.get("config_file") or "config.yaml")
         base = safe_config_path(file)
-        mode = str(body.get("mode") or "resume")  # resume | step | confirm-keywords
+        mode = "branch-step" if branch_step else str(body.get("mode") or "resume")
         if mode == "from":
             raise ValueError("已移除「从第 N 步开始」模式，请使用「全流程运行 / 断点续跑」或「仅运行步骤 N」")
+        if not branch_step and mode not in ("resume", "run", "step", "confirm_keywords"):
+            raise ValueError("运行模式无效")
+        if not branch_step and (mode == "step" or "step" in body):
+            step = _main_step_number(body.get("step"))
         overrides = body.get("overrides") or {}
         if not isinstance(overrides, dict):
             raise ValueError("overrides 必须是对象")
+        overrides = {k: v for k, v in overrides.items() if k not in RETIRED_CONFIG_KEYS}
 
         # A closed report dialog is not confirmation. Reject before starting a
         # process or allocating a browser; permit rerunning step 15 to repair a
         # missing/old report and permit earlier steps to run independently.
-        target_after = mode == "resume" or (mode == "step" and int(body.get("step", 0)) > 15)
+        target_after = mode in ("resume", "run", "branch-step") or (mode == "step" and step > 15)
         if target_after:
             from core.step15_review import pending as report_pending, rejected as report_rejected
-            gate_cfg = self._status_cfg(file)
+            # 分支必须绑定所选配置，不能使用看板读取时的「跟随其他运行」回退。
+            gate_cfg = load_yaml_file(base) if branch_step else self._status_cfg(file)
             gate_cat = str(gate_cfg.get("CAT") or "").strip()
             gate_root = str(gate_cfg.get("DATA_ROOT") or "data")
+            if branch_step and not gate_cat:
+                raise ValueError("配置缺少 CAT(类目名)")
             if gate_cat:
                 self._require_run(gate_cat)
                 _, parsed = _hist_status_snapshot(monitor_dir(gate_cat, gate_root))
                 status15 = str(parsed.get(15, {}).get("status") or "PENDING")
                 cat_root = cat_root_dir(gate_cat, gate_root)
+                if branch_step and status15 != "DONE":
+                    raise UserFacingError("请先完成步骤15并确认继续深挖，再运行品牌扩搜子任务")
                 if status15 == "DONE" and report_rejected(cat_root):
                     raise UserFacingError("步骤15已人工否决（不推荐进入该类目），已终止后续深挖步骤；如需继续深挖，请打开步骤15报告改选「继续深挖该类目」")
                 if status15 == "DONE" and report_pending(cat_root):
@@ -6543,14 +7265,20 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError(f"配置缺少 CAT(类目名): {file}")
         # ★ 2026-11-12: 类目白名单 —— 非 admin 不能启动未授权的类目
         self._require_run(str(eff["CAT"]))
+        if branch_step:
+            if eff["CAT"] != gate_cat or eff["DATA_ROOT"] != gate_root:
+                raise ValueError("扩搜子任务不能临时切换类目或数据目录")
+            if eff["DRY_RUN"]:
+                raise UserFacingError("当前为离线模拟模式，不能单独运行在线品牌扩搜")
         # 守门(多类目并行, 2026-09-15): **按类目**判重 —— 同一个类目只允许一条流水线,
         # 不同类目放行(这正是"同时跑多个类目"要的)。
         _cat_key = str(eff["CAT"] or "").strip()
         _data_root = str(eff.get("DATA_ROOT", "data") or "data")
         _effective_config = load_yaml_file(conf)
-        _others = run_start_guard(_cat_key, _data_root, effective_config=_effective_config)
+        _others = run_start_guard(_cat_key, _data_root, effective_config=_effective_config,
+                                  workbench_user=str((getattr(self, "_user", None) or {}).get("name") or ""))
         # 并行资源提示(不阻断): 卖家精灵浏览器按**资源**互斥(不同端口=真并行; 同端口=排队);
-        # 亚马逊抓取会同时占本机 IP(步骤0/1/10 并发时更易触发风控) —— 如实提示, 便于用户取舍。
+        # 亚马逊抓取会同时占本机 IP(步骤0/1/9/10/14/16 并发时更易触发风控) —— 如实提示, 便于用户取舍。
         # 2026-09-16: 这些提示**先攒起来**, 等 RUNNER.start() 建好本类目缓冲后**只写进本类目**
         # (原先直接 RING.push → mirror 广播进所有在跑类目的控制台, 造成"看 FR 却见到 UK 的消息")。
         _pre_notes: list[tuple[str, str]] = []
@@ -6560,7 +7288,7 @@ class Handler(BaseHTTPRequestHandler):
             _pre_notes.append(("◆ 并行运行: 已有 "
                                + ", ".join(str(r.get("cat") or r.get("label")) for r in _others)
                                + f" 在跑; 本类目将与之并行(卖家精灵浏览器按端口互斥; 亚马逊抓取共用本机 IP, "
-                                 f"步骤0/1/10 并发时风控概率更高)", "WARN"))
+                                 f"步骤0/1/9/10/14/16 并发时风控概率更高)", "WARN"))
         # 防呆(2026-09-13): 类目配置里的 CAT 必须等于其所在目录名, 否则运行会读写另一个类目目录
         # (并可能把本文件内容覆盖到那个类目的配置上)。检查的是**用户选中的文件** base。
         from core.category_config import check_cat_dir_consistency as _check_cat_dir
@@ -6576,16 +7304,16 @@ class Handler(BaseHTTPRequestHandler):
         # 因此配置/覆盖判定为离线时必须显式传 --dry-run, 否则会以真实模式运行。
         # 注意: --dry-run 属于子命令参数, 必须放在 run/step 之后。
         dry_flag = ["--dry-run"] if eff["DRY_RUN"] else []
-        if mode == "confirm_keywords":
+        if branch_step:
+            cmd = py + ["branch-step", branch_step, "--config", str(conf)]
+            label = f"单独运行品牌扩搜 {branch_step}"
+        elif mode == "confirm_keywords":
             revision = str(body.get("revision") or "")
             if not re.fullmatch(r"[0-9a-f]{64}", revision):
                 raise ValueError("关键词确认版本无效，请刷新后重试")
             cmd = py + ["confirm-keywords", "--revision", revision] + dry_flag + ["--config", str(conf)]
             label = "确认关键词并续跑"
         elif mode == "step":
-            step = int(body.get("step", 0))
-            if not 0 <= step < STEP_COUNT:
-                raise ValueError(f"单步执行步骤号必须在 0-{STEP_COUNT - 1}")
             cmd = py + ["step", str(step)] + dry_flag + ["--config", str(conf)]
             label = f"单步执行 步骤{step}"
         else:  # resume / run
@@ -6606,7 +7334,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             from core.category_config import category_config_path, sync_category_config
             if eff.get("CAT"):
-                if overrides:
+                if overrides or branch_step:
                     percat = category_config_path(eff["DATA_ROOT"], eff["CAT"])
                     _pre_notes.append(("◆ 本轮带临时覆盖(" + ", ".join(sorted(map(str, overrides)))
                                        + f"): 只作用于本次运行, **不写回**类目配置 {Path(percat).name}",
@@ -6626,6 +7354,7 @@ class Handler(BaseHTTPRequestHandler):
                             extra_env={"PIPELINE_CONFIG_SOURCE": str(percat),
                                        "PIPELINE_CATEGORY_NAME": str(eff["CAT"]),
                                        "PIPELINE_CATEGORY_OWNER": _category_owner,
+                                       "PIPELINE_RUN_ID": Path(conf).stem,
                                        "PIPELINE_WORKBENCH_ROLE": str((getattr(self, "_user", None) or {}).get("role") or ""),
                                        "PIPELINE_WORKBENCH_USER": str((getattr(self, "_user", None) or {}).get("name") or "")},
                             user=str((getattr(self, "_user", None) or {}).get("name") or ""))
@@ -6653,7 +7382,7 @@ class Handler(BaseHTTPRequestHandler):
         self._require_run(str(existing.get("CAT", "") or "").strip())
         coerced = {}
         for k, v in values.items():
-            if v is None:
+            if v is None or k in RETIRED_CONFIG_KEYS:
                 continue
             if isinstance(v, str):
                 coerced[k] = coerce_by_existing(k, v, existing)
@@ -6661,6 +7390,7 @@ class Handler(BaseHTTPRequestHandler):
                 coerced[k] = v
 
         # 校验列表键(目前仅 SS_ACCOUNTS)
+        self._require_config_field_changes(existing, coerced)
         accts = None
         if "SS_ACCOUNTS" in lists:
             accts = lists["SS_ACCOUNTS"]
@@ -6709,8 +7439,7 @@ class Handler(BaseHTTPRequestHandler):
             push_cat(str(coerced.get("CAT") or existing.get("CAT") or ""), f"✗ {bad_val}", level="WARN")
             raise UserFacingError(bad_val)
         lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-        if coerced:
-            lines = patch_yaml_lines(lines, coerced)
+        lines = patch_yaml_lines(lines, coerced)
         if accts is not None:
             lines = replace_yaml_block(lines, "SS_ACCOUNTS", render_ss_accounts(accts))
         new_text = "\n".join(lines) + "\n"
@@ -6730,33 +7459,22 @@ class Handler(BaseHTTPRequestHandler):
                 break
         mismatch = _check_cat_dir(path, new_cat, existing.get("DATA_ROOT") or "data")
         moved_to = None
+        target = None
+        old_cat = ""
         if mismatch and not body.get("allow_move"):
             raise ValueError(mismatch)
         if mismatch and body.get("allow_move"):
             found = _find_data_cat_dir(path, existing.get("DATA_ROOT") or "data")
             if found is None:
                 raise ValueError(mismatch)
-            root, _dir_name = found
+            root, old_cat = found
+            if RUNNER.active_for(old_cat) or _lock_live_started(old_cat, str(root))[0]:
+                raise UserFacingError("该任务正在运行，请先停止运行再修改 CAT。")
             target = _cat_cfg_path(root, new_cat)
             if target.is_file():
                 raise ValueError(
                     f"{_CAT_TOKEN} 目标配置已存在, 不能自动迁移: {target}。"
                     f" 请确认是否要覆盖, 或改为在 webui 里直接编辑该类目配置。")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            # 备份目录跟着类目走(目标无备份目录时才整体搬, 避免与已有历史混在一起)
-            src_bdir = path.parent / "config-backups"
-            dst_bdir = target.parent / "config-backups"
-            if src_bdir.is_dir() and not dst_bdir.exists():
-                try:
-                    shutil.move(str(src_bdir), str(dst_bdir))
-                except OSError as exc:  # noqa: BLE001
-                    push_cat(cfg_cat or new_cat, f"[配置迁移] 备份目录搬迁失败(已跳过): {exc}",
-                             level="WARN")
-            shutil.move(str(path), str(target))
-            path = target
-            moved_to = f"data/{target.parent.name}/config.yaml"
-            push_cat(cfg_cat or new_cat,
-                     f"[配置迁移] CAT={new_cat} 与目录不一致 -> 已把配置迁移到 {moved_to}")
 
         from core.config_backup import make_backup as _mk_backup
         _cfg_cat2 = cfg_cat or new_cat
@@ -6770,29 +7488,41 @@ class Handler(BaseHTTPRequestHandler):
             raise UserFacingError(guard)
         bak = _mk_backup(path, reason="webui 保存前自动备份",
                          log=lambda m: push_cat(_cfg_cat2, m), changed_to=new_text)
-        original_bytes = path.read_bytes()            # 兜底回滚用**字节级原样**(备份文件带说明头, 不适合直接回灌)
-        path.write_text(new_text, encoding="utf-8")
-        # ---- ② 写盘后再校验一次(兜底) + 失败自动回滚 ----------------------------------
-        # 回滚优先用内存里的原始字节(与保存前**逐字节一致** —— 备份文件头部有 5 行说明注释,
-        # 直接拷回来会让配置多出注释); 内存回滚失败才退而用备份文件。
+        original_path = path
+        original_bytes = path.read_bytes()
+        moved_backup = False
         try:
+            if target is not None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src_bdir = path.parent / "config-backups"
+                dst_bdir = target.parent / "config-backups"
+                if src_bdir.is_dir() and not dst_bdir.exists():
+                    shutil.move(str(src_bdir), str(dst_bdir))
+                    moved_backup = True
+                shutil.move(str(path), str(target))
+                path = target
+                moved_to = f"data/{target.parent.name}/config.yaml"
+            path.write_text(new_text, encoding="utf-8")
             load_yaml_file(path)
-        except Exception as exc:  # noqa: BLE001 — 兜底: 落盘/编码异常时不能让配置留在坏状态
-            rollback = ""
+            if moved_to:
+                from webui import auth
+                auth.rename_category(old_cat, new_cat,
+                                     actor=str((getattr(self, "_user", None) or {}).get("name") or ""))
+        except Exception as exc:
             try:
                 path.write_bytes(original_bytes)
-                rollback = ", 已回滚为保存前内容(逐字节一致)"
-            except OSError as wbe:  # noqa: BLE001
-                rollback = f", 内存回滚失败({wbe})"
-            if "已回滚" not in rollback and bak is not None and Path(bak).is_file():
-                try:
-                    shutil.copyfile(str(bak), str(path))
-                    rollback = f", 已回滚为保存前内容(来自备份 {Path(bak).name}, 会带上备份说明头)"
-                except OSError as rbe:  # noqa: BLE001
-                    rollback += f", 且备份回滚也失败({rbe}) —— 请手工恢复"
-            msg = f"保存后校验失败({exc}){rollback}"
+                if path != original_path:
+                    shutil.move(str(path), str(original_path))
+                if moved_backup:
+                    shutil.move(str(dst_bdir), str(src_bdir))
+            except OSError as rollback_error:
+                raise UserFacingError(f"配置保存失败({exc})，回滚失败({rollback_error})") from exc
+            msg = f"配置保存失败({exc})，已回滚为保存前内容和位置"
             push_cat(_cfg_cat2, f"✗ {msg}", level="WARN")
-            raise UserFacingError(msg)
+            raise UserFacingError(msg) from exc
+        if moved_to:
+            invalidate_config_cache()
+            push_cat(new_cat, f"[配置迁移] {old_cat} → {new_cat}，归属与共享权限已保留")
         bak_txt = f" (备份: {bak.name})" if bak else " (备份未生成: 见上方备份事件日志)"
         push_cat(_cfg_cat2, f"已保存配置 {moved_to or file} → 更新 {len(changed)} 项{bak_txt}")
         # 保存后自动按保留策略清理旧备份(2026-09)
@@ -6815,17 +7545,25 @@ class Handler(BaseHTTPRequestHandler):
 
 
     # ---- 实现: 维护命令(reset-step / archive), 前台等待
-    def _run_main_short(self, body: dict, sub: str, label: str, step: int | None = None) -> dict:
+    def _run_main_short(self, body: dict, sub: str, label: str, step: int | str | None = None) -> dict:
         file = str(body.get("config_file") or "config.yaml")
         base = safe_config_path(file)
         # 多类目并行(2026-09-15): 维护命令只跟**同一个类目**的运行互斥
         # (重置/归档 B 类目不该被正在跑的 A 类目挡住; 但同类目并发会互删产物, 必须拦)。
         try:
-            _cat = str(load_yaml_file(base).get("CAT", "") or "").strip()
+            cfg = load_yaml_file(base)
+            _cat = str(cfg.get("CAT", "") or "").strip()
         except Exception:  # noqa: BLE001
             _cat = ""
         # ★ 2026-11-12: 类目白名单 —— 重置/归档等维护命令同样受限于授权类目
         self._require_run(_cat)
+        if sub == "reset-branch":
+            if not _cat:
+                raise ValueError("配置缺少 CAT(类目名)")
+            root = str(cfg.get("DATA_ROOT") or "data")
+            alive, _, unknown = _lock_live_started(_cat, root)
+            if alive or unknown:
+                raise UserFacingError(f"类目「{_cat}」正在运行或无法核实空闲状态，不能重置扩搜分支")
         if _cat and RUNNER.active_for(_cat):
             raise UserFacingError(f"类目「{_cat}」正在运行, 不能同时执行维护命令: {label}")
         if not _cat and RUNNER.active:
@@ -6858,10 +7596,12 @@ class Handler(BaseHTTPRequestHandler):
                 "output": "\n".join(lines[-60:])}
 
     def _api_reset_step(self, body: dict) -> dict:
-        n = int(body.get("step", 0))
-        if not 0 <= n < STEP_COUNT:
-            raise ValueError(f"步骤号必须在 0-{STEP_COUNT - 1}")
-        return self._run_main_short(body, "reset-step", f"重置步骤{n}-19", step=n)
+        n = _main_step_number(body.get("step"))
+        return self._run_main_short(body, "reset-step", f"重置步骤{n}-{MONITOR_STEP}", step=n)
+
+    def _api_branch_reset(self, body: dict) -> dict:
+        sid = _branch_step_number(body.get("step"))
+        return self._run_main_short(body, "reset-branch", f"重置品牌扩搜 {sid}", step=sid)
 
     def _api_archive(self, body: dict) -> dict:
         return self._run_main_short(body, "archive", "手动完整快照")
@@ -6953,6 +7693,12 @@ def main():
 
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # 临时目录加固(2026-12-13): 看板进程自身导出 xlsx/临时文件同样防 Temp\N 被清理(见 core/tempdir.py)
+    try:
+        from core.tempdir import install_tempdir
+        install_tempdir()
+    except Exception as exc:
+        RING.push(f"临时目录加固失败(忽略): {exc}", level="WARN")
     # 启动时迁移项目根散落的历史备份到集中目录(幂等)
     try:
         mig = migrate_legacy_config_backups()

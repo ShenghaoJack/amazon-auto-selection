@@ -1729,7 +1729,7 @@
           },
           "step_numbers": {
             "items": {
-              "maximum": 20,
+              "maximum": 21,
               "minimum": 0,
               "type": "integer"
             },
@@ -2570,7 +2570,8 @@
       "legacy_steps": [
         16,
         17,
-        18
+        18,
+        19
       ],
       "milestone": "M3",
       "reviews": [
@@ -2582,7 +2583,7 @@
     {
       "node_id": "voc",
       "legacy_steps": [
-        19
+        20
       ],
       "milestone": "M3",
       "reviews": [],
@@ -2603,7 +2604,7 @@
     {
       "node_id": "quality",
       "legacy_steps": [
-        20
+        21
       ],
       "milestone": "M3",
       "reviews": [],

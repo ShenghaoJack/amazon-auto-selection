@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -39,7 +41,15 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    # Windows 上状态轮询的短暂读锁可能拒绝原子替换，最多等待 30ms。
+    for attempt in range(4):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 3:
+                raise
+            time.sleep(0.01)
 
 
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
@@ -123,6 +133,8 @@ def list_active_sessions(allowed_cats: set[str] | None = None) -> list[dict[str,
             "expires_at": expires,
             "remaining_sec": max(0, int(expires - now)) if expires > 0 else 0,
             "wecom_sent": bool(st.get("wecom_sent")),
+            "last_action_id": str(st.get("last_action_id") or ""),
+            "last_action_error": str(st.get("last_action_error") or ""),
         })
     out.sort(key=lambda x: x["created_at"])
     return out
@@ -157,7 +169,7 @@ def enqueue_action(session_id: str, action: dict[str, Any]) -> dict[str, Any]:
     if not st or st.get("status") != "waiting":
         raise ValueError("该远程验证会话已结束或不存在")
     atype = str((action or {}).get("type") or "").strip().lower()
-    clean: dict[str, Any] = {"type": atype, "at": time.time()}
+    clean: dict[str, Any] = {"type": atype, "at": time.time(), "action_id": uuid.uuid4().hex}
     if atype in ("click", "mousedown", "mousemove", "mouseup"):
         x = float(action.get("x"))
         y = float(action.get("y"))
@@ -195,7 +207,7 @@ def enqueue_action(session_id: str, action: dict[str, Any]) -> dict[str, Any]:
 
     adir = sdir / "actions"
     adir.mkdir(parents=True, exist_ok=True)
-    fname = f"{int(time.time() * 1000):013d}-{uuid.uuid4().hex[:8]}.json"
+    fname = f"{time.time_ns():020d}-{clean['action_id']}.json"
     _atomic_write_json(adir / fname, clean)
     return clean
 
@@ -267,7 +279,8 @@ def _capture_page_frame(page) -> tuple[bytes | None, dict[str, int], str]:
     except Exception:
         pass
     try:
-        raw = page.screenshot(type="jpeg", quality=70, full_page=False, timeout=8000)
+        # 截图和用户操作共用 Playwright 线程，不能让截图长时间占住交互。
+        raw = page.screenshot(type="jpeg", quality=55, scale="css", full_page=False, timeout=1000)
         return raw, vp, title
     except Exception:
         return None, vp, title
@@ -319,7 +332,25 @@ def wait_for_human_verification(
 
     now = time.time()
     expires_at = now + timeout
-    wecom_sent = _notify_wecom_human_verify(cfg, step_label=step_label, url=url, kind="initial")
+    # 通知只在后台串行发送，不阻塞截图、操作转发和验证结果落盘。
+    notifications: queue.SimpleQueue = queue.SimpleQueue()
+    initial_sent = threading.Event()
+    notify_enabled = bool(cfg is not None and cfg.get("WECOM_WEBHOOK", ""))
+
+    def _notify_worker() -> None:
+        while True:
+            item = notifications.get()
+            if item is None:
+                return
+            kind, remaining = item
+            if kind != "initial" and not initial_sent.is_set():
+                continue
+            sent = _notify_wecom_human_verify(
+                cfg, step_label=step_label, url=url, kind=kind, remaining_sec=remaining,
+            )
+            if kind == "initial" and sent:
+                initial_sent.set()
+
     last_remind_at = time.monotonic()
     final_reminded = False
 
@@ -334,7 +365,7 @@ def wait_for_human_verification(
 
     _emit(
         f"[{step_label}] 遇到亚马逊人机验证，已开启 WebUI 远程交互验证(会话={sid}, "
-        f"企业微信提醒={'已发送' if wecom_sent else '未配置/跳过'})，等待人工点击确认(最多 {timeout}s)..."
+        f"企业微信提醒={'后台发送中' if notify_enabled else '未配置/跳过'})，等待人工点击确认(最多 {timeout}s)..."
     )
 
     frame_seq = 0
@@ -352,8 +383,15 @@ def wait_for_human_verification(
         "created_at": now,
         "updated_at": now,
         "expires_at": expires_at,
-        "wecom_sent": wecom_sent,
+        "wecom_sent": False,
+        "last_action_id": "",
+        "last_action_error": "",
     }
+
+    def _save_state() -> None:
+        state["wecom_sent"] = initial_sent.is_set()
+        state["updated_at"] = time.time()
+        _atomic_write_json(sdir / "state.json", state)
 
     def _refresh_frame(force: bool = False) -> None:
         nonlocal frame_seq, last_frame_at
@@ -364,7 +402,7 @@ def wait_for_human_verification(
         if raw:
             _atomic_write_bytes(sdir / "frame.jpg", raw)
             frame_seq += 1
-        state["viewport"] = vp
+            state["viewport"] = vp
         if title:
             state["title"] = title
         try:
@@ -374,14 +412,17 @@ def wait_for_human_verification(
         except Exception:
             pass
         state["frame_seq"] = frame_seq
-        state["updated_at"] = time.time()
-        _atomic_write_json(sdir / "state.json", state)
-        last_frame_at = t
+        _save_state()
+        last_frame_at = time.monotonic()
 
-    _refresh_frame(force=True)
+    _save_state()
+    if notify_enabled:
+        notifications.put(("initial", None))
+        threading.Thread(target=_notify_worker, name=f"{sid}-notify", daemon=True).start()
     deadline = time.monotonic() + timeout
     final_status = "timeout"
     try:
+        _refresh_frame(force=True)
         while time.monotonic() < deadline:
             touch = getattr(browser, "touch_watchdog", None)
             if callable(touch):
@@ -397,72 +438,45 @@ def wait_for_human_verification(
                     state["message"] = "用户已中止本次验证等待"
                     _emit(f"[{step_label}] 远程验证已被用户中止(会话={sid})")
                     return False
-                elif atype == "click":
-                    try:
+                action_error = ""
+                try:
+                    if atype == "click":
                         page.mouse.click(float(act["x"]), float(act["y"]))
-                        acted = True
-                    except Exception:
-                        pass
-                elif atype == "mousedown":
-                    try:
+                    elif atype == "mousedown":
                         page.mouse.move(float(act["x"]), float(act["y"]))
                         page.mouse.down()
-                        acted = True
-                    except Exception:
-                        pass
-                elif atype == "mousemove":
-                    try:
+                    elif atype == "mousemove":
                         page.mouse.move(float(act["x"]), float(act["y"]), steps=2)
-                        acted = True
-                    except Exception:
-                        pass
-                elif atype == "mouseup":
-                    try:
+                    elif atype == "mouseup":
                         page.mouse.move(float(act["x"]), float(act["y"]))
                         page.mouse.up()
-                        acted = True
-                    except Exception:
-                        pass
-                elif atype == "drag":
-                    try:
+                    elif atype == "drag":
                         pts = act.get("points") or []
                         if len(pts) >= 2:
                             page.mouse.move(float(pts[0]["x"]), float(pts[0]["y"]))
                             page.mouse.down()
-                            for pt in pts[1:]:
-                                page.mouse.move(float(pt["x"]), float(pt["y"]), steps=3)
-                                time.sleep(0.015)
-                            page.mouse.up()
-                            acted = True
-                    except Exception:
-                        try:
-                            page.mouse.up()
-                        except Exception:
-                            pass
-                elif atype == "type":
-                    try:
+                            try:
+                                for pt in pts[1:]:
+                                    page.mouse.move(float(pt["x"]), float(pt["y"]), steps=3)
+                                    time.sleep(0.015)
+                            finally:
+                                page.mouse.up()
+                    elif atype == "type":
                         page.keyboard.type(str(act["text"]), delay=35)
-                        acted = True
-                    except Exception:
-                        pass
-                elif atype == "key":
-                    try:
+                    elif atype == "key":
                         page.keyboard.press(str(act["key"]))
-                        acted = True
-                    except Exception:
-                        pass
-                elif atype == "reload":
-                    try:
-                        page.reload(wait_until="domcontentloaded", timeout=30000)
-                        acted = True
-                    except Exception:
-                        pass
-                elif atype == "confirm":
-                    confirm_clicked = True
+                    elif atype == "reload":
+                        page.reload(wait_until="commit", timeout=5000)
+                    elif atype == "confirm":
+                        confirm_clicked = True
                     acted = True
-
-            if acted:
-                time.sleep(0.35)
+                except Exception as exc:
+                    action_error = str(exc)[:200]
+                    _emit(f"[{step_label}] 远程操作 {atype} 执行失败: {action_error}")
+                state["last_action_id"] = str(act.get("action_id") or "")
+                state["last_action_error"] = action_error
+                # 操作回执先发布，不能等后面的截图或页面检测完成才反馈。
+                _save_state()
 
             resolved = False
             try:
@@ -474,20 +488,18 @@ def wait_for_human_verification(
                 final_status = "verified"
                 state["message"] = "验证已通过，流程正在自动恢复"
                 _emit(f"[{step_label}] 远程人机验证已通过，流程自动继续(会话={sid})")
-                if wecom_sent:
-                    _notify_wecom_human_verify(cfg, step_label=step_label, url=url, kind="resolved")
                 return True
 
             if confirm_clicked:
-                state["message"] = "系统检测页面仍在验证页，请确认画面已跳转后再点「我已完成验证」"
+                state["message"] = "尚未检测到目标页面恢复，系统会继续自动复检；无需反复点击"
 
             # 企业微信周期提醒：每隔 1 分钟提醒一次；最后剩 20 秒发最后一次紧急提醒
-            if wecom_sent:
+            if initial_sent.is_set():
                 now_mono = time.monotonic()
                 rem_sec = deadline - now_mono
                 if not final_reminded and timeout > final_remind_sec and 0 < rem_sec <= final_remind_sec:
                     final_reminded = True
-                    _notify_wecom_human_verify(cfg, step_label=step_label, url=url, kind="final")
+                    notifications.put(("final", None))
                 elif (
                     not final_reminded
                     and remind_interval > 0
@@ -495,12 +507,10 @@ def wait_for_human_verification(
                     and (now_mono - last_remind_at) >= remind_interval
                 ):
                     last_remind_at = now_mono
-                    _notify_wecom_human_verify(
-                        cfg, step_label=step_label, url=url, kind="remind", remaining_sec=int(rem_sec),
-                    )
+                    notifications.put(("remind", int(rem_sec)))
 
             _refresh_frame(force=acted)
-            time.sleep(min(0.4, max(0.05, poll_interval)))
+            time.sleep(min(0.1, max(0.05, poll_interval)))
 
         final_status = "timeout"
         state["message"] = f"等待超过 {timeout} 秒未完成验证，已保留断点"
@@ -508,8 +518,10 @@ def wait_for_human_verification(
         return False
     finally:
         state["status"] = final_status
-        state["updated_at"] = time.time()
         try:
-            _atomic_write_json(sdir / "state.json", state)
-        except Exception:
-            pass
+            _save_state()
+        finally:
+            if notify_enabled:
+                if final_status == "verified":
+                    notifications.put(("resolved", None))
+                notifications.put(None)

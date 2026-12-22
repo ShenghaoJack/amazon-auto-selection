@@ -45,8 +45,9 @@ def check_rolling_retry(directory, ident):
             raise EmptyExportPause('最近30天的未完成导出已跨日，无法保证重导周期与原任务相同', hint='请核对原任务和周期')
 
 
-def workbook_state(path):
-    """Return nonempty/empty/invalid; ignore Notes and require an ASIN column."""
+def workbook_state(path, *, expected_asins=None):
+    """With an expected group, check every product row and report foreign ASINs."""
+    expected = None if expected_asins is None else {str(a).strip().upper() for a in expected_asins}
     try:
         wb = load_workbook(path, read_only=True, data_only=True)
         try:
@@ -61,15 +62,27 @@ def workbook_state(path):
             columns = [i for i, cell in enumerate(header) if str(cell or '').strip().casefold() in ('asin', '父asin', 'parent asin', 'parent_asin')]
             if not columns:
                 return 'invalid'
+            if expected is not None:
+                product_columns = [i for i in columns if str(header[i]).strip().casefold() == "asin"]
+                columns = product_columns or columns
+            found = False
             malformed_row = False
             for row in rows:
                 ids = [str(row[i]).strip().upper() for i in columns if i < len(row) and row[i] is not None]
-                if any(re.fullmatch(r'[A-Z0-9]{10}', value) for value in ids):
-                    return 'nonempty'
+                asin_ids = [value for value in ids if re.fullmatch(r'[A-Z0-9]{10}', value)]
+                if asin_ids:
+                    if expected is None:
+                        return 'nonempty'
+                    if any(value not in expected for value in asin_ids):
+                        return 'mismatch'
+                    found = True
+                    continue
                 values = [str(cell).strip() for cell in row if cell is not None and str(cell).strip()]
                 if values and not (len(values) == 1 and ('导出时会自动' in values[0] or 'export automatically' in values[0].casefold())):
                     malformed_row = True
-            return 'invalid' if malformed_row else 'empty'
+            if malformed_row:
+                return 'invalid'
+            return 'nonempty' if found else 'empty'
         finally:
             wb.close()
     except Exception:

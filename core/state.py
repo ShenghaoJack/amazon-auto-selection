@@ -13,7 +13,8 @@ import os
 from datetime import datetime
 
 from .io_utils import atomic_write_text
-from steps.ids import PIPELINE_STEP_NUMBERS, require_step
+from steps.ids import (INNOVATION_STEP, MONITOR_STEP, PIPELINE_STEP_NUMBERS, STEP_LAYOUT,
+                       VOC_STEP, legacy_step_number, require_step)
 
 STATUS_PENDING = "PENDING"
 STATUS_RUNNING = "RUNNING"
@@ -23,6 +24,25 @@ STATUS_FAILED = "FAILED"
 STATUS_INTERRUPTED = "INTERRUPTED"  # 运行被中断(Ctrl+C / 进程终止), 区别于完成的结束时间
 
 _DONE_OK = {STATUS_DONE, STATUS_SKIP}
+_LAYOUT_MARKER = f"# step-layout={STEP_LAYOUT}"
+
+
+def normalize_step_numbers(steps: dict[int, dict], lines: list[str]) -> dict[int, dict]:
+    """旧版 19/20 是 VOC 与体检。只在读入时映射，下一次写入沿用原 8 列并标记版本。"""
+    if MONITOR_STEP in steps or not (19 in steps or 20 in steps):
+        return steps
+    if any(line.strip() == _LAYOUT_MARKER for line in lines):
+        return steps
+    migrated = {n: entry for n, entry in steps.items() if n not in (19, 20)}
+    migrated[INNOVATION_STEP] = {
+        "status": STATUS_SKIP, "reason": "旧版流程无四维分析", "start": "", "end": "",
+        "acc": 0, "fails": 0, "ints": 0,
+    }
+    for old in (19, 20):
+        if old in steps:
+            entry = steps[old]
+            migrated[legacy_step_number(old, entry.get("start") or "")] = entry
+    return migrated
 
 
 def _span_seconds(start: str, end: str) -> float | None:
@@ -39,7 +59,7 @@ def _span_seconds(start: str, end: str) -> float | None:
 
 
 class RunState:
-    """管理单轮运行中 0-20 各步骤的状态与耗时。"""
+    """管理单轮运行中 0-21 各步骤的状态与耗时。"""
 
     def __init__(self, status_file: str, duration_csv: str):
         self.status_file = status_file
@@ -56,7 +76,8 @@ class RunState:
         # 主循环从 0 无条件重跑全部 18 步(实战: 2026-09-11 因此白跑一轮)。
         # utf-8-sig 会自动吃掉 BOM, 无 BOM 时行为完全不变。
         with open(self.status_file, "r", encoding="utf-8-sig") as fh:
-            for line in fh:
+            lines = fh.readlines()
+            for line in lines:
                 line = line.strip()
                 if not line or "|" not in line:
                     continue
@@ -93,6 +114,16 @@ class RunState:
                     except (TypeError, ValueError):
                         entry["ints"] = 0
                 self.steps[num] = entry
+        self.steps = normalize_step_numbers(self.steps, lines)
+
+    def reset_from(self, number: int) -> None:
+        """重置时保留上游已迁移的步骤号和状态，耗时表同步更新。"""
+        if os.path.exists(self.status_file):
+            self.steps.clear()
+            self._load()
+            self.steps = {n: entry for n, entry in self.steps.items() if n < number}
+            self._save()
+            self._save_duration_csv()
 
     def start_step(self, number: int, end_hint: str = "") -> None:
         """开始执行某步; end_hint: 上次强杀残留(无结束时刻)的近似中断结束时间。
@@ -226,6 +257,8 @@ class RunState:
             line = (f"{num}|{e['status']}|{_cell(e.get('start'))}|{_cell(e.get('end'))}"
                     f"|{_cell(e.get('reason'))}|{acc}|{fails}|{ints}")
             lines.append(line)
+        if INNOVATION_STEP in self.steps or VOC_STEP in self.steps:
+            lines.append(_LAYOUT_MARKER)
         atomic_write_text(self.status_file, "\n".join(lines) + "\n")
 
     def _save_duration_csv(self) -> None:
@@ -242,8 +275,6 @@ class RunState:
                     total += span
             duration = f"{total:.1f}" if (total or (start and end)) else ""
             rows.append({"步骤": num, "状态": e.get("status", ""), "开始": start, "结束": end, "时长秒": duration})
-        if not rows:
-            return
         os.makedirs(os.path.dirname(self.duration_csv), exist_ok=True)
         with open(self.duration_csv, "w", newline="", encoding="utf-8-sig") as fh:
             writer = csv.DictWriter(fh, fieldnames=["步骤", "状态", "开始", "结束", "时长秒"])

@@ -3,7 +3,7 @@
 对应需求文档 3.4 目录与文件命名规范:
 - 实时数据目录: 数据根/<类目名>/ (中间产物平铺, 靠文件名区分步骤)
 - 步骤子目录: 11_查流量来源 / 12_查竞品 / 13_查竞品下载 / 14_流量拆分 / 20_备份与监控
-- 归档目录: 数据根/archive/<类目名>-<时间戳>/ 内按 00-20 固定表分文件夹
+- 归档目录: 数据根/archive/<类目名>-<时间戳>/ 内按 00-21 固定表分文件夹
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import Config
-from steps.ids import MONITOR_STEP
+from steps.ids import INNOVATION_STEP, MONITOR_STEP, VOC_STEP
 
 STEP_DIR_NAMES: dict[int, str] = {
     0: "00_榜单收集",
@@ -40,14 +40,19 @@ STEP_DIR_NAMES: dict[int, str] = {
     16: "16_产品属性标注",
     17: "17_属性标注",
     18: "18_标准化",
-    # 保留旧监控目录名，确保现有日志与历史数据可读。
-    19: "20_备份与监控",
+    INNOVATION_STEP: "19_新老品四维分析",
+    # VOC 和体检沿用旧目录，保证历史数据可续跑。
+    VOC_STEP: "19_VOC报告",
+    # 备份与最终体检: **必须是最后一步**(2026-10-09 用户口径) —— 它排在 VOC 之后,
+    # 这样体检报告才能覆盖 VOC 产物与费用。目录名沿用遗留的「20_备份与监控」(全库按路径引用,
+    # 改名会牵连日志/告警/账本/状态文件, 故只改号不改名)。
+    MONITOR_STEP: "20_备份与监控",
 }
 
 # 备份与最终体检的步骤号(唯一真值: monitor_dir()/monitor_file() 等都用它, 别再散落 19/20 字面量)
 
-# 有独立实时子目录的步骤；19 使用兼容旧数据的监控目录。
-REALTIME_SUBDIRS: set[int] = {11, 12, 13, 14, 19}
+# 有独立实时子目录的步骤
+REALTIME_SUBDIRS: set[int] = {11, 12, 13, 14, INNOVATION_STEP, VOC_STEP, MONITOR_STEP}
 
 
 class Paths:

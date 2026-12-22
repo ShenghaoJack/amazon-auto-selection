@@ -234,7 +234,8 @@ def compact_annotation_prompt(base: str, attr_block: str, cross_block: str) -> s
             base = (left + '### 3.2 每个属性\n逐个判断全部已确认属性；未提及不等于否，'
                     '没有明确证据写未明确。来源只取一个字段，保留原文依据。\n\n'
                     + end + right)
-    parts = [base, attr_block, cross_block]
+    from tools.attr_stability.feature_groups import MULTI_VALUE_GUIDANCE
+    parts = [base, MULTI_VALUE_GUIDANCE if MULTI_VALUE_GUIDANCE not in base else "", attr_block, cross_block]
     # 保留变体/套装尺寸和来源规则；输出键契约由生产者统一追加。
     if not base.startswith('# 步骤17通用属性标注核心规则'):
         parts.append('## 尺寸属性怎么写' + KEY_CONTRACT.split('## 尺寸属性怎么写', 1)[1])
@@ -246,6 +247,59 @@ def compact_annotation_prompt(base: str, attr_block: str, cross_block: str) -> s
 def annotation_chunk_size(configured: int, attribute_count: int) -> int:
     """控制每批属性格数，配置值仍为上限，不影响覆盖和轮次。"""
     return max(1, min(max(1, configured), 720 // max(1, attribute_count) or 1))
+
+
+def group_attributes_by_dimension(
+    spec_attributes: list[dict],
+    rule_attrs: list[str],
+    max_attrs: int = 18,
+) -> list[dict[str, object]]:
+    """按四大维度把属性拆分为每组 <= max_attrs 个的聚焦批次，缓解宽表注意力稀释。"""
+    ordered = [str(a).strip() for a in rule_attrs if str(a).strip()]
+    if not ordered or max_attrs <= 0 or len(ordered) <= max_attrs:
+        return [{"label": "全量", "attributes": ordered}]
+
+    dim_by_attr: dict[str, str] = {}
+    for item in (spec_attributes or []):
+        name = str(item.get("name") or "").strip()
+        raw_dim = str(item.get("dim") or item.get("维度") or item.get("group") or "").strip()
+        if not name:
+            continue
+        if "功能" in raw_dim:
+            dim_by_attr[name] = "核心功能"
+        elif "结构" in raw_dim or "规格" in raw_dim:
+            dim_by_attr[name] = "结构与规格"
+        elif "材料" in raw_dim or "材质" in raw_dim:
+            dim_by_attr[name] = "材料材质"
+        elif "技术" in raw_dim:
+            dim_by_attr[name] = "技术方案"
+        elif raw_dim:
+            dim_by_attr[name] = raw_dim
+        else:
+            dim_by_attr[name] = "其他"
+
+    buckets: dict[str, list[str]] = {}
+    for name in ordered:
+        d = dim_by_attr.get(name, "其他")
+        buckets.setdefault(d, []).append(name)
+
+    canon = ["核心功能", "结构与规格", "材料材质", "技术方案"]
+    dim_keys = [d for d in canon if d in buckets] + [d for d in buckets if d not in canon]
+
+    groups: list[dict[str, object]] = []
+    for d in dim_keys:
+        names = buckets[d]
+        if len(names) <= max_attrs:
+            groups.append({"label": d, "attributes": names})
+            continue
+        parts = (len(names) + max_attrs - 1) // max_attrs
+        base, extra = divmod(len(names), parts)
+        cursor = 0
+        for idx in range(parts):
+            size = base + (1 if idx < extra else 0)
+            groups.append({"label": f"{d}-{idx + 1}", "attributes": names[cursor:cursor + size]})
+            cursor += size
+    return groups
 
 
 def _save_workbook_atomic(wb, path: str) -> None:
@@ -382,8 +436,8 @@ class Step17AttrAnnotation(BaseStep):
         except Exception as exc:  # noqa: BLE001
             raise StepDataError("消除矛盾断言后重读属性集失败 %s: %s"
                                 "（拒绝用旧内存继续，避免「改文件不改内存」）" % (spec_name, exc))
-        from tools.attr_stability.feature_groups import expand_attributes
-        self._spec_attributes = [a for a in expand_attributes(spec.get("attributes") or [])
+        from tools.attr_stability.feature_groups import annotation_attributes
+        self._spec_attributes = [a for a in annotation_attributes(spec.get("attributes") or [])
                                  if isinstance(a, dict) and str(a.get("name") or "").strip()]
         if not self._spec_attributes:
             raise StepDataError("属性集规格为空(无属性), 请先在 Web 补充并确认")
@@ -391,8 +445,15 @@ class Step17AttrAnnotation(BaseStep):
         # ② 步骤14 流量拆分输入
         if not os.path.exists(ctx.resolve_artifact(UPSTREAM_SPLIT)):
             raise StepDataError("缺少上游输入 %s(步骤14 未完成?)" % UPSTREAM_SPLIT)
+        if self._upstream_name(ctx) != UPSTREAM_SPLIT:
+            from tools.brand_monthly_split.attributes import prepare_samples
+            path = prepare_samples(ctx.paths.cat_root)
+            self.log(ctx, f"使用品牌扩搜唯一变体标注 {path}")
 
-    def _upstream_name(self) -> str:
+    def _upstream_name(self, ctx: StepContext) -> str:
+        from tools.brand_monthly_split.config import UNIQUE_REL, uses_monthly_samples
+        if uses_monthly_samples(ctx):
+            return UNIQUE_REL
         return UPSTREAM_SPLIT
 
     # ------------------------------------------------------------ 跳过条件
@@ -426,7 +487,7 @@ class Step17AttrAnnotation(BaseStep):
                 result = json.load(fh)
             rows = load_rows(ctx.resolve_artifact(f"{OUT_DIR}/input.json"))
             verify_annotation_contract(spec, rules, result, rows,
-                                       source_path=ctx.resolve_artifact(UPSTREAM_SPLIT))
+                                       source_path=ctx.resolve_artifact(self._upstream_name(ctx)))
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             raise StepDataError("步骤17交付版本校验失败: %s" % exc) from exc
 
@@ -453,6 +514,31 @@ class Step17AttrAnnotation(BaseStep):
         if bad:
             for b in bad:
                 self.log(ctx, "⚠ 类目配置自检：%s" % b)
+        # ★ 负向边界串味自检：若 rules.json 受控值命中 spec.exclude_keywords，从内存词表剥离并告警
+        try:
+            from tools.attr_stability.boundary_guard import audit_rules_pollution
+            _rp_path = os.path.join(cat_dir, cat_id + ".rules.json")
+            if os.path.isfile(_rp_path):
+                with open(_rp_path, encoding="utf-8-sig") as _rfh:
+                    _rdoc = json.load(_rfh)
+                _poll = audit_rules_pollution(self._spec_attributes or [], _rdoc, remove_polluted=True)
+                if _poll["excluded_hits"]:
+                    _bad_by_attr: dict[str, set[str]] = {}
+                    for _h in _poll["excluded_hits"]:
+                        _bad_by_attr.setdefault(_h["attribute"], set()).add(_h["value"])
+                    for _an, _bvals in _bad_by_attr.items():
+                        _spec_obj = (getattr(rules, "attrs", {}) or {}).get(_an)
+                        if _spec_obj is not None and getattr(_spec_obj, "values", None):
+                            _spec_obj.values = [v for v in _spec_obj.values if v not in _bvals]
+                    self.log(ctx, "⚠ 受控值串味拦截：已从内存词表移除 %d 个命中负向边界的脏值（%s）"
+                             % (len(_poll["excluded_hits"]),
+                                "、".join(f"{h['attribute']}:{h['value']}" for h in _poll["excluded_hits"][:6])))
+                if _poll["cross_overlaps"]:
+                    self.log(ctx, "⚠ 受控值跨属性重叠提示：%d 个取值同时出现在多个属性（%s）"
+                             % (len(_poll["cross_overlaps"]),
+                                "、".join(f"{x['value']}({'/'.join(x['attributes'])})" for x in _poll["cross_overlaps"][:4])))
+        except Exception as exc:  # noqa: BLE001
+            self.log(ctx, "⚠ 受控值串味自检失败(忽略): %s" % exc)
 
         # ② 输入行：核对上游摘要后复用本步快照，变化或旧快照无摘要时刷新
         rows = self._load_rows(ctx, out_dir)
@@ -462,7 +548,7 @@ class Step17AttrAnnotation(BaseStep):
         if spec_revision(spec) != getattr(self, "_validated_spec_revision", None):
             raise StepDataError("属性集在步骤17校验后发生变化，请重新运行步骤17")
         contract = make_annotation_contract(spec, rows,
-                                            source_path=ctx.resolve_artifact(UPSTREAM_SPLIT),
+                                            source_path=ctx.resolve_artifact(self._upstream_name(ctx)),
                                             input_mode=str(ctx.config.get("ATTR_STAB_INPUT_MODE", "auto")))
         if contract["input_mode"] == "auto":
             with open(os.path.join(out_dir, "input.json"), encoding="utf-8-sig") as fh:
@@ -471,6 +557,28 @@ class Step17AttrAnnotation(BaseStep):
                 raise StepDataError("上游在生成输入快照后发生变化，请重新运行步骤17")
         self.log(ctx, "输入 %d 行，类目 %s（属性 %d 个）"
                  % (len(rows), self._cat, len(rules.attrs)))
+
+        # ★ 五点完整性体检与上游回补（在工作副本上回补，不破坏 input.json 契约摘要）
+        from tools.attr_stability.boundary_guard import (
+            backfill_incomplete_bullets,
+            enforce_negative_boundaries,
+            enforce_numeric_guard,
+            fill_unresolved_empty_to_unknown,
+            guard_incomplete_text_negatives,
+        )
+        work_rows = [dict(r) for r in rows]
+        bullet_audit = backfill_incomplete_bullets(work_rows, cat_root=ctx.paths.cat_root)
+        if bullet_audit["empty_before"] or bullet_audit["truncated_before"]:
+            self.log(
+                ctx,
+                "五点完整性体检：空五点 %d 条、400字截断 %d 条；上游完整文本回补 %d 条；仍残缺 %d 条（已开启残缺文本防误判否定护栏）"
+                % (
+                    bullet_audit["empty_before"],
+                    bullet_audit["truncated_before"],
+                    bullet_audit["backfilled"],
+                    len(bullet_audit["still_incomplete"]),
+                ),
+            )
 
         if ctx.dry_run:
             self.log(ctx, "dry-run：跳过 LLM 调用，仅写出输入与规则摘要")
@@ -481,6 +589,8 @@ class Step17AttrAnnotation(BaseStep):
         prompt = self._load_prompt(ctx)
         if not prompt:
             raise StepDataError("找不到属性标注提示词（ATTR_STAB_PROMPT 未配置且默认路径不存在）")
+        from tools.attr_stability.feature_groups import MULTI_VALUE_GUIDANCE
+        prompt = prompt.rstrip() + "\n\n" + MULTI_VALUE_GUIDANCE
         base_prompt = prompt
         attr_block = self._build_attr_hint_block(ctx, rules)
         if attr_block:
@@ -507,9 +617,44 @@ class Step17AttrAnnotation(BaseStep):
         llm = ctx.llm()
         n_runs = 2
         configured_chunk = _cfg_num(ctx.config, "ATTR_STAB_CHUNK", 12, int)
-        chunk = annotation_chunk_size(configured_chunk, len(rules.attrs))
-        if chunk != configured_chunk:
-            self.log(ctx, "属性较多：每批行数 %d → %d，以减少截断和补跑" % (configured_chunk, chunk))
+        group_max = _cfg_num(ctx.config, "ATTR_STAB_GROUP_MAX", 18, int)
+        dim_groups = group_attributes_by_dimension(self._spec_attributes, list(rules.attrs), max_attrs=group_max)
+        attr_groups_payload = None
+        if len(dim_groups) > 1:
+            attr_groups_payload = []
+            contract_tail = (GENERAL_FLAT_CONTRACT if base_prompt.startswith('# 步骤17通用属性标注核心规则') else KEY_CONTRACT)
+            text_only_note = (
+                "\n\n本次文本标注仅提供标题、亮点、五点描述、详细参数和 SKU，"
+                "没有提供图片或图片 OCR；不得声称看到图片或使用图片作为依据。"
+                "图片将在独立视觉补充阶段处理。"
+            )
+            for g in dim_groups:
+                g_attrs = list(g["attributes"])
+                g_hint = self._build_attr_hint_block(ctx, rules, only_attrs=set(g_attrs))
+                g_prompt = base_prompt.rstrip()
+                if g_hint:
+                    g_prompt += "\n\n" + g_hint
+                if cross_block:
+                    g_prompt += "\n\n" + cross_block
+                g_prompt += "\n\n" + contract_tail + text_only_note
+                g_compact = compact_annotation_prompt(base_prompt, g_hint, cross_block)
+                attr_groups_payload.append({
+                    "label": g["label"],
+                    "attributes": g_attrs,
+                    "prompt_text": g_prompt,
+                    "compact_prompt_text": g_compact,
+                })
+            max_group_attrs = max(len(g["attributes"]) for g in dim_groups)
+            chunk = min(annotation_chunk_size(configured_chunk, max_group_attrs), 10)
+            self.log(
+                ctx,
+                "按维度拆批标注（每组 ≤ %d 属性，共 %d 组）：%s"
+                % (group_max, len(dim_groups), "、".join(f"{g['label']}({len(g['attributes'])})" for g in dim_groups)),
+            )
+        else:
+            chunk = annotation_chunk_size(configured_chunk, len(rules.attrs))
+            if chunk != configured_chunk:
+                self.log(ctx, "属性较多：每批行数 %d → %d，以减少截断和补跑" % (configured_chunk, chunk))
         # ★ 2026-10-22 修「输出被截断」: 实测 Dog Dryer 51 属性 × 12 行/批 → 单次输出 ~15,952 tokens，
         #   **正好撞上原来的 max_tokens=16000**，导致 24 行漏掉「尺寸」(连带 72 条闸门错误 → REJECT)。
         #   模型本身能给到约 64K，所以把上限提到 **64000**（可用 `ATTR_STAB_MAX_TOKENS` 覆盖）。
@@ -519,19 +664,21 @@ class Step17AttrAnnotation(BaseStep):
             _attr_max_tokens = 64000
         ctx.log.info("标注输出上限: max_tokens=%d（每批 %d 行；模型能力约 64K）"
                      % (_attr_max_tokens, chunk))
+        from tools.attr_stability.feature_groups import annotation_hint
         prod = CallableProducer(
             fn=lambda p: llm.chat_json(p, max_tokens=_attr_max_tokens),
-            rows=rows, out_dir=os.path.join(out_dir, "runs"), prefix="a",
+            rows=work_rows, out_dir=os.path.join(out_dir, "runs"), prefix="a",
             prompt_text=prompt,
             chunk=chunk, log=ctx.log.info,
             workers=8,  # 固定 8 并发（历史 config 中的 ATTR_STAB_WORKERS 不再覆盖）
             cache_context=self._annotation_cache_context(ctx),
             input_fields=["xl_row", *TEXT_ANNOTATION_FIELDS],
             compact_attributes=list(rules.attrs), compact_prompt_text=compact_prompt,
-            adjudication_hints={str(a.get("name") or ""): str((a.get("hint") if a.get("use_full_hint") else a.get("hint_short")) or a.get("hint") or a.get("hint_short") or "")
-                                for a in self._spec_attributes})
+            adjudication_hints={str(a.get("name") or ""): annotation_hint(a)
+                                for a in self._spec_attributes},
+            attr_groups=attr_groups_payload)
         self.log(ctx, "开始标注: %d 行 × %d 属性, 跑 %d 遍(每批 %d 行, 完整性硬校验、其余问题只记录)"
-                 % (len(rows), len(rules.attrs), n_runs, chunk))
+                 % (len(work_rows), len(rules.attrs), n_runs, chunk))
 
         # ⑤ 跑闭环
         # ★ 依据键强制（2026-10-09 用户要求）：每个属性都要给 `<属性名>_依据` 原文。
@@ -546,7 +693,7 @@ class Step17AttrAnnotation(BaseStep):
             n_runs=n_runs,
             max_alone=_cfg_num(ctx.config, "ATTR_STAB_MAX_ALONE", 10.0, float),
             max_retry=_cfg_num(ctx.config, "ATTR_STAB_MAX_RETRY", 2, int),
-            input_rows=rows,
+            input_rows=work_rows,
             brief_dir=os.path.join(out_dir, "retry_briefs"),
             output_template=os.path.join(out_dir, "runs", "a%(tag)s.json"),
             strict_gate=False,
@@ -554,6 +701,39 @@ class Step17AttrAnnotation(BaseStep):
             require_basis=require_basis,
             resolve_conflicts=True,
             log=ctx.log.info)
+
+        # ★ 后置确定性护栏：负向边界拦截 + 残缺五点防误判否定 + 数值/单位硬校验
+        guard_summary: dict[str, Any] = {
+            "bullets": {
+                "empty_before": bullet_audit["empty_before"],
+                "truncated_before": bullet_audit["truncated_before"],
+                "backfilled": bullet_audit["backfilled"],
+                "still_incomplete_count": len(bullet_audit["still_incomplete"]),
+            },
+            "negative_boundary_hits": [],
+            "incomplete_text_negatives_guarded": [],
+            "numeric_normalized": [],
+            "numeric_failed": [],
+        }
+        if res.deliverable:
+            try:
+                neg_hits = enforce_negative_boundaries(res.deliverable, self._spec_attributes or [])
+                txt_guards = guard_incomplete_text_negatives(res.deliverable, bullet_audit["still_incomplete"])
+                num_guard = enforce_numeric_guard(res.deliverable, getattr(rules, "attrs", {}) or {}, clear_failed=True)
+                empty_filled = fill_unresolved_empty_to_unknown(res.deliverable, getattr(res, "cells", None))
+                guard_summary["negative_boundary_hits"] = neg_hits
+                guard_summary["incomplete_text_negatives_guarded"] = txt_guards
+                guard_summary["numeric_normalized"] = num_guard["normalized"]
+                guard_summary["numeric_failed"] = num_guard["failed"]
+                guard_summary["unresolved_empty_filled"] = empty_filled
+                if neg_hits or txt_guards or num_guard["normalized"] or num_guard["failed"] or empty_filled:
+                    self.log(
+                        ctx,
+                        "标注后置护栏生效：负向边界拦截 %d 格、残缺五点防否定 %d 格、数值单位归一 %d 格、数值异常拦截 %d 格、表决空值兜底 %d 格"
+                        % (len(neg_hits), len(txt_guards), len(num_guard["normalized"]), len(num_guard["failed"]), len(empty_filled)),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                self.log(ctx, "⚠ 标注后置护栏执行失败(忽略): %s" % exc)
 
         # ★ 2026-10-22 ③: **"依据比 value 更具体"自查**（只对「具体优先」属性）。
         #   通用做法: 若某行的值很短(≤4 字)、而它的 `_依据` 里出现了英文复合词
@@ -568,6 +748,7 @@ class Step17AttrAnnotation(BaseStep):
         rp = os.path.join(out_dir, RESULT_NAME)
         result_data = res.to_dict()
         result_data["annotation_contract"] = contract
+        result_data["quality_guards"] = guard_summary
         write_json_atomic(rp, result_data)
         self.log(ctx, res.summary())
         self.log(ctx, "结果已写入 %s" % rp)
@@ -649,6 +830,19 @@ class Step17AttrAnnotation(BaseStep):
         contract["completed"] = True
         write_json_atomic(rp, result_data)
         self._verify_result_contract(ctx)
+        # 2026-12-21 闭环：用步骤17新交付表回检步骤16未过检的跨属性约束候选，并刷新 hint_schema 验收报告
+        try:
+            from tools.attr_stability.hint_schema import post_step17_screen_and_report
+            _rpath = os.path.join(cat_dir, cat_id + ".rules.json") if cat_dir and cat_id else None
+            post_step17_screen_and_report(
+                ctx.paths.cat_root,
+                current_spec,
+                _rpath,
+                res.deliverable or [],
+                log=lambda m: self.log(ctx, m),
+            )
+        except Exception as exc:  # noqa: BLE001 — 回检与报告刷新失败不阻塞已完成标注
+            self.log(ctx, "⚠ 步骤17后跨属性约束回检/验收报告刷新失败(忽略): %s" % exc)
 
     # ------------------------------------------------------------ 辅助
     def _ensure_rules(self, ctx: StepContext) -> tuple[str | None, str | None]:
@@ -1941,7 +2135,7 @@ class Step17AttrAnnotation(BaseStep):
                 raise StepDataError("snapshot 模式缺少 input.json")
             self.log(ctx, "输入模式 snapshot: 显式复放原快照")
             return load_rows(snap)
-        src = ctx.resolve_artifact(self._upstream_name())
+        src = ctx.resolve_artifact(self._upstream_name(ctx))
         digest = hashlib.sha256()
         with open(src, "rb") as fh:
             for block in iter(lambda: fh.read(1024 * 1024), b""):
@@ -1998,7 +2192,7 @@ class Step17AttrAnnotation(BaseStep):
                  for a in (self._spec_attributes or []) if str(a.get("name") or "").strip()]
         return names
 
-    def _build_attr_hint_block(self, ctx: StepContext, rules=None) -> str:
+    def _build_attr_hint_block(self, ctx: StepContext, rules=None, only_attrs: set[str] | None = None) -> str:
         """把步骤16 的属性说明 + **受控值词表**注入标注提示词(提升取值准确性)。
 
         优先用精简版 `hint_short`(步骤16 已总结), 无则兜底用完整 `hint`。
@@ -2027,11 +2221,18 @@ class Step17AttrAnnotation(BaseStep):
         lines = []
         for a in self._spec_attributes:
             name = str(a.get("name") or "").strip()
-            if not name:
+            if not name or (only_attrs is not None and name not in only_attrs):
                 continue
-            desc = str((a.get("hint") if a.get("use_full_hint") else a.get("hint_short"))
-                       or a.get("hint") or a.get("hint_short") or "").strip()
+            from tools.attr_stability.feature_groups import annotation_hint
+            desc = annotation_hint(a)
             line = ("- %s：%s" % (name, desc)) if desc else ("- %s" % name)
+            excl = str(a.get("exclude") or "").strip()
+            ex_kws = a.get("exclude_keywords") if isinstance(a.get("exclude_keywords"), list) else []
+            if excl or ex_kws:
+                ex_parts = [excl] if excl else []
+                if ex_kws:
+                    ex_parts.append("禁止关键词：%s" % "、".join(str(x).strip() for x in ex_kws if str(x or "").strip()))
+                line += "\n    **【禁止填入（负向边界）】**：%s" % "；".join(ex_parts)
             vals = values_by_attr.get(name) or []
             if vals:
                 line += "\n    **受控值（取值必须逐字符来自这里）**：%s" % " ｜ ".join(vals)
@@ -2050,29 +2251,19 @@ class Step17AttrAnnotation(BaseStep):
 
     @staticmethod
     def _row_image_urls(row: dict, img_col: str) -> list[str]:
-        """取该行的商品图片 URL 列表（图廊在前，A+ 在另一列）。
-
-        ★ 2026-10-07 修复（改动清单 §19）：**分隔符要兼顾 `,` 与 `;`**。
-        上游 `step10_variants.py` 产出时用 `;` 拼接，而 `step14_traffic_split.py`
-        统一成 **`, ` 拼接**（其日志明写「全图逗号拼接」）。本函数原先只按 `[|;\\n]` 切，
-        于是拿到逗号串时**整串被当成 1 个 URL** → 图片根本没传进视觉 API
-        （实测：Dog Dryer 176 行全部只解析出 1 张；`in_miss` 每调用仅 713 tokens 无图）。
-        代价实测：修复后每行 7.12 张、视觉值活到交付 0.07% → **97.5%**，视觉花费 ×1.85。
-
-        `startswith("http")` 守卫：逗号切分后若把 Amazon 尺寸参数（其字符类本身含 `,`，
-        如 `._AC_SR320,320_.`）切坏，最多丢弃那张图，**不会把残渣传给 API**。
-        （实测 2818 行 / 20652 个 URL 未出现 URL 内部逗号，属预防性守卫。）
-        """
-        raw = str(row.get(img_col) or "").strip().strip('"\'')
-        urls = [u.strip().strip('"\'') for u in re.split(r"[|;,\n]+", raw) if u.strip()]
-        # 去重 + 去 Amazon 缩略图尺寸参数(._XX_.) + 丢掉切坏的片段
+        """解析图廊链接，保留 URL 内部的逗号并去除图片缩放参数。"""
+        raw = str(row.get(img_col) or "").strip().strip("\\\"'")
+        # 列表逗号后跟下一条 URL 才是分隔符。Amazon 缩放段本身也可能包含逗号。
+        urls = [u.strip().strip("\\\"'") for u in
+                re.split(r"[|;\r\n]+|,\s*(?=https?://)", raw, flags=re.I) if u.strip()]
         cleaned: list[str] = []
         seen: set[str] = set()
         for u in urls:
-            if not u.startswith("http"):
+            if not u.lower().startswith(("http://", "https://")):
                 continue
-            u = re.sub(r"\._[A-Za-z0-9,]+(?:_[A-Za-z0-9,]+)*_\.", ".", u)
-            if u and u not in seen:
+            u = re.sub(r"\._[^/?#]*?_\.(?=(?:jpe?g|png|webp|gif)(?:[?#]|$))",
+                       ".", u, flags=re.I)
+            if u not in seen:
                 seen.add(u)
                 cleaned.append(u)
         return cleaned
@@ -2423,7 +2614,9 @@ class Step17AttrAnnotation(BaseStep):
         某些商品里混着接口不接受的图（实测 Salt and Pepper 27 行稳定 400），
         整单都会被拒；减图后多数还能拿到答案，比直接放弃划算。
         """
-        tiers = [urls, urls[:4], urls[:2], urls[:1]]
+        # 短图列表可能产生完全相同的降级请求，只尝试一次。
+        tiers = [list(tier) for tier in dict.fromkeys(
+            tuple(t) for t in (urls, urls[:4], urls[:2], urls[:1]) if t)]
         last = None
         for idx, tier in enumerate(tiers):
             if not tier:
@@ -2525,19 +2718,41 @@ class Step17AttrAnnotation(BaseStep):
                 vision_prompts[str(item["xl_row"])] = build_vision_prompt(
                     row, item["待补属性"], n_images=len(urls),
                     notes=_vnotes, values_by_attr=_vvalues)
+        vision_context = {**self._annotation_cache_context(ctx), "detail": detail,
+                          "notes": _vnotes, "values": _vvalues}
         ckpt_key = self._vision_input_key(
-            plan, img_col, rows=rows,
-            context={**self._annotation_cache_context(ctx), "detail": detail, "notes": _vnotes,
-                     "values": _vvalues, "prompts": vision_prompts})
+            plan, img_col, rows=rows, context={**vision_context, "prompts": vision_prompts})
+        row_keys = {
+            str(item["xl_row"]): self._vision_row_input_key(
+                item, row_by[item["xl_row"]], img_col,
+                self._row_image_urls(row_by[item["xl_row"]], img_col),
+                vision_prompts[str(item["xl_row"])], vision_context)
+            for item in plan.items if item["xl_row"] in row_by
+        }
         done: dict[int, dict] = {}
         if os.path.exists(ckpt_path):
             try:
                 with open(ckpt_path, encoding="utf-8") as fh:
                     o = json.load(fh)
-                if (o.get("input_key") or "") == ckpt_key:
-                    for it in (o.get("done") or []):
-                        if isinstance(it, dict) and it.get("xl_row") is not None:
-                            done[it["xl_row"]] = it
+                saved_keys = o.get("row_fingerprints") or {}
+                exact_match = (o.get("input_key") or "") == ckpt_key
+                for it in (o.get("done") or []):
+                    if not isinstance(it, dict) or it.get("xl_row") is None:
+                        continue
+                    rid = str(it["xl_row"])
+                    if rid in row_keys and (exact_match or saved_keys.get(rid) == row_keys[rid]):
+                        done[it["xl_row"]] = it
+                if not exact_match:
+                    # 保留不同输入的原始检查点，避免后续重试覆盖不可复用的旧结果。
+                    import hashlib
+                    from shutil import copy2
+                    suffix = hashlib.sha256(str(o.get("input_key") or "").encode("utf-8")).hexdigest()[:16]
+                    backup = ckpt_path + "." + suffix + ".bak"
+                    try:
+                        if not os.path.exists(backup):
+                            copy2(ckpt_path, backup)
+                    except OSError as exc:
+                        self.log(ctx, "⚠ 保留旧视觉检查点失败：%s" % exc)
             except (OSError, ValueError):
                 done = {}
         if done:
@@ -2584,6 +2799,7 @@ class Step17AttrAnnotation(BaseStep):
                 tmp = ckpt_path + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
                     json.dump({"input_key": ckpt_key,
+                               "row_fingerprints": {str(k): row_keys[str(k)] for k in done if str(k) in row_keys},
                                "done": [done[k] for k in sorted(done)]},
                               fh, ensure_ascii=False, indent=2)
                 os.replace(tmp, ckpt_path)
@@ -2591,13 +2807,13 @@ class Step17AttrAnnotation(BaseStep):
                 pass
 
         workers = 8  # 固定 8 并发（与文本标注一致，历史 ATTR_STAB_WORKERS 不再覆盖）
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         # ---- 主跑: 并发补剩余行(每完成一行写检查点) ----
         todo = [it for it in plan.items if it["xl_row"] not in done]
         if todo:
             n = len(todo)
             use_workers = workers if n > 1 else 1
             if use_workers > 1:
-                from concurrent.futures import ThreadPoolExecutor, as_completed
                 t0 = __import__("time").time()
                 finished = 0
                 with ThreadPoolExecutor(max_workers=use_workers) as ex:
@@ -2627,15 +2843,18 @@ class Step17AttrAnnotation(BaseStep):
         round_n = 0
         while missing and round_n < 3:
             round_n += 1
-            self.log(ctx, "   视觉补充 %d 行失败, 逐行重试第 %d 轮" % (len(missing), round_n))
+            self.log(ctx, "   视觉补充 %d 行失败, 并发重试第 %d 轮" % (len(missing), round_n))
             still = []
-            for it in missing:
-                r = _fill_one(it)
-                if r is not None:
-                    done[it["xl_row"]] = r
-                    _save_ckpt()
-                elif it["xl_row"] not in skipped:
-                    still.append(it)
+            with ThreadPoolExecutor(max_workers=min(workers, len(missing))) as ex:
+                retry_tasks = {ex.submit(_fill_one, it): it for it in missing}
+                for fut in as_completed(retry_tasks):
+                    it = retry_tasks[fut]
+                    r = fut.result()
+                    if r is not None:
+                        done[it["xl_row"]] = r
+                        _save_ckpt()
+                    elif it["xl_row"] not in skipped:
+                        still.append(it)
             missing = still
         if missing:
             self.log(ctx, "   视觉补充 %d 行重试后仍失败(跳过)" % len(missing))
@@ -2666,6 +2885,15 @@ class Step17AttrAnnotation(BaseStep):
         # 来源也一并返回(新 schema: 值 + 来源)
         self._vision_sources = filled_src
         return filled
+
+    @staticmethod
+    def _vision_row_input_key(item, row, image_column, urls, prompt, context):
+        """逐行核对输入、实际图片、提示词与配置，避免无关行变化使全部结果失效。"""
+        import hashlib
+        payload = json.dumps({"item": item, "row": row, "image_column": image_column,
+                              "urls": urls, "prompt": prompt, "context": context},
+                             sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _vision_input_key(plan, img_col: str, *, rows=None, context=None) -> str:

@@ -19,8 +19,8 @@ FN = "Automatic Cat Feeders-最终销量拆分结果-产品属性提炼版-单�
 P = os.path.join(DESK, FN)
 CFG = os.path.join("data", "Air Purifiers for Home Pets-US-202608", "config.yaml")
 GRAV = ("重力式喂食器", "重力式食水套装")
-PILOT = ["B021B5D856", "B039C9B218", "B08D475884", "B09F88EB01", "B0E6099D5D",
-         "B032D8A218", "B0A5E34961", "B042EFA0E8", "B0E582D628", "B0E7E972E3"]
+PILOT = ["B0DF7H6SGZ", "B09LD2CD1L", "B0D4QCWM91", "B096W27BXW", "B0GKPC5Y2L",
+         "B0GW25NRTM", "B0FPMNJY3M", "B0H36L66M3", "B0GVN4JNC6", "B0G6FTLHHY"]
 
 PROMPT = """这是同一款宠物喂食器的商品图片（多张，按顺序编号）。请只根据图片作答。
 

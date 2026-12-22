@@ -20,6 +20,7 @@ async function runCase(failSave) {
   let entries = [];
   const rows = {
     set innerHTML(value) {
+      this.lastHTML = value;
       // 2026-10-21: 生产 attrRow 的 hint 已从 `<input value>` 改为 `<textarea>…</textarea>`
       //   (用户"hint 文本框太小/样式高级一点") → 正则同步改为取 textarea 内容；
       //   同时兼容旧的 input value 形态, 两种都能取到。
@@ -45,7 +46,7 @@ async function runCase(failSave) {
     // catch 吞掉 → 渲染成"加载失败"行 → 正则取不到条目 → 报误导性的 `.hint of undefined`。
     // 2026-10-21: `renderAttrRows` 又新增依赖 `renderBandLegend` / `bandStrip` / `autoGrowHints`
     // (价格段点条 UI)，同样必须 stub，否则同上。
-    renderAttrExcluded() {}, renderAttrSpecRuns() {}, renderAttrMinRate() {},
+    renderAttrExcluded() {}, renderAttrSpecRuns() {}, renderAttrMinRate() {}, renderAttrMergeReview() {},
     renderBandLegend() {}, bandStrip() { return ""; }, autoGrowHints() {},
     toast() {},
     async api(url, options) {
@@ -74,6 +75,7 @@ async function runCase(failSave) {
   });
   vm.runInContext('let attrData = null, __attrDirty = false, __attrBusy = false, __attrLoadSequence = 0, selFile = "data/test/config.yaml";\n' + functions, ctx);
   await vm.runInContext('loadAttrSpec(true)', ctx);
+  assert.ok(entries.length, `属性面板未渲染: ${rows.lastHTML}`);
   entries[0].hint.value = '人工未保存说明';
   vm.runInContext('markAttrDirty()', ctx);
   await vm.runInContext('saveAttrSpec()', ctx);

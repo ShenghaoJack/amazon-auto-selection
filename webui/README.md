@@ -86,7 +86,7 @@ python webui/server.py --no-open          # 不自动打开浏览器
 > **老账本降级**: 早期账本没有通道拆分字段 → 那些量归到 **"未分通道"**(tooltip/报表里会出现该项), 这样"通道合计 = 总账"始终对得上; 属正常现象, 不是数据缺失。
 > **改动落点(给维护者)**: 顶部合计 = `#costLine`/`#costTip`/`#costVal`; 步骤卡片费用行 = `.usgrow` + `.usg`; 类目中心两行 = `.durv` + `.costv`(由 `hubCostHtml()` 渲染、`pollHubDur()` 刷新, 两处**共用** `hubCostText()`)。新增/修改这几处时, 请一并跑 `tests/test_webui_usage.py`(它会源码级检查 `pollHubDur` 不得对整格赋 `textContent`)。
 
-> 整类目重清: 页面"重置步骤 N 及下游"输入 **N=0** 即删除 0-19 全部产物与状态后重新执行(与 CLI `main.py reset` 的区别: 后者会先归档快照再清空; 页面重置不归档——需要留底请先点"手动快照归档"; `17_备份与监控` 的日志/告警文件保留, 告警追加 [RESET] 边界后不再重推历史)。
+> 整类目重清: 页面"重置步骤 N 及下游"输入 **N=0** 即删除 0-21 全部产物与状态后重新执行(与 CLI `main.py reset` 的区别: 后者会先归档快照再清空; 页面重置不归档——需要留底请先点"手动快照归档"; `20_备份与监控` 的日志/告警文件保留, 告警追加 [RESET] 边界后不再重推历史)。
 
 > **「累计执行时长」口径说明(2026-09-15 与流水线日志统一)**: 进度环旁那个 ⏱ 数是**累计执行时长** = 各步骤 `acc(历史中断/失败段) + (end - start)` 之和 + 运行中步骤实时计时。它统计的是**真正在执行的时间**: 被强杀/中断后重跑的段**会**并入, 而**进程段之间"没有在跑"的空档不计入** —— 所以它**不等于整轮墙钟**(跨多段跑完的一轮, 墙钟明显大于该值)。同一行右侧另给两个参照数, 避免误读: **`本段`** = 现进程启动至今(旧口径, 单段跑完时与总数接近)、**`整轮墙钟`** = 步骤00开始至今(含中断空档)。**为什么统一**: 2026-09-15 Grilling 那轮被强杀两次、分 3 段跑完 20 步, 流水线日志口径(单进程段)= **4h33m**, 页面累计 = **12h51m**, 两个数看着打架。现改为**前后端同一份实现**: `core.state.RunState.cumulative_seconds()` → 页面(`webui/server.py::status_snapshot` 的 `durations.total_sec`, 传入 `step_last_log_ts` 作 `end_hint_for` 截断强杀残留的 RUNNING 段)与日志完成行(`core/orchestrator.py::finish_line`, 打印 `本轮总耗时 X | 本进程段 Y | 整轮墙钟 Z`)同源。**实测对账**(2026-09-15, 真实 Grilling 数据): helper、逐步累加、看板三者均为 `46234s = 12小时50分34秒`, 差值 0。回归测试见 `tests/test_state.py::test_cumulative_seconds_*`、`tests/test_orchestrator_activity.py::test_finish_line_*`。
 

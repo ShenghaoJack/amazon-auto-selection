@@ -358,7 +358,7 @@ class Step08KeywordReport(BaseStep):
     def _build_method_sheet(self) -> pd.DataFrame:
         rows = [
             ("筛选标准", "FR-07 筛选脚本逐词判定: 月搜索量>=3万, 站内同比>=-20%, Google同比>=-20%, CPC<3"
-                         "(阈值以配置 SEARCH_VOLUME_THRESHOLD/MOM_YOY_MIN/GOOGLE_YOY_MIN/CPC_MAX 为准)"),
+                         "(仅按站内月搜索量阈值判定，不对CPC/同比做拦截)"),
             ("关键词清单", "FR-04 <CAT>-keywords.txt + 看板「关键词清单」面板 —— "
                           "自动态: [核心大词] 用 FR-07 达标词(US)/站内搜索量前 N(非 US) + [长尾词] 五维; "
                           "人工态: filter-<CAT>-core-words.txt / -longtail-words.txt(存在即生效, "
@@ -379,7 +379,7 @@ class Step08KeywordReport(BaseStep):
             ("搜索配置", f"核心大词每词搜索 {getattr(self, '_core_pages', 5)} 页, "
                         f"长尾词每词搜索 {getattr(self, '_tail_pages', 4)} 页"),
             ("搜索配置", "广告处理: 只取自然位, 跳过含 Sponsored 标记的广告条目"),
-            ("搜索配置", "清单合并: 搜索结果 ASIN 并入双榜清单后全量去重"),
+            ("搜索配置", "搜索结果与双榜清单合并去重后，排除步骤 03 已剔除的 ASIN，再交给步骤 10"),
         ]
         return pd.DataFrame(rows, columns=["项目", "说明"])
 

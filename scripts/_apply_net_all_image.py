@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""全图版网络扫描的净新增：1 行（行165 B003A64E6A，图中有手机同框）。
+"""全图版网络扫描的净新增：1 行（行165 B0H256P1VB，图中有手机同框）。
 另 3 行命中为假阳性，明确剔除并记录原因。"""
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ R = os.path.join("scripts", "_net_sweep_result_all.json")
 MARK = "2026-09-30 人工修正"
 SEG = re.compile(r"联网方式=[^；]*")
 REJECT = {
-    "B0CC07E219": "图上是「No App」图标（否定），模型误判为有 App",
-    "B0E6099D5D": "唯一线索是「Smart Warming」字样，与联网无关，属误判",
-    "B0B50AA7D2": "图上写「No WIFI Needed」（否定），模型误判为有 WiFi",
+    "B0GW7R1LZY": "图上是「No App」图标（否定），模型误判为有 App",
+    "B0GKPC5Y2L": "唯一线索是「Smart Warming」字样，与联网无关，属误判",
+    "B0DRCQP524": "图上写「No WIFI Needed」（否定），模型误判为有 WiFi",
 }
 TIMED, NETTED = "程序定时干粮喂食器", "联网智能干粮喂食器"
 
@@ -96,8 +96,8 @@ rr = n.max_row + 2
 n.cell(row=rr, column=1).value = MARK + "（联网·全图复核）"
 n.cell(row=rr, column=2).value = (
     "对剩余「联网方式=未明确 且 非重力式」的 129 行做了**全图版**复核（此前误限 8 张，本表平均 7.8 张）。"
-    "命中 4 行，其中 3 行是假阳性已剔除（B0CC07E219「No App」图标、B0B50AA7D2「No WIFI Needed」、"
-    "B0E6099D5D 仅「Smart Warming」字样）；净新增 1 行：B003A64E6A 图中有手机同框 → "
+    "命中 4 行，其中 3 行是假阳性已剔除（B0GW7R1LZY「No App」图标、B0DRCQP524「No WIFI Needed」、"
+    "B0GKPC5Y2L 仅「Smart Warming」字样）；净新增 1 行：B0H256P1VB 图中有手机同框 → "
     "联网方式回填 Wi‑Fi（频段未明确）。")
 wb.save(P)
 print("提取说明 追加第 %d 行；已保存" % rr)

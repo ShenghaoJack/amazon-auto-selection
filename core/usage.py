@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from steps.ids import INNOVATION_STEP, STEP_LAYOUT, legacy_step_number
 from .prices import CN_TZ, PriceTable, builtin_table, is_peak, resolve_prices
 
 JSONL_NAME = "llm-usage.jsonl"
@@ -504,6 +505,8 @@ class UsageMeter:
             if not self._meta_written:
                 lines.append(json.dumps(self._meta(), ensure_ascii=False))
                 self._meta_written = True
+            if (obj.get("step") or 0) >= INNOVATION_STEP:
+                obj["step_layout"] = STEP_LAYOUT
             lines.append(json.dumps(obj, ensure_ascii=False))
             with open(self.jsonl_path, "a", encoding="utf-8") as fh:
                 fh.write("\n".join(lines) + "\n")
@@ -571,7 +574,7 @@ def _atomic_write(path: str, content: str) -> None:
 
 # ------------------------------------------------------------------ 账本读取
 #
-# 体检(步骤19)与跨类目报表都走这里 —— 它们只需要"读账", 不该为此 new 一个 meter。
+# 体检(步骤21)与跨类目报表都走这里 —— 它们只需要"读账", 不该为此 new 一个 meter。
 # 口径: 按 run_id **累加 step-summary**。同一轮若分多段跑完(强杀续跑), 每段各写一份
 # 同名步骤的 step-summary, 累加即得该步本轮总账; 刻意**不用** run-summary 参与聚合
 # (它是每段的快照, 拿它累加会重复计数)。
@@ -667,6 +670,9 @@ def load_records(path: str) -> list[dict]:
                 except (json.JSONDecodeError, ValueError):
                     continue
                 if isinstance(obj, dict):
+                    # 旧 VOC 调用与新分析可能并存在同一卷，按记录区分，不修改历史账本。
+                    if obj.get("step") in (19, 20) and "step_layout" not in obj:
+                        obj["step"] = legacy_step_number(obj["step"], obj.get("ts") or "")
                     records.append(obj)
     except OSError:
         return records

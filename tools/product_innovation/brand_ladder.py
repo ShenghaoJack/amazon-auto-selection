@@ -1,0 +1,538 @@
+"""品牌维度下不同细分产品类型的属性统计、产品阶梯变化与老品→新品四维演进分析。"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import re
+from statistics import mean
+
+from .analysis import (
+    DESCRIPTORS,
+    EXCLUDED,
+    _attr_kind,
+    _distribution,
+    _has_token,
+    _num_span,
+    _spec_summary,
+    _tokens,
+    _valid,
+)
+from .growth import CONFIRMED, PENDING
+from .sources import DIMENSIONS
+
+DIM_RANK = {d: i for i, d in enumerate(DIMENSIONS)}
+CHANGE_RANK = {
+    "新增配置": 0,
+    "新品新增": 0,
+    "方案切换": 1,
+    "规格拓展": 2,
+    "规格变化": 2,
+    "配置强化": 3,
+    "精简配置": 4,
+    "配置精简": 4,
+}
+
+
+def _avg(nums):
+    xs = [float(x) for x in nums if x is not None]
+    return round(mean(xs), 2) if xs else None
+
+
+def _fmt_price(v):
+    if v is None:
+        return "—"
+    return f"${v:.0f}"
+
+
+_ZERO_RE = re.compile(r"^0+(?:\.0+)?(?:\s*(?:个|台|颗|只|片|格|餐|次|组|条|件|ml|l|w|v|mah|db|cm|mm|kg|g))?$", re.I)
+
+
+def _positive_top(dist, k):
+    """返回分布中的主有效取值及覆盖率，排除无/未明确/否/零值。"""
+    top = str(dist.get("top") or "").strip()
+    if not top or top in EXCLUDED or _ZERO_RE.match(top) or (k.startswith("是否") and top == "否"):
+        return "", 0.0
+    if k.startswith("是否"):
+        return "是", float(dist.get("rate") or 0.0)
+    return top, float(dist.get("value_rate") or 0.0)
+
+
+def _cell_display(k, dist, attr_kind):
+    hits = dist["hits"]
+    n = dist["n"]
+    if not n or not hits:
+        return "—"
+    rate_pct = round(hits * 100 / n)
+    if k.startswith("是否"):
+        return f"是 ({rate_pct}%)"
+    if attr_kind == "规格档位":
+        spec = _spec_summary(dist)
+        return spec or f"{dist['top']} ({rate_pct}%)"
+    values = dist.get("values") or {}
+    pos = [(tok, cnt) for tok, cnt in values.items() if tok not in EXCLUDED and not _ZERO_RE.match(tok)]
+    if not pos:
+        return "—"
+    neg = [(tok, cnt) for tok, cnt in values.items() if tok in EXCLUDED and not _ZERO_RE.match(tok)]
+    parts = [f"{tok}({round(cnt * 100 / n)}%)" for tok, cnt in pos]
+    parts.extend(f"{tok}({round(cnt * 100 / n)}%)" for tok, cnt in neg)
+    unknown_n = n - int(dist.get("known") or 0)
+    if unknown_n > 0:
+        parts.append(f"未明确({round(unknown_n * 100 / n)}%)")
+    return " / ".join(parts)
+
+
+def _dim_config_summary(items, dims):
+    """汇总某品牌在单个细分产品类型下的四维核心配置摘要。"""
+    out = {d: [] for d in DIMENSIONS}
+    for k, dim in dims.items():
+        if k in DESCRIPTORS:
+            continue
+        dist = _distribution(items, k)
+        rate = dist["rate"] or 0.0
+        if dist["hits"] == 0 or rate < 0.5:
+            continue
+        kind = _attr_kind(k, items)
+        if k.startswith("是否"):
+            txt = f"{k}=是({round(rate * 100)}%)"
+        elif kind == "规格档位":
+            spec = _spec_summary(dist)
+            if not spec:
+                continue
+            txt = f"{k}: {spec}"
+        else:
+            top, v_rate = _positive_top(dist, k)
+            if not top:
+                continue
+            txt = f"{k}={top}({round(v_rate * 100)}%)"
+        out[dim].append((rate, dist["hits"], txt))
+    result = {}
+    for dim in DIMENSIONS:
+        ranked = sorted(out[dim], key=lambda x: (-x[0], -x[1], x[2]))
+        result[dim] = "、".join(x[2] for x in ranked)
+    return result
+
+
+def _compare_ladder_step(brand, prev_sub, prev_items, cur_sub, cur_items, dims):
+    """对比品牌产品阶梯中相邻两个细分产品类型的四维属性变化。"""
+    changes = []
+    for k, dim in dims.items():
+        if k in DESCRIPTORS:
+            continue
+        d_prev = _distribution(prev_items, k)
+        d_cur = _distribution(cur_items, k)
+        r_prev = d_prev["rate"] or 0.0
+        r_cur = d_cur["rate"] or 0.0
+        if d_prev["hits"] == 0 and d_cur["hits"] == 0:
+            continue
+
+        kind = _attr_kind(k, prev_items + cur_items)
+        top_prev, vr_prev = _positive_top(d_prev, k)
+        top_cur, vr_cur = _positive_top(d_cur, k)
+
+        change_type = None
+        from_val = _cell_display(k, d_prev, kind)
+        to_val = _cell_display(k, d_cur, kind)
+        prev_known_rate = d_prev["known"] / (d_prev["n"] or 1)
+        cur_known_rate = d_cur["known"] / (d_cur["n"] or 1)
+
+        if r_prev < 0.2 and r_cur >= 0.5 and top_cur:
+            change_type = "新增配置"
+        elif r_prev >= 0.6 and r_cur < 0.2 and top_prev and (prev_known_rate - cur_known_rate) < 0.25:
+            change_type = "精简配置"
+        elif r_prev >= 0.4 and r_cur >= 0.4:
+            if kind == "规格档位":
+                if top_prev and top_cur and top_prev != top_cur:
+                    change_type = "规格变化"
+            elif not k.startswith("是否") and top_prev and top_cur and top_prev != top_cur:
+                # 确认主方案确实发生切换（非并列噪音）
+                cur_prev_share = d_cur["values"].get(top_prev, 0) / (d_cur["n"] or 1)
+                if vr_cur >= 0.4 and vr_cur - cur_prev_share >= 0.2:
+                    change_type = "方案切换"
+
+        if not change_type:
+            continue
+
+        if change_type == "新增配置":
+            short = f"+{k}={top_cur or to_val}"
+        elif change_type == "精简配置":
+            short = f"-{k}({top_prev or from_val})"
+        else:
+            short = f"{k}: {top_prev}→{top_cur}"
+
+        prev_avg_p = _avg(p.get("price") for p in prev_items)
+        cur_avg_p = _avg(p.get("price") for p in cur_items)
+        p_delta = round(cur_avg_p - prev_avg_p, 2) if (prev_avg_p is not None and cur_avg_p is not None) else None
+        changes.append(
+            dict(
+                brand=brand,
+                from_subtype=prev_sub,
+                to_subtype=cur_sub,
+                price_from=prev_avg_p,
+                price_to=cur_avg_p,
+                price_delta=p_delta,
+                dim=dim,
+                attr=k,
+                change_type=change_type,
+                from_val=from_val,
+                to_val=to_val,
+                from_rate=round(r_prev, 4),
+                to_rate=round(r_cur, 4),
+                rate_delta=round(r_cur - r_prev, 4),
+                short=short,
+            )
+        )
+
+    changes.sort(
+        key=lambda x: (
+            DIM_RANK.get(x["dim"], 9),
+            CHANGE_RANK.get(x["change_type"], 9),
+            -abs(x["rate_delta"]),
+            x["attr"],
+        )
+    )
+    return changes
+
+
+def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
+    """对比同品牌、同细分产品类型下 老品 → 新品 的四维属性演进。"""
+    if not old_items or not new_items:
+        return []
+    old_avg_p = _avg(p.get("price") for p in old_items)
+    new_avg_p = _avg(p.get("price") for p in new_items)
+    evolutions = []
+
+    for k, dim in dims.items():
+        if k in DESCRIPTORS:
+            continue
+        d_old = _distribution(old_items, k)
+        d_new = _distribution(new_items, k)
+        r_old = d_old["rate"] or 0.0
+        r_new = d_new["rate"] or 0.0
+        if d_old["hits"] == 0 and d_new["hits"] == 0:
+            continue
+
+        kind = _attr_kind(k, old_items + new_items)
+        top_old, vr_old = _positive_top(d_old, k)
+        top_new, vr_new = _positive_top(d_new, k)
+
+        change_type = None
+        focus_val = top_new
+        note = ""
+
+        # 1. 新品新增（老品未出现有效正例，新品出现）
+        if d_old["hits"] == 0 and d_new["hits"] > 0 and r_new >= 0.2:
+            change_type = "新品新增"
+            if d_old["known"] == 0:
+                note = "老品均未标明该属性"
+        # 2. 规格档位拓展（新品超出老品同单位区间上限或下限，遵循 0 起点不误判）
+        elif kind == "规格档位" and d_old["hits"] > 0 and d_new["hits"] > 0:
+            old_spans = [s for tok in d_old["values"] if tok not in EXCLUDED and (s := _num_span(tok)) is not None]
+            new_tokens = [tok for tok in d_new["values"] if tok not in EXCLUDED]
+            expanded = []
+            for tok in new_tokens:
+                sp = _num_span(tok)
+                if sp is None:
+                    continue
+                same = [s for s in old_spans if s[2] == sp[2]]
+                if not same:
+                    continue
+                old_lo = min(s[0] for s in same)
+                old_hi = max(s[1] for s in same)
+                if sp[1] > old_hi or (sp[0] < old_lo and not (sp[0] == 0 and sp[1] > 0 and sp[1] <= old_hi)):
+                    expanded.append(tok)
+            if expanded:
+                change_type = "规格拓展"
+                focus_val = "、".join(expanded[:2])
+        # 3. 方案切换（主方案变更且新方案占比较老品提升明显）
+        if not change_type and not k.startswith("是否") and kind != "规格档位":
+            if top_old and top_new and top_old != top_new:
+                old_share_of_new_top = d_old["values"].get(top_new, 0) / (d_old["n"] or 1)
+                if vr_new >= 0.35 and vr_new - old_share_of_new_top >= 0.25:
+                    change_type = "方案切换"
+                    focus_val = top_new
+        # 4. 配置强化 / 精简（覆盖率变化 >= 25%；若新品下降主要是"未明确"标注缺失所致，不误判为配置精简）
+        if not change_type:
+            old_known_rate = d_old["known"] / (d_old["n"] or 1)
+            new_known_rate = d_new["known"] / (d_new["n"] or 1)
+            if r_new - r_old >= 0.25:
+                change_type = "配置强化"
+            elif r_old - r_new >= 0.25 and (old_known_rate - new_known_rate) < 0.25:
+                change_type = "配置精简"
+                focus_val = top_old
+
+        if not change_type:
+            continue
+
+        # 找到采用新方案/变化方案的代表新品 ASIN
+        if change_type == "配置精简":
+            matched_new = [p for p in new_items if not _has_token(k, p["attrs"][k], top_old)]
+        elif focus_val and "、" not in focus_val:
+            matched_new = [p for p in new_items if _has_token(k, p["attrs"][k], focus_val)]
+        else:
+            matched_new = [p for p in new_items if p["attrs"][k] not in EXCLUDED and p["attrs"][k] != "否"]
+        if not matched_new:
+            matched_new = new_items
+
+        confirmed_asins = [p["asin"] for p in matched_new if p.get("status") == CONFIRMED]
+        old_disp = _cell_display(k, d_old, kind)
+        new_disp = _cell_display(k, d_new, kind)
+        summary = f"{k}：{old_disp} → {new_disp}"
+        if note:
+            summary += f"（{note}）"
+
+        evolutions.append(
+            dict(
+                brand=brand,
+                subtype=subtype,
+                dim=dim,
+                attr=k,
+                change_type=change_type,
+                old_val=old_disp,
+                old_rate=round(r_old, 4),
+                old_n=len(old_items),
+                new_val=new_disp,
+                new_rate=round(r_new, 4),
+                new_n=len(new_items),
+                rate_delta=round(r_new - r_old, 4),
+                old_avg_price=old_avg_p,
+                new_avg_price=new_avg_p,
+                new_asins="、".join(p["asin"] for p in matched_new[:4]),
+                confirmed_asins="、".join(confirmed_asins[:4]),
+                note=note,
+                summary=summary,
+            )
+        )
+
+    evolutions.sort(
+        key=lambda x: (
+            DIM_RANK.get(x["dim"], 9),
+            CHANGE_RANK.get(x["change_type"], 9),
+            -abs(x["rate_delta"]),
+            x["attr"],
+        )
+    )
+    return evolutions
+
+
+def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> dict:
+    """生成品牌下不同细分产品类型的属性统计、产品阶梯变化与老品→新品四维演进分析。"""
+    sales_by_asin = defaultdict(float)
+    for row in facts or []:
+        if row.get("sales") is not None:
+            sales_by_asin[row["asin"]] += float(row["sales"])
+
+    status_by_asin = {v["asin"]: v.get("status", "") for v in (variants or [])}
+
+    by_brand = defaultdict(lambda: defaultdict(list))
+    for p in sorted(products.values(), key=lambda x: x["asin"]):
+        brand = (p.get("brand") or "").strip()
+        subtype = (p.get("subtype") or "").strip()
+        if not brand or not subtype:
+            continue
+        item = dict(p)
+        if not item.get("status") and p["asin"] in status_by_asin:
+            item["status"] = status_by_asin[p["asin"]]
+        by_brand[brand][subtype].append(item)
+
+    brand_summaries = []
+    ladders = []
+    step_up_all = []
+    evolution_all = []
+    attr_matrix = []
+
+    for brand, sub_map in by_brand.items():
+        all_items = [p for xs in sub_map.values() for p in xs]
+        brand_sales = sum(sales_by_asin[p["asin"]] for p in all_items)
+        brand_prices = [p.get("price") for p in all_items if p.get("price")]
+
+        # 品牌内细分按均价从低到高排序，构成产品价格阶梯
+        rung_meta = []
+        for sub, items in sub_map.items():
+            prices = [p.get("price") for p in items if p.get("price")]
+            avg_p = _avg(prices)
+            rung_meta.append((avg_p is None, avg_p if avg_p is not None else 0.0, -len(items), sub, items))
+        rung_meta.sort()
+
+        brand_ladders = []
+        brand_step_ups = []
+        brand_evolutions = []
+
+        for idx, (_, avg_p, _, sub, items) in enumerate(rung_meta, 1):
+            old_items = [p for p in items if p.get("age") == "老品"]
+            new_items = [p for p in items if p.get("age") == "新品"]
+            prices = [p.get("price") for p in items if p.get("price")]
+            listed = sorted(p["listed"] for p in items if p.get("listed"))
+            sub_sales = sum(sales_by_asin[p["asin"]] for p in items)
+            fams = len({p.get("family") or p["asin"] for p in items})
+            confirmed_n = sum(1 for p in new_items if p.get("status") == CONFIRMED)
+            pending_n = sum(1 for p in new_items if p.get("status") == PENDING)
+
+            dim_configs = _dim_config_summary(items, dims)
+            step_changes = []
+            if idx > 1:
+                prev_sub, prev_items = rung_meta[idx - 2][3], rung_meta[idx - 2][4]
+                step_changes = _compare_ladder_step(brand, prev_sub, prev_items, sub, items, dims)
+                brand_step_ups.extend(step_changes)
+
+            step_up_by_dim = {
+                d: "；".join(c["short"] for c in step_changes if c["dim"] == d)[:180]
+                for d in DIMENSIONS
+            }
+            step_up_summary = " | ".join(
+                f"{d}: {step_up_by_dim[d]}" for d in DIMENSIONS if step_up_by_dim[d]
+            )
+
+            rung = dict(
+                brand=brand,
+                tier_rank=idx,
+                subtype=sub,
+                total=len(items),
+                old=len(old_items),
+                new=len(new_items),
+                unknown=len(items) - len(old_items) - len(new_items),
+                families=fams,
+                confirmed=confirmed_n,
+                pending=pending_n,
+                price_min=round(min(prices), 2) if prices else None,
+                price_max=round(max(prices), 2) if prices else None,
+                price_avg=avg_p,
+                sales_total=round(sub_sales, 1),
+                sales_share=round(sub_sales / brand_sales, 4) if brand_sales > 0 else 0.0,
+                first_listed=listed[0][:7] if listed else "",
+                last_listed=listed[-1][:7] if listed else "",
+                dim_configs=dim_configs,
+                prev_subtype=rung_meta[idx - 2][3] if idx > 1 else "",
+                prev_price_avg=rung_meta[idx - 2][1] if (idx > 1 and not rung_meta[idx - 2][0]) else None,
+                price_delta=(
+                    round(avg_p - rung_meta[idx - 2][1], 2)
+                    if (idx > 1 and avg_p is not None and not rung_meta[idx - 2][0]) else None
+                ),
+                step_up_count=len(step_changes),
+                step_up_by_dim=step_up_by_dim,
+                step_up_summary=step_up_summary,
+                step_up_changes=step_changes,
+            )
+            brand_ladders.append(rung)
+
+            # 同品牌同细分：老品 → 新品四维演进
+            evos = _compare_old_new_evolution(brand, sub, old_items, new_items, dims)
+            brand_evolutions.extend(evos)
+
+        # 品牌跨细分四维属性矩阵（按阶梯序排列）
+        ordered_subs = [(r[3], r[4]) for r in rung_meta]
+        for k, dim in dims.items():
+            if k in DESCRIPTORS:
+                continue
+            kind = _attr_kind(k, all_items)
+            cells = []
+            any_hit = False
+            tops = set()
+            rates = []
+            for sub, items in ordered_subs:
+                dist = _distribution(items, k)
+                if dist["hits"] > 0:
+                    any_hit = True
+                top, _ = _positive_top(dist, k)
+                r = dist["rate"] or 0.0
+                if top:
+                    tops.add(top)
+                rates.append(r)
+                cells.append(
+                    dict(
+                        subtype=sub,
+                        top=top,
+                        rate=round(r, 4),
+                        hits=dist["hits"],
+                        n=dist["n"],
+                        display=_cell_display(k, dist, kind),
+                    )
+                )
+            if not any_hit:
+                continue
+            varies = len(ordered_subs) >= 2 and (len(tops) >= 2 or (max(rates) - min(rates) >= 0.3))
+            attr_matrix.append(
+                dict(
+                    brand=brand,
+                    dim=dim,
+                    attr=k,
+                    attr_kind=kind,
+                    varies=varies,
+                    cells=cells,
+                )
+            )
+
+        dim_change_attrs = {d: set() for d in DIMENSIONS}
+        for c in brand_step_ups:
+            dim_change_attrs[c["dim"]].add(c["attr"])
+        for e in brand_evolutions:
+            dim_change_attrs[e["dim"]].add(e["attr"])
+
+        ladder_chain = " → ".join(
+            f"{r['subtype']}({_fmt_price(r['price_avg'])})" for r in brand_ladders
+        )
+        old_n = sum(1 for p in all_items if p.get("age") == "老品")
+        new_n = sum(1 for p in all_items if p.get("age") == "新品")
+        brand_summaries.append(
+            dict(
+                brand=brand,
+                total=len(all_items),
+                old=old_n,
+                new=new_n,
+                families=len({p.get("family") or p["asin"] for p in all_items}),
+                subtypes_count=len(brand_ladders),
+                multi_subtype=len(brand_ladders) >= 2,
+                price_min=round(min(brand_prices), 2) if brand_prices else None,
+                price_max=round(max(brand_prices), 2) if brand_prices else None,
+                price_avg=_avg(brand_prices),
+                sales_total=round(brand_sales, 1),
+                confirmed=sum(r["confirmed"] for r in brand_ladders),
+                pending=sum(r["pending"] for r in brand_ladders),
+                ladder_summary=ladder_chain,
+                step_up_count=len(brand_step_ups),
+                evolution_count=len(brand_evolutions),
+                dim_changes={d: len(dim_change_attrs[d]) for d in DIMENSIONS},
+            )
+        )
+        ladders.extend(brand_ladders)
+        step_up_all.extend(brand_step_ups)
+        evolution_all.extend(brand_evolutions)
+
+    total_all_brand_sales = sum(b["sales_total"] for b in brand_summaries)
+    for b in brand_summaries:
+        b["sales_share"] = round(b["sales_total"] / total_all_brand_sales, 4) if total_all_brand_sales > 0 else 0.0
+
+    brand_summaries.sort(key=lambda b: (-b["total"], -b["sales_total"], b["brand"]))
+    brand_rank = {b["brand"]: i for i, b in enumerate(brand_summaries)}
+    ladders.sort(key=lambda r: (brand_rank.get(r["brand"], 999), r["tier_rank"]))
+    step_up_all.sort(
+        key=lambda r: (
+            brand_rank.get(r["brand"], 999),
+            DIM_RANK.get(r["dim"], 9),
+            CHANGE_RANK.get(r["change_type"], 9),
+            r["attr"],
+        )
+    )
+    evolution_all.sort(
+        key=lambda r: (
+            brand_rank.get(r["brand"], 999),
+            r["subtype"],
+            DIM_RANK.get(r["dim"], 9),
+            CHANGE_RANK.get(r["change_type"], 9),
+            r["attr"],
+        )
+    )
+    attr_matrix.sort(
+        key=lambda r: (
+            brand_rank.get(r["brand"], 999),
+            DIM_RANK.get(r["dim"], 9),
+            0 if r["varies"] else 1,
+            r["attr"],
+        )
+    )
+
+    return dict(
+        brands=brand_summaries,
+        ladders=ladders,
+        step_ups=step_up_all,
+        evolution=evolution_all,
+        attr_matrix=attr_matrix,
+    )

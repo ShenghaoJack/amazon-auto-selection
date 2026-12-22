@@ -1,6 +1,7 @@
 """FR-10 变体抓取 + 第二遍过滤(2026-09-08 定稿: 全变体逐 ASIN 抓取 + 变体级过滤, 无继承)。
 
 输入: 全量ASIN清单(<CAT>-search-asins-all.txt, FR-09 输出, 缺失回退双榜并集)
+      + 步骤 03 剔除明细(同一 ASIN 在断点和变体补抓时也排除)
       + 类目过滤提示词(filter-<CAT>-prompt.json, FR-02 输出, 缺失仅导出不过滤)
 输出: <CAT>-results.jsonl / <CAT>-父项变体明细.xlsx(3 sheet: 变体明细/父体汇总/统计)
       / <CAT>-parents.txt(过滤后仍有效的**多变体父体**: 原 >=2 子 且**至少一个子变体被保留**)
@@ -73,6 +74,7 @@ from steps._filtering import (
     review_filter_results,
 )
 from steps.base import BaseStep, StepContext
+from steps.step03_filter_details import load_step03_exclusions
 
 # ---------------------------------------------------------------- 终态 / 拒收状态
 # **终态**(永久跳过): 断点续爬、后续重试轮、浏览器补抓都不再重抓这些 ASIN。
@@ -775,6 +777,7 @@ def _step11_12_inputs(fam_groups: dict[str, dict], records: list[dict],
 
 class Step10Variants(BaseStep):
     number = 10
+    _excluded_asins: frozenset[str] = frozenset()
     title = "变体抓取与第二遍过滤"
     description = "FR-10: HTTP 抓取变体详情 + 第二遍过滤(FR-02.1) + 明细/清单/审计输出"
 
@@ -811,7 +814,12 @@ class Step10Variants(BaseStep):
         cat = self._cat
         self.log(ctx, f"开始 FR-10 变体抓取+第二遍过滤: CAT={cat}")
         self.log(ctx, f"输入清单: {self._input_path}")
-        asins = read_txt_lines(self._input_path)
+        # 单步重跑可能读取旧版步骤 09 产物，或直接回退到步骤 00 双榜。
+        self._excluded_asins = load_step03_exclusions(ctx)
+        source = read_txt_lines(self._input_path)
+        asins = [a for a in source if normalize_asin(a) not in self._excluded_asins]
+        if len(asins) != len(source):
+            self.log(ctx, f"按步骤 03 从输入清单排除 {len(source) - len(asins)} 个 ASIN")
         if not asins:
             self.log(ctx, "输入清单为空, 产出空结果")
             self._write_outputs(ctx, [], [], [], None)
@@ -1092,6 +1100,13 @@ class Step10Variants(BaseStep):
             return "off"
         return "auto"
 
+    def _active_records(self, path: str) -> list[dict]:
+        """旧台账里的已剔除 ASIN 不参与重试、统计、发现子体或第二遍过滤。"""
+        rows = read_jsonl(path)
+        if not self._excluded_asins:
+            return rows
+        return [r for r in rows if normalize_asin(r.get("request_asin")) not in self._excluded_asins]
+
     def _log_round_summary(self, ctx: StepContext, label: str, results_path: str) -> None:
         """单轮/阶段汇总日志: 成功与失败个数 + 全部失败变体 ASIN(用户要求可视)。
 
@@ -1102,7 +1117,7 @@ class Step10Variants(BaseStep):
         failed_asins: list[str] = []
         pnf_asins: list[str] = []
         too_many_asins: list[str] = []
-        for r in read_jsonl(results_path):
+        for r in self._active_records(results_path):
             status = str(r.get("status") or "")
             if r.get("ok"):
                 ok_count += 1
@@ -1214,7 +1229,7 @@ class Step10Variants(BaseStep):
                    else max(0.0, float(raw_gap)))
             for br in range(1, rounds + 1):
                 leftover = sorted(
-                    str(r.get("request_asin")) for r in read_jsonl(results_path)
+                    str(r.get("request_asin")) for r in self._active_records(results_path)
                     if not r.get("ok") and str(r.get("status")) not in terminal
                 )
                 if not leftover:
@@ -1263,7 +1278,7 @@ class Step10Variants(BaseStep):
                 headed_rounds = self._HEADED_ROUNDS_DEFAULT
             for hb in range(1, headed_rounds + 1):
                 leftover = sorted(
-                    str(r.get("request_asin")) for r in read_jsonl(results_path)
+                    str(r.get("request_asin")) for r in self._active_records(results_path)
                     if not r.get("ok") and str(r.get("status")) not in terminal
                 )
                 if not leftover:
@@ -1290,7 +1305,7 @@ class Step10Variants(BaseStep):
                 self._log_round_summary(ctx, f"{hlabel}后", results_path)
             # 收尾口径: 多轮结束后还剩多少未解决(用户要能一眼看出补抓到底救回多少)
             unresolved = [
-                str(r.get("request_asin")) for r in read_jsonl(results_path)
+                str(r.get("request_asin")) for r in self._active_records(results_path)
                 if not r.get("ok") and str(r.get("status")) not in terminal
             ]
             if unresolved:
@@ -1298,7 +1313,7 @@ class Step10Variants(BaseStep):
                 self.log(ctx, f"浏览器补抓({stage})后仍有 {len(unresolved)} 个未解决"
                               f"(已按舍弃处理, 见上方失败清单)")
         self._log_round_summary(ctx, "抓取完成", results_path)
-        return read_jsonl(results_path)
+        return self._active_records(results_path)
 
     def _apply_browser_round(self, ctx: StepContext, results_path: str,
                              browser_recs: list[dict], label: str) -> bool:
@@ -1777,7 +1792,7 @@ class Step10Variants(BaseStep):
         剩余 ASIN 记为失败交由新版无头浏览器接管。
         """
         self._last_round_tripped = False
-        existing = read_jsonl(results_path)
+        existing = self._active_records(results_path)
         done = {
             r.get("request_asin") for r in existing
             if (r.get("ok") and (ctx.dry_run or _has_listing_text(r))) or _is_terminal(r.get("status"))
@@ -1791,7 +1806,7 @@ class Step10Variants(BaseStep):
             self._prune_failed(results_path, retry_keys)
         pending = [a for a in asins if a not in done]
         if not pending:
-            return read_jsonl(results_path)
+            return self._active_records(results_path)
         cap = max(1, int(ctx.config.get("FETCH_WORKERS", 8) or 8))
         workers = skill_worker_count(len(pending), cap)
         # 单轮内每 ASIN 尝试次数: 显式配置 FETCH_ASIN_TRIES(如 1)则固定, 否则按剩余量动态
@@ -1913,7 +1928,7 @@ class Step10Variants(BaseStep):
                 ctx,
                 f"直连熔断跳过剩余 {len(skipped_by_breaker)} 个 ASIN(已记入台账交由浏览器补抓)",
             )
-        return read_jsonl(results_path)
+        return self._active_records(results_path)
 
     def _prune_failed(self, path: str, keys: set) -> None:
         """剪除指定失败记录行, 使重试成功记录可写入(同 FR-01 处理)。"""
@@ -2210,7 +2225,7 @@ class Step10Variants(BaseStep):
             fam = str(rec.get("request_asin") or "")
             for v in rec.get("variant_asins") or []:
                 v = str(v or "").strip()
-                if not v or v == fam:
+                if not v or v == fam or normalize_asin(v) in self._excluded_asins:
                     continue
                 discovered.add(v)
         # 已有补抓 ok 的不重抓(断点续爬); 曾失败的仍留在待抓里会被 _fetch_all 再试
@@ -2226,7 +2241,7 @@ class Step10Variants(BaseStep):
                 self._fetch_all(ctx, want, vpath)
             except Exception as exc:
                 self.log(ctx, f"变体级抓取中断(剩余将由下次运行续抓): {exc}")
-        return read_jsonl(vpath) if discovered else []
+        return self._active_records(vpath) if discovered else []
 
     def _merge_own_records(self, records: list[dict], variant_records: list[dict]) -> list[dict]:
         """候选集 = 每个有自身成功文本的 ASIN(2026-09-08 定稿, 过滤对象)。

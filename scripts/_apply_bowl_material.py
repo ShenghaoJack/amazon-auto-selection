@@ -2,7 +2,7 @@
 """食碗材质：① 统一「不锈钢（材质字段）」→「不锈钢」；② 回填未明确。
 
 数据来源 scripts/_bowl_material_plan.json（文本判定 130 行 + 看图 39 行）。
-剔除：行33 B0F4EA38BA 是 PETLIBRO 宠物垫（silicone mats），不是碗 → 保持未明确。
+剔除：行33 B0CGWV33W5 是 PETLIBRO 宠物垫（silicone mats），不是碗 → 保持未明确。
 词表收口为 {不锈钢, 塑料}（与文件既有取值一致），其余保持「未明确」不猜。
 """
 from __future__ import annotations

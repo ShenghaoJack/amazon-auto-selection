@@ -7,6 +7,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt, model_validator
 
+from steps.ids import MONITOR_STEP
+
 PositiveInt = Annotated[StrictInt, Field(ge=1)]
 NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
 Sha256 = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -79,7 +81,7 @@ class NodeSnapshot(WireModel):
     node_id: NodeId
     status: NodeStatus
     attempt: NonNegativeInt
-    step_numbers: list[Annotated[StrictInt, Field(ge=0, le=20)]]
+    step_numbers: list[Annotated[StrictInt, Field(ge=0, le=MONITOR_STEP)]]
     input_refs: list[UUID]
     output_refs: list[UUID]
     started_at: AwareDatetime | None

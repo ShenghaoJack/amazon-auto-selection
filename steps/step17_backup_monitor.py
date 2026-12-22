@@ -1,8 +1,8 @@
-"""步骤19 备份 + 最终体检(监控/预警/归档提示) —— **流水线最后一步**。
+"""步骤21 备份 + 最终体检(监控/预警/归档提示) —— **流水线最后一步**。
 
-目录名沿用「20_备份与监控」，以便保留旧数据中的日志、告警和账本。
+沿用「20_备份与监控」目录，保留历史日志、账本和状态。
 
-输入: 全部类目产物 + 归档(编排器每步已完成即时同步, 本步骤不重复做)
+输入: 全部类目产物(含步骤19 四维分析和步骤20 VOC 工作簿) + 归档(编排器每步已完成即时同步, 本步骤不重复做)
 输出: 20_备份与监控/health-report.json(体检结果; progress/status/duration 等监控
       文件由编排器/state 自动维护, 本步骤只读)
 
@@ -41,6 +41,7 @@ from datetime import datetime
 from pathlib import Path
 
 from core import notify, validation
+from core.state import normalize_step_numbers
 from core.io_utils import read_json, read_txt_lines, write_json
 from steps.base import BaseStep, StepContext
 
@@ -55,10 +56,10 @@ def _is_not_found_status(status: str) -> bool:
     return "not_found" in status or "404" in status
 
 
-class Step17BackupMonitor(BaseStep):
-    number = 19
+class Step21BackupMonitor(BaseStep):
+    number = 21
     title = "备份与最终体检"
-    description = "FR-19: 全产物体检(抓取质量/连续失败/卡死/完整性/耗时)+预警推送+归档提示"
+    description = "FR-21: 全产物体检(抓取质量/连续失败/卡死/完整性/耗时)+预警推送+归档提示"
     artifacts = ["20_备份与监控/health-report.json"]
     archive_dirs = ["20_备份与监控"]
 
@@ -94,6 +95,8 @@ class Step17BackupMonitor(BaseStep):
         16: ("<cat>-attribute-spec.json",),
         17: ("17_属性标注/<cat>-属性标注-单遍原始.xlsx",),
         18: ("18_标准化/<cat>-属性标注-标准化交付.xlsx",),
+        19: ("19_新老品四维分析/新老品四维分析.xlsx",),
+        20: ("19_VOC报告/<cat>-VOC报告.xlsx",),
     }
 
     def validate_upstream(self, ctx: StepContext) -> None:
@@ -150,10 +153,10 @@ class Step17BackupMonitor(BaseStep):
                 continue
             notify.append_alert(alerts_file, c["level"], f"[{c['name']}] {c['message']}")
             if c["level"] == "CRIT":
-                notify.popup_critical(f"[步骤19体检] {c['name']}: {c['message']}")
+                notify.popup_critical(f"[步骤{self.number}体检] {c['name']}: {c['message']}")
         webhook = ctx.config.get("WECOM_WEBHOOK", "")
         if webhook:
-            notify.push_alerts(webhook, alerts_file)
+            notify.push_alerts(webhook, alerts_file, config=ctx.config)
 
     def _check_fetch_quality(self, ctx: StepContext) -> tuple[str, str]:
         """抓取质量: 统计总/成功/失败/坏行/状态分布, 风控与 404 超阈值预警。"""
@@ -280,10 +283,10 @@ class Step17BackupMonitor(BaseStep):
         (`LLM 用量监控: 价格来源 = 内置快照(抓取失败且无缓存)` /
         `步骤 NN LLM 用量: … | 失败尝试 N 次(未计费)`), 不排除就会被
         [连续失败] 与 [最近成功率] 两项检查当成失败 → **假告警推到企业微信**。
-        这里用结构化前缀排除(与上面 [Step17BackupMonitor] 同款), 而不是改文案 ——
+        这里用结构化前缀排除(与上面 [Step21BackupMonitor] 同款), 而不是改文案 ——
         "失败尝试 N 次"本身是有信息量的。
         """
-        if "[Step17BackupMonitor]" in line:
+        if "[Step21BackupMonitor]" in line or "[Step17BackupMonitor]" in line:
             return False
         if "LLM 用量" in line:
             return False
@@ -354,7 +357,8 @@ class Step17BackupMonitor(BaseStep):
             return result
         try:
             with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
-                for line in fh:
+                lines = fh.readlines()
+                for line in lines:
                     line = line.strip()
                     if not line or "|" not in line:
                         continue
@@ -369,8 +373,8 @@ class Step17BackupMonitor(BaseStep):
                         "end": parts[3].strip() if len(parts) > 3 else "",
                     }
         except OSError:
-            pass
-        return result
+            return result
+        return normalize_step_numbers(result, lines)
 
     def _check_artifact_completeness(self, ctx: StepContext) -> tuple[str, str]:
         """产物完整性: 关键产物存在性/空词/重复ASIN/详情记录数/报告新鲜度。"""
@@ -487,7 +491,7 @@ class Step17BackupMonitor(BaseStep):
 
         数据源 = `20_备份与监控/llm-usage.jsonl`(含轮转分卷)中**本轮 run_id** 的
         step-summary, 按步骤累加。取文件而非内存 meter 的理由: 同一轮可能跨多个进程段
-        跑完(强杀续跑), 内存里只有本段, 文件里才是整轮的账; 单独重跑 `main.py step 19`
+        跑完(强杀续跑), 内存里只有本段, 文件里才是整轮的账; 单独重跑 `main.py step 21`
         时也能报出整轮金额。
         """
         from core.usage import channel_label, ledger_paths, load_records, summarize_run
@@ -533,8 +537,7 @@ class Step17BackupMonitor(BaseStep):
         for n, row in steps:
             if not row["calls"]:
                 continue
-            label = "历史VOC" if int(n) == 19 else f"步骤{int(n):02d}"
-            txt = f"{label}={row['cost_cny']:.4f}元({row['total_tokens']}tok)"
+            txt = f"步骤{int(n):02d}={row['cost_cny']:.4f}元({row['total_tokens']}tok)"
             chs = _live_channels(row.get("by_channel"))
             if len(chs) > 1:
                 txt += "[" + " + ".join(
@@ -698,3 +701,7 @@ class Step17BackupMonitor(BaseStep):
         if os.path.exists(legacy):
             return legacy
         return new_path
+
+
+# 保留历史导入路径，兼容已有脚本。
+Step17BackupMonitor = Step21BackupMonitor

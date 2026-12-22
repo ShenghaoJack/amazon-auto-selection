@@ -349,8 +349,8 @@ def test_call_raw_review_translates_to_v2_asin_review_list(monkeypatch):
         return fake_call_raw(tool, args, retries=retries)
 
     monkeypatch.setattr(client, "call_raw", dispatcher)
-    env = client.call_raw("review", {"marketplace": "US", "asin": "B0TEST0042", "starList": [1, 2, 3], "page": 2, "size": 2})
-    assert seen["args"] == {"marketplace": "US", "asin": "B0TEST0042", "star": [1, 2, 3], "limit": 4}
+    env = client.call_raw("review", {"marketplace": "US", "asin": "B089TQ82WT", "starList": [1, 2, 3], "page": 2, "size": 2})
+    assert seen["args"] == {"marketplace": "US", "asin": "B089TQ82WT", "star": [1, 2, 3], "limit": 4}
     assert env["code"] == "OK"
     assert env["pointCost"] == 2
     assert env["data"]["total"] == 42

@@ -105,41 +105,16 @@ def lock_path(resource: str = "") -> str | Path:
 
 
 def accounts_of(cfg) -> set[str]:
-    """配置里出现的卖家精灵账号集合(主账号 + SS_ACCOUNTS 列表), 用于冲突判定。"""
-    out: set[str] = set()
-    try:
-        main = str(cfg.get("SS_ACCOUNT", "") or "").strip().lower()
-        if main:
-            out.add(main)
-        for item in (cfg.get("SS_ACCOUNTS") or []):
-            if isinstance(item, dict):
-                acc = str(item.get("account") or "").strip().lower()
-                if acc:
-                    out.add(acc)
-    except Exception:  # noqa: BLE001
-        pass
-    return out
+    """用于调度比较的有效账号集合。"""
+    from core.ss_account_plan import account_plan
+    return {a['account'].lower() for a in account_plan(cfg)}
 
 
 def primary_account(cfg) -> str:
-    """本轮**先用的**卖家精灵账号(SS_ACCOUNT; 缺省取 SS_ACCOUNTS 第一项)。
-
-    冲突判定要看的是"这个 Chrome 里登录的是谁" —— 备用账号只在配额耗尽时才轮到,
-    所以两个类目**主账号不同**就已经是硬冲突(哪怕它们共用同一份备用账号列表:
-    实测踩到过, 只看集合交集会把这种情况误判成"账号相同"而放过)。
-    """
-    try:
-        main = str(cfg.get("SS_ACCOUNT", "") or "").strip().lower()
-        if main:
-            return main
-        for item in (cfg.get("SS_ACCOUNTS") or []):
-            if isinstance(item, dict):
-                acc = str(item.get("account") or "").strip().lower()
-                if acc:
-                    return acc
-    except Exception:  # noqa: BLE001
-        pass
-    return ""
+    """返回运行计划的首选账号，用于资源调度。"""
+    from core.ss_account_plan import account_plan
+    plan = account_plan(cfg)
+    return plan[0]['account'].lower() if plan else ''
 
 
 def browser_conflict(a_cdp: str, a_primary: str, a_accounts: set[str],
@@ -237,7 +212,10 @@ def acquire(*, wait_seconds: float = DEFAULT_WAIT_SECONDS, label: str = "",
     wait_seconds<=0 表示"不等待"(拿不到立即抛错)。
     log: 可调用对象(如 `logging.Logger.info`), 用于打印等待/降级说明; 可为 None。
     """
-    path = lock_path(resource)
+    return _acquire_path(lock_path(resource), wait_seconds, label, log, poll, resource)
+
+
+def _acquire_path(path, wait_seconds, label, log, poll, resource=""):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -272,9 +250,7 @@ def acquire(*, wait_seconds: float = DEFAULT_WAIT_SECONDS, label: str = "",
             raise SsBrowserLockTimeout(
                 f"等待{where}超时({int(wait_seconds)}s): 正被 {_holder_text(info)} 占用 —— "
                 f"同一个卖家精灵浏览器同一时刻只能被一个类目使用(一份登录态/一份导出配额)。"
-                f"若想让两个类目**同时**用卖家精灵, 请给它们配**不同的 CDP 端口**"
-                f"(各类目 SS_CDP_URL 用不同端口, 各起各的 Chrome、各用各的账号); "
-                f"否则可等它跑完, 或调大配置 SS_BROWSER_LOCK_WAIT"
+                f"请等待持有者结束，或调整 SS_BROWSER_LOCK_WAIT。"
             )
         if log and (now - last_log) >= _LOG_EVERY_SECONDS:
             left = int(deadline - now)
@@ -301,7 +277,7 @@ def write_owner(resource: str, cat: str, account: str) -> None:
     try:
         p = owner_path(resource)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"cat": str(cat or ""), "account": str(account or ""),
+        p.write_text(json.dumps({"cat": str(cat or ""), "account": str(account or ""), "identity_source": "planned",
                                  "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
                                 ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
@@ -328,24 +304,15 @@ class SsBrowserLease:
         self._usage = None
 
     def _note_account(self) -> None:
-        """**账号自检**(2026-09-15, 用户"给不同类目配不同账号"): 同一浏览器资源上次是谁在用?
-
-        卖家精灵的登录检查只判"登没登录", **不判"登录的是哪个账号"** —— 一个 Chrome 只保持
-        一份登录态, 所以若这个端口上次是别类目(另一个账号)在用、而里面的登录态没换过来,
-        本类目会**静默地**读到/用掉上一个账号的导出配额与数据。这里记下使用者并在账号变化时
-        明确告警(不阻断: 用户可能刚刚手动换过登录态)。
-        """
+        """Record the requested lease identity separately from server verification."""
         if not self._resource or not self._account:
             return
         prev = read_owner(self._resource)
         prev_acc = str(prev.get("account") or "").strip().lower()
         if prev_acc and prev_acc != self._account and self._warn:
             self._warn(
-                f"该卖家精灵浏览器({self._resource}) 上次由「{prev.get('cat') or '?'}」用账号 "
-                f"{prev_acc} 使用(于 {prev.get('ts') or '?'}); 本类目配的账号是 {self._account} —— "
-                f"一个 Chrome 只保持一份登录态, 若里面的登录态没换成 {self._account}, "
-                f"本类目会读到/用掉**上一个账号**的配额与数据。请确认该 Chrome 已登录 "
-                f"{self._account}, 或给本类目换一个不同的 SS_CDP_URL 端口"
+                f"资源 {self._resource} 上次计划账号={prev_acc}，本次计划账号={self._account}。"
+                "实际账号以服务端身份核验日志为准。"
             )
         write_owner(self._resource, self._label, self._account)
 
@@ -355,6 +322,8 @@ class SsBrowserLease:
             self._usage = register(self._resource)
             self._lock = acquire(wait_seconds=self._wait, label=self._label, log=self._log,
                                  resource=self._resource)
+            if self._lock.degraded and os.environ.get('PIPELINE_WORKBENCH_USER'):
+                raise RuntimeError('工作台浏览器无法取得独占锁，已停止以避免多个任务共用登录会话')
             self._note_account()
             return self._browser.__enter__()
         except BaseException:
@@ -414,19 +383,20 @@ def _ports_load():
     import json
     try:
         d = json.loads(_ports_file().read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+        if not isinstance(d, dict) or not isinstance(d.get("users", {}), dict):
+            raise ValueError("CDP端口登记表格式错误")
+        return d
+    except FileNotFoundError:
         return {}
 
 
 def _ports_save(d):
     import json
-    try:
-        f = _ports_file()
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+    f = _ports_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    temp = f.with_suffix(".tmp")
+    temp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temp, f)
 
 
 def port_in_use(port):
@@ -487,31 +457,53 @@ def _find_profile_cdp_port_ready(profile_dir, wait_seconds: float = 12.0):
 
 
 def pick_port(username="", exclude_ports=(), profile_dir=""):
+    with _acquire_path(_ports_file().with_suffix(".lock"), 30, "CDP端口分配", None, 0.05) as guard:
+        if guard.degraded and username:
+            raise RuntimeError("无法锁定用户端口登记表")
+        return _select_port(username, exclude_ports, profile_dir)
+
+
+def _select_port(username, exclude_ports, profile_dir):
     """分配一个空闲 CDP 端口；优先该用户上次用的。池满抛 RuntimeError。"""
     d = _ports_load()
     users = d.setdefault("users", {})
-    name = str(username or "")
+    lookup = str(username or "").strip().casefold()
+    matching = [k for k in users if str(k).casefold() == lookup]
+    if len(matching) > 1:
+        raise RuntimeError("端口登记表存在同一工作台用户的多条记录，请核对后续跑")
+    name = matching[0] if matching else lookup
     reserved = {int(p) for p in exclude_ports}
+
+    def _reuse_active(active: int) -> int:
+        if active in reserved or any(str(v) == str(active) for k, v in users.items() if k != name):
+            raise RuntimeError('该用户 Chrome 端口已被其他用户任务占用，无法安全复用')
+        if name and users.get(name) != active:
+            users[name] = active
+            _ports_save(d)
+        return active
+
     if profile_dir:
         active = _find_profile_cdp_port_ready(profile_dir)
         if active is not None:
-            if active in reserved:
-                raise RuntimeError('该用户 Chrome 端口已被其他用户任务占用，无法安全复用')
-            return active
+            return _reuse_active(active)
     if name and users.get(name):
         try:
             cand = int(users[name])
         except (TypeError, ValueError):
             cand = 0
-        if CDP_PORT_MIN <= cand <= CDP_PORT_MAX and cand not in reserved:
+        cand_owned = (
+            CDP_PORT_MIN <= cand <= CDP_PORT_MAX
+            and cand not in reserved
+            and not any(str(v) == str(cand) for k, v in users.items() if k != name)
+        )
+        if cand_owned:
             if not port_in_use(cand):
                 return cand
+            # TOCTOU 防护：同用户另一个并发任务可能刚好在首次扫描之后启动了该端口的 Chrome
             if profile_dir:
                 active = _find_profile_cdp_port_ready(profile_dir)
                 if active is not None:
-                    if active in reserved:
-                        raise RuntimeError('该用户 Chrome 端口已被其他用户任务占用，无法安全复用')
-                    return active
+                    return _reuse_active(active)
     # 已被**其他用户**占用的端口不再分配（否则两个人都空闲时会拿到同一个端口）
     taken = set(reserved)
     for k, v in users.items():

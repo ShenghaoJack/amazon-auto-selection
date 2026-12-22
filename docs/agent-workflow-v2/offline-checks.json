@@ -1,0 +1,35 @@
+{
+  "kind": "offline-dom",
+  "browserVisualQA": false,
+  "checks": [
+    "JavaScript syntax",
+    "Unique element IDs",
+    "No business API calls",
+    "Initial waiting state and eight stages",
+    "Blank value rejected",
+    "Dirty state blocks confirmation and scenario changes",
+    "Save increments revision",
+    "Confirm resumes standardization",
+    "Stop and resume states",
+    "Resource wait and details drawer",
+    "Completed delivery state",
+    "Stage selection and detail tabs",
+    "Task search and empty state",
+    "Comparison and 21 legacy steps",
+    "Theme switching",
+    "Evidence drawer and Escape",
+    "Multiple running tasks and isolated workspace labels",
+    "Stopping one task preserves unrelated tasks",
+    "Released resources wake waiting tasks",
+    "Concurrency admission remains within demo capacity",
+    "Resume respects an occupied browser resource",
+    "Task detail targets its run ID",
+    "Multi-task filters preserve task-scoped controls"
+  ],
+  "result": "PASS",
+  "limitations": [
+    "No browser layout, responsive screenshot or color contrast verification",
+    "No backend or LangGraph integration",
+    "New-task modal and file download require browser verification"
+  ]
+}

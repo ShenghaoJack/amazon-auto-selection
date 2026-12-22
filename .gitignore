@@ -1,18 +1,25 @@
+# git 忽略
 __pycache__/
-*.py[cod]
-.venv/
-venv/
-node_modules/
+*.pyc
 .pytest_cache/
-.env
-.env.*
-config.yaml
 data/
-outputs/
-logs/
-work/
+tests/pytest_ws/
+tests/pytest_tmp/
+tests/.probe/
+tests/tmp*/
+tests/pytest_out.txt
+probe_root/
+pytest-cache-files-*/
 *.log
-*.xlsx
-*.csv
-*.jsonl
-*.sqlite*
+*.tmp
+# 进程临时目录(core/tempdir.py, 代替易被 RDP 注销/系统清理删除的 Temp\N)
+.runtime/
+
+# 真实配置含密钥/Cookie, 不随代码提交(提交模板见 config.example.yaml)
+config.yaml
+.webui/auth.sqlite3*
+
+# M0 isolated dependency verification and package-install scratch
+work/m0-venv/
+work/m0-pip-temp/
+work/pip-cache/

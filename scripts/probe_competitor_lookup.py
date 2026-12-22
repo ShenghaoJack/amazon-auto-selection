@@ -31,7 +31,7 @@ def main() -> int:
             "arguments": {
                 "request": {
                     "marketplace": "US",
-                    "asins": ["B06A902C65", "B0AF164FCA"],
+                    "asins": ["B00005EBH5", "B00HNTS1PM"],
                     "month": "202607",
                 }
             },

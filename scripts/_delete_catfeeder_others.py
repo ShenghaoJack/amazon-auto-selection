@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""删除 Sheet1 中「产品类型 = 其他非自动喂食用品」的行（当前仅 1 行：行180 B08B9FCE1F）。
+"""删除 Sheet1 中「产品类型 = 其他非自动喂食用品」的行（当前仅 1 行：行180 B0DXV2F5QM）。
 
 安全措施：
   · 先备份 `.bak-before-delete-others.xlsx`
@@ -20,7 +20,7 @@ BASE = "Automatic Cat Feeders-最终销量拆分结果-产品属性提炼版-单
 P = os.path.join(DESK, BASE)
 BAK = P + ".bak-before-delete-others.xlsx"
 TARGET_ROW = 180
-TARGET_ASIN = "B08B9FCE1F"
+TARGET_ASIN = "B0DXV2F5QM"
 TARGET_VAL = "其他非自动喂食用品"
 MARK = "2026-09-29 人工处理"
 
@@ -78,7 +78,7 @@ r = note_ws.max_row + 2
 note_ws.cell(row=r, column=1).value = MARK + "（删行）"
 note_ws.cell(row=r, column=2).value = (
     "删除 Sheet1 中「产品类型 = 其他非自动喂食用品」的行共 1 行：变体 %s"
-    "（SAROSORA Cat Feeder Stainless Steel Bowl，$10.99，父 ASIN B0EC63910C 下的食碗变体）。"
+    "（SAROSORA Cat Feeder Stainless Steel Bowl，$10.99，父 ASIN B0G1YKVYGV 下的食碗变体）。"
     "该行既非自动喂食器、也非耗材，按「Automatic Cat Feeders 只保留自动喂食器」的口径剔除；"
     "删除后 Sheet1 为 %d 行数据。其证据仍保留在「属性证据审计」以备查。"
     % (TARGET_ASIN, last - 1))

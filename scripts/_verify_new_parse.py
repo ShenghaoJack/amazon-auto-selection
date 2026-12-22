@@ -11,7 +11,7 @@ from core.http_client import HttpFetcher
 
 cfg = Config.load("config.cb.yaml")
 http = HttpFetcher(cfg, cookie=str(cfg.get("COOKIE", "") or "") or None)
-resp = http.get("https://www.amazon.com/dp/B03A125F64")
+resp = http.get("https://www.amazon.com/dp/B00005JRI9")
 html = getattr(resp, "text", "") or ""
 print("页面长度:", len(html))
 title, bullets = parse_product_html(html)

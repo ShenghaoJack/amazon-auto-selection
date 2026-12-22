@@ -2,11 +2,11 @@
 """把 3 行食水套装的容量从「取最大（水箱）」改为「食物容量」。
 
 证据（商品标题原文）：
-  行322 B02AC3BD41  Marchul 7L/29 Cups Automatic Cat Feeder & 8L Gravity Water Dispenser Set
+  行322 B0FQNQMPV3  Marchul 7L/29 Cups Automatic Cat Feeder & 8L Gravity Water Dispenser Set
                     → 食物 7 L，水 8 L   （原取最大=8 ❌）
-  行325 B0CD1D2750  Pets Automatic Gravity Feeder Dogs 2.8L Food & 4L Water Dispenser Set
+  行325 B0CH7WQYFV  Pets Automatic Gravity Feeder Dogs 2.8L Food & 4L Water Dispenser Set
                     → 食物 2.8 L，水 4 L （原取最大=4 ❌）
-  行330 B07C8736D1  ... 2.4L Dry Food and 2.6L Water Bowl
+  行330 B0FY2KTMRG  ... 2.4L Dry Food and 2.6L Water Bowl
                     → 食物 2.4 L，水 2.6 L（原取最大=2.6 ❌）
 
 同时改：容量（L）列、属性证据摘要的「容量（原文）」、属性证据审计的提取值+备注。
@@ -28,9 +28,9 @@ MARK = "2026-09-30 人工修正"
 
 # (变体ASIN, 当前列值, 食物容量, 水箱容量)
 FIX = [
-    ("B02AC3BD41", 8, 7, 8),
-    ("B0CD1D2750", 4, 2.8, 4),
-    ("B07C8736D1", 2.6, 2.4, 2.6),
+    ("B0FQNQMPV3", 8, 7, 8),
+    ("B0CH7WQYFV", 4, 2.8, 4),
+    ("B0FY2KTMRG", 2.6, 2.4, 2.6),
 ]
 
 shutil.copy2(P, BAK)
@@ -92,8 +92,8 @@ rr = n.max_row + 2
 n.cell(row=rr, column=1).value = MARK + "（容量口径=食物容量）"
 n.cell(row=rr, column=2).value = (
     "食水套装的容量口径定为**食物容量**（不是两者取大）。据此修正 3 行："
-    "行322 B02AC3BD41 8→7（水 8 L）、行325 B0CD1D2750 4→2.8（水 4 L）、"
-    "行330 B07C8736D1 2.6→2.4（水 2.6 L）。"
+    "行322 B0FQNQMPV3 8→7（水 8 L）、行325 B0CH7WQYFV 4→2.8（水 4 L）、"
+    "行330 B0FY2KTMRG 2.6→2.4（水 2.6 L）。"
     "其余 11 行食水套装的最大值本就是食物容量，无需改动。"
     "非食水套装的多值（同一容量换算成杯/加仑）按 L 口径取值，不受此口径影响。")
 wb.save(P)

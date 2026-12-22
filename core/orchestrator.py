@@ -1,6 +1,6 @@
 """流程编排器 (3.2 执行方式 / 7.3 硬性校验)。
 
-- 全流程 0-20 / 从指定步骤续跑(断点续跑)
+- 全流程 0-21 / 从指定步骤续跑(断点续跑)
 - 步骤标记 DONE 必须以产物实际生成为前提
 - 失败必须阻断流程或显式告警, 禁止静默标成功
 - 每步完成后即时同步归档(3.4 数据保存要求)
@@ -17,25 +17,28 @@ from pathlib import Path
 
 from core import notify
 from core.archive import sync_step_dir, sync_step_files
+from core.branch_schedule import BRAND_EXPANSION_BEFORE, scheduled_branch_log
 from core.config import Config
 from core.errors import EmptyExportPause, WaitingForHuman
 from core.logger import setup_logger
 from core.paths import Paths
 from core.state import RunState, _span_seconds, format_duration
-from steps.ids import MONITOR_STEP, PIPELINE_STEP_NUMBERS, require_step
+from steps.ids import INNOVATION_STEP, MONITOR_STEP, PIPELINE_STEP_NUMBERS, VOC_STEP, require_step
 from core.usage import load_records, summarize_run
 from steps.base import BaseStep, StepContext
 from steps.registry import get_steps
 
 # ---- 登录态依赖表 (2026-09-29): 按步骤精确预检查 ----
 # 亚马逊登录态与卖家精灵登录态是两套完全独立的凭据, COOKIE 只被 HTTP 直连步骤用;
-# 纯本地计算步骤(2/3/4/7/8/14-19)与纯接口步骤(5/6 走 MCP, 用 API key)既不弹浏览器
+# 纯本地计算步骤与纯接口步骤既不弹浏览器
 # 也不读 COOKIE —— 对它们做登录预检查只有副作用: 白拉起浏览器窗口, 还会因**无关的**
 # COOKIE 失效/卖家精灵掉登录把纯本地步骤直接拦死(实例: 2026-09-29 单步跑步骤8 被拦)。
 # 依赖关系与各步实际调用的浏览器一一对应(可用 `ctx.browser(` 全仓核对):
-COOKIE_STEPS = frozenset({1, 10})                      # 亚马逊 COOKIE(纯 HTTP 直连)
-AMAZON_LOGIN_STEPS = frozenset({0, 1, 9, 10})          # amazon 浏览器 Profile
-SELLERSPRITE_LOGIN_STEPS = frozenset({0, 11, 12, 13})  # sellersprite 浏览器 Profile
+COOKIE_STEPS = frozenset({1, 10, 14, BRAND_EXPANSION_BEFORE})
+AMAZON_LOGIN_STEPS = frozenset({0, 1, 9, 10, BRAND_EXPANSION_BEFORE})
+SS_WORKFLOW_STEPS = frozenset({11, 12, 13, BRAND_EXPANSION_BEFORE})
+SELLERSPRITE_LOGIN_STEPS = SS_WORKFLOW_STEPS | {0}
+SS_SESSION_ENDS = frozenset({13, BRAND_EXPANSION_BEFORE})
 # 步骤 0 同时拉起两套: step00.run 内部既调 ensure_amazon_login 也调 ensure_sellersprite_login
 
 
@@ -50,6 +53,10 @@ def _is_step_real_activity(line: str, num: int) -> bool:
     **编排报告行**(它们也含 "步骤 NN" 字样, 但时间是本轮启动时刻,
     若当活动取会虚增 acc——2026-09 修复)。
     """
+    if "[Step19Voc]" in line:
+        return num == VOC_STEP
+    if "[Step17BackupMonitor]" in line:
+        return num == MONITOR_STEP
     if f"[Step{num:02d}" in line:
         return True
     if re.search(r"=== 步骤\s*%d\s+" % num, line):
@@ -90,7 +97,7 @@ def finish_line(state: RunState, seg_delta, now: datetime | None = None,
 
 
 class PipelineRunner:
-    """按 0-20 顺序执行步骤并维护状态。"""
+    """按 0-21 顺序执行步骤并维护状态。"""
 
     def __init__(self, config: Config, dry_run: bool | None = None):
         if dry_run is not None:
@@ -100,6 +107,7 @@ class PipelineRunner:
             raise ValueError("配置缺少 CAT(类目名)")
         self.paths = Paths(config)
         self.log = setup_logger(self.paths.monitor_file("pipeline-progress.log"))
+        self.log.addFilter(scheduled_branch_log)
         self.state = RunState(
             self.paths.monitor_file("step-status.txt"),
             self.paths.monitor_file("step-duration.csv"),
@@ -108,7 +116,7 @@ class PipelineRunner:
         self._ss_workflow_usage = None
 
     def _hold_ss_workflow(self) -> None:
-        """Keep a shared browser alive between steps 11, 12 and 13."""
+        """步骤 11–13 共用会话，确认继续深挖后扩搜另开会话。"""
         if self.config.dry_run or getattr(self, '_ss_workflow_usage', None) is not None:
             return
         from core.ss_auto_close import register
@@ -137,8 +145,12 @@ class PipelineRunner:
         "本轮总共花了多少"就不存在了。
         """
         snap = self.paths.snapshot_dir()
+        if getattr(self, "_snapshot", None) != snap:
+            self.log.info("运行批次=%s 快照=%s 类目=%s 进程=%s", os.environ.get("PIPELINE_RUN_ID") or os.path.basename(snap),
+                          os.path.basename(snap), self.config.cat, os.getpid())
         self._snapshot = snap
-        self.ctx.set_run_id(os.path.basename(snap))
+        self.config.runtime_run_id = os.path.basename(snap)
+        self.ctx.set_run_id(self.config.runtime_run_id)
         return snap
 
     def _sync_after_step(self, step: BaseStep) -> None:
@@ -171,10 +183,10 @@ class PipelineRunner:
                 return self._reset_steps_from(n)
         return self._reset_steps_from(n)
 
-    def _reset_steps_from(self, n: int) -> list[str]:
-        """重置步骤 n..20(含全部下游): 删除对应产物与独立目录 + 重置状态。
+    def _reset_steps_from(self, n: int, *, branch_reset: bool = False) -> list[str]:
+        """重置步骤 n..21(含全部下游): 删除对应产物与独立目录 + 重置状态。
 
-        仅影响 n..20; 上游(0..n-1)数据与状态保留。
+        仅影响 n..21; 上游(0..n-1)数据与状态保留。
         返回被删除的文件/目录清单。监控目录的 step-status/duration/log 保留(仅清状态行);
         monitor-alerts.txt 同样保留但追加 [RESET] 边界行——历史预警不删、
         不随新运行重推企业微信(只推重置之后的新预警, 见 notify.push_alerts)。
@@ -191,6 +203,14 @@ class PipelineRunner:
                 raise ValueError("重置路径超出本运行目录: %s" % path)
             return str(path)
 
+        if n <= 15:
+            # 扩搜排在 15 后。重置 16 不应抹掉已核验的月表。
+            from tools.brand_monthly_split.runner import reset_branch
+            removed.extend(reset_branch(self.ctx, "14.1"))
+        elif n == BRAND_EXPANSION_BEFORE and not branch_reset:
+            # 重置 16–21 只清属性集合及下游，14.1–14.6 扩搜产物与状态保留；
+            # 需要重跑扩搜时请单独重置对应子任务（重置 14.x 卡片）。
+            self.log.info("重置步骤 16–21：保留 14.1–14.6 扩搜产物与状态（如需重跑请重置对应 14.x 子任务）")
         if n <= 16:
             from tools.attr_stability.spec_io import reset_attr_spec
             removed.extend(reset_attr_spec(cat_root))
@@ -211,7 +231,7 @@ class PipelineRunner:
             #   runs/a1,a2.json / 18_标准化/词表聚类报告.json / 交付值校验.json /
             #   规则执行与输出校验.json / 跨属性冲突.json 全部存活)。危害: 下一轮会把**上一轮**的
             #   词表聚类报告当成"当前状态"读(步骤17 的增量判定、Web 面板、步骤18 都读它)。
-            #   监控步骤(20)的 extra 是历史台账, 与 `20_备份与监控` 目录同样**故意保留**。
+            #   监控步骤(21)的 extra 是历史台账, 与 `20_备份与监控` 目录同样**故意保留**。
             if num != MONITOR_STEP and not (n == 18 and num == 18):
                 for extra in step.extra_archive_files:
                     path = local_reset_path(extra)
@@ -237,8 +257,8 @@ class PipelineRunner:
         # ★ 2026-10-22 用户口径 B: 重置步骤时**同步清理归档里的对应步骤目录**。
         #   背景: 归档是"每步完成后 copy2 复制"出来的副本(见 core/archive.sync_step_files)。
         #   只清当前目录会让归档变成**陈旧镜像** —— 用户重置后卡片里仍显示文件(实测报障)。
-        #   现在把归档快照里 n..20 的步骤目录一并删掉, 语义变成"重置 = 当前 + 归档一起清"。
-        #   `MONITOR_STEP`(20/20_备份与监控) 仍然保留: 它是历史台账, 与重置前的预警同样不该丢。
+        #   现在把归档快照里 n..21 的步骤目录一并删掉, 语义变成"重置 = 当前 + 归档一起清"。
+        #   `MONITOR_STEP`(21/20_备份与监控) 仍然保留: 它是历史台账, 与重置前的预警同样不该丢。
         snap = self.paths.latest_snapshot()
         if snap and os.path.isdir(snap):
             from core.paths import STEP_DIR_NAMES
@@ -260,21 +280,7 @@ class PipelineRunner:
                         continue
                     shutil.rmtree(arch_dir, ignore_errors=True)
                     removed.append(arch_dir)
-        status = self.paths.monitor_file("step-status.txt")
-        if os.path.exists(status):
-            kept = []
-            for line in open(status, encoding="utf-8-sig"):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    num = int(line.split("|")[0])
-                except ValueError:
-                    continue
-                if num < n:
-                    kept.append(line)
-            with open(status, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(kept) + "\n")
+        self.state.reset_from(n)
         # 历史预警保留, 但写重置边界: 之后 push_alerts 只推重置后的新预警
         alerts = self.paths.monitor_file("monitor-alerts.txt")
         notify.append_alert(
@@ -285,16 +291,45 @@ class PipelineRunner:
             self.log.info(f"  删除: {p}")
         return removed
 
+    def _has_reusable_monthly_workbook(self) -> bool:
+        """检查 14.6 成品扩搜月表是否已存在且为有效 xlsx（供单步运行步骤 16 直接复用）。"""
+        try:
+            from zipfile import is_zipfile
+            from tools.brand_monthly_split.config import monthly_path
+            p = monthly_path(self.paths.cat_root)
+            return p.is_file() and p.stat().st_size > 0 and is_zipfile(p)
+        except OSError:
+            return False
+
+    def _step16_expansion_login_needs(self) -> tuple[bool, bool, bool]:
+        """动态判定进入步骤 16 前的 14.1–14.6 扩搜分支是否真的需要 (COOKIE, 亚马逊, 卖家精灵) 登录态。
+
+        若单步运行步骤 16 且已有完好扩搜月表，或 14.1–14.6 已全部完成可直接复用（或仅剩纯本地 14.6），
+        返回 (False, False, False)，避免无故弹出浏览器。
+        """
+        if self.config.dry_run:
+            return False, False, False
+        if getattr(self, "_single_step_mode", False) and self._has_reusable_monthly_workbook():
+            return False, False, False
+        try:
+            from tools.brand_monthly_split.branch_control import BranchRun
+            start = BranchRun(self.ctx).first_incomplete()
+        except Exception:
+            return True, True, True
+        if not start or start == "14.6":
+            return False, False, False
+        if start in ("14.4", "14.5"):
+            return False, False, True
+        return True, True, True
+
     def _precheck_login(self, steps: Iterable[int]) -> None:
         """执行前登录态预检查 —— **只检查将要执行的步骤真正依赖的那部分**。
 
         `steps` = 本轮将要执行的已注册步骤号集合(全流程/续跑包含最终体检),
         单步运行传 [num])。依赖表见模块级 `COOKIE_STEPS` /
         `AMAZON_LOGIN_STEPS` / `SELLERSPRITE_LOGIN_STEPS`:
-        - 亚马逊 COOKIE : 步骤 1/10(纯 HTTP 直连)
-        - 亚马逊登录态  : 步骤 0/1/9/10(amazon 浏览器 Profile)
-        - 卖家精灵登录态: 步骤 0/11/12/13(sellersprite 浏览器 Profile)
-        - 其余步骤(2-8/14-19: LLM 与纯本地计算、5/6 走 MCP 接口)一律**直接返回**,
+        - 步骤 14 只用 HTTP 补抓。16 前的品牌扩搜仅在有未完成在线子任务时才检查对应登录态。
+        - 其余无需上述资源的步骤一律**直接返回**,
           连日志都不打 —— 它们不弹浏览器、不读 COOKIE, 检查它们只会白起浏览器,
           并可能因无关的登录态失效把本地步骤拦死(2026-09-29 单步跑步骤8 实例)。
 
@@ -305,9 +340,15 @@ class PipelineRunner:
         if self.config.dry_run:
             return
         todo = {int(n) for n in steps}
-        need_cookie = bool(todo & COOKIE_STEPS)
-        need_amazon = bool(todo & AMAZON_LOGIN_STEPS)
-        need_ss = bool(todo & SELLERSPRITE_LOGIN_STEPS)
+        other = todo - {BRAND_EXPANSION_BEFORE}
+        need_cookie = bool(other & COOKIE_STEPS)
+        need_amazon = bool(other & AMAZON_LOGIN_STEPS)
+        need_ss = bool(other & SELLERSPRITE_LOGIN_STEPS)
+        if BRAND_EXPANSION_BEFORE in todo:
+            ec, ea, es = self._step16_expansion_login_needs()
+            need_cookie = need_cookie or ec
+            need_amazon = need_amazon or ea
+            need_ss = need_ss or es
         if not (need_cookie or need_amazon or need_ss):
             # 纯本地/纯接口步骤: 不做任何登录检查, 也不打日志(避免误导为"检查过了")
             return
@@ -333,7 +374,7 @@ class PipelineRunner:
         self.log.info("登录态预检查通过")
 
     def _precheck_cookie(self) -> None:
-        """COOKIE 有效性检查(HTTP 直连步骤 1/10 前置, 最先执行)。
+        """COOKIE 有效性检查(HTTP 直连步骤 1/10/14 及 16 前扩搜)。
 
         **行为写死(2026-10-08 用户定调)**: 检查照做、失败**放行**, 把"抓得到抓不到"交给兜底链
         `http 直连 → 无头浏览器补抓 → 有头浏览器补抓`。用户原话: "我觉得需要 COOKIE 检查需要放行,
@@ -404,7 +445,7 @@ class PipelineRunner:
         steps = {s.number: s for s in get_steps()}
         min_start = start
         for num in range(0, start):
-            if not self.state.is_finished(num):
+            if self.state.status_of(num) != "DONE":
                 continue
             step = steps.get(num)
             if step is None:
@@ -430,7 +471,7 @@ class PipelineRunner:
             return
         steps = {s.number: s for s in get_steps()}
         for num in range(0, start):
-            if not self.state.is_finished(num):
+            if self.state.status_of(num) != "DONE":
                 continue
             step = steps.get(num)
             if step is None:
@@ -452,6 +493,11 @@ class PipelineRunner:
         self._log_price_source()
         _t0 = datetime.now()
         self._report_interruptions()
+        # 历史项目首次具备扩搜输入时补跑四维分析。
+        if from_step <= INNOVATION_STEP and self.state.status_of(INNOVATION_STEP) == "SKIP":
+            analysis = next((s for s in get_steps() if s.number == INNOVATION_STEP), None)
+            if analysis is not None and not analysis.skip_when(self.ctx):
+                self.state.mark_pending(INNOVATION_STEP)
         start = self.state.first_unfinished(from_step)
         if start is not None and start >= 9 and self._keyword_confirmation_pending():
             self.log.info("⏸ 步骤 8 已完成，请在关键词清单中确认核心大词和长尾词后继续。")
@@ -468,7 +514,7 @@ class PipelineRunner:
         if gate:
             self.log.info("⏸ 等待人工处理: %s", gate['message'])
             return 3
-        if start < 14 and (start > from_step or from_step > 0):
+        if start > from_step or from_step > 0:
             if start > from_step:
                 self.log.info(f"断点续跑: 步骤 {from_step}-{start - 1} 已完成, 从步骤 {start} 开始")
             else:
@@ -482,8 +528,11 @@ class PipelineRunner:
                 if num >= 9 and self._keyword_confirmation_pending():
                     self._log_run_summary("⏸ 步骤 8 完成，请确认关键词清单后继续")
                     return 3
+                # 单独补跑四维分析时，沿用已完成的 VOC，避免重复采集和计费。
+                if start == INNOVATION_STEP and num == VOC_STEP and self.state.status_of(num) == "DONE":
+                    continue
                 if skip_finished and self.state.is_finished(num):
-                    if num == 13:
+                    if num in SS_SESSION_ENDS:
                         self._release_ss_workflow()
                     continue
                 gate = self._blocking_manual_gate(num)
@@ -494,7 +543,10 @@ class PipelineRunner:
                 if step is None:
                     self.log.error(f"步骤 {num} 未注册")
                     return 2
-                if num in (11, 12, 13):
+                step_uses_ss = (num in SS_WORKFLOW_STEPS) and (
+                    num != BRAND_EXPANSION_BEFORE or self._step16_expansion_login_needs()[2]
+                )
+                if step_uses_ss:
                     self._hold_ss_workflow()
                 # 步骤 0 自己完成两站登录检查；其余步骤只在实际执行前检查自身依赖。
                 # 避免步骤 11 的卖家精灵问题阻断与之无关的步骤 9/10。
@@ -505,14 +557,15 @@ class PipelineRunner:
                     self._log_run_summary(f"步骤 {num:02d} 执行前登录检查失败")
                     return 2
                 code = self._run_one(step)
-                if num in (0, 13):
-                    self._release_ss_workflow()
+                if num == 0 or (num in SS_SESSION_ENDS and (num != BRAND_EXPANSION_BEFORE or step_uses_ss)):
                     if not self.config.dry_run:
                         try:
                             from core.ss_auto_close import request_close
                             request_close(str(self.config.get('SS_CDP_URL', '') or ''), self.log.info)
                         except Exception as exc:
-                            self.log.warning('步骤%02d结束，关闭浏览器时发生异常（不影响产物）: %s', num, type(exc).__name__)
+                            self.log.warning('步骤%02d结束，关闭卖家精灵浏览器时发生异常（不影响产物）: %s', num, type(exc).__name__)
+                    if num in SS_SESSION_ENDS:
+                        self._release_ss_workflow()
                 if code == 3:
                     # ★ 等待人工确认（方案 A 的两个停点）：不是失败，正常"暂停"。
                     #   退出码 3 与 2（失败）区分，供页面/脚本判断"该去确认了"。
@@ -528,14 +581,13 @@ class PipelineRunner:
             self._log_run_summary("被中断(Ctrl+C), 中断步骤已标记 INTERRUPTED")
             raise
         finally:
-            had_ss_usage = getattr(self, '_ss_workflow_usage', None) is not None
-            self._release_ss_workflow()
-            if had_ss_usage and not self.config.dry_run:
+            if getattr(self, '_ss_workflow_usage', None) is not None and not self.config.dry_run:
                 try:
                     from core.ss_auto_close import request_close
                     request_close(str(self.config.get('SS_CDP_URL', '') or ''), self.log.info)
                 except Exception as exc:
                     self.log.warning('流程结束，关闭卖家精灵浏览器时发生异常（不影响产物）: %s', type(exc).__name__)
+            self._release_ss_workflow()
         self._log_run_summary("全部步骤完成")
         # 耗时口径(2026-09-15 统一为"累计执行时长") : 必须与 webui 看板一致, 否则
         # "中断→续跑→再中断→再续跑"分多段跑完时, 只报本进程段会严重少报
@@ -564,9 +616,17 @@ class PipelineRunner:
         失败前往往已经调用过 LLM(烧了 token), 不记就会系统性漏掉"失败重跑的成本"。
         """
         try:
-            text = self.ctx.finish_step(num, status)
-            if text:
-                self.log.info(text)
+            self.ctx.finish_step(num, status)
+            if num == VOC_STEP:
+                meter = self.ctx.usage()
+                if meter.enabled and meter.jsonl_path and os.path.isfile(meter.jsonl_path):
+                    from tools.voc.phase_usage import summarize
+                    from tools.voc.opportunity import save
+                    report = summarize(meter.jsonl_path, meter.run_id, os.getpid())
+                    save(Path(self.paths.monitor_file("VOC阶段用量.json")), report)
+                    for phase, usage in report["phases"].items():
+                        self.log.info("步骤20阶段用量 %s：%d次，输入%d / 输出%d tokens，预估%.4f元" %
+                                      (phase, usage["calls"], usage["input_tokens"], usage["output_tokens"], usage["cost_cny"]))
         except Exception as exc:  # noqa: BLE001 — 记账失败不得影响步骤状态判定
             self.log.warning(f"步骤 {num:02d} 用量记账失败: {type(exc).__name__}: {exc}")
 
@@ -580,7 +640,7 @@ class PipelineRunner:
     def _sync_monitor_to_snapshot(self) -> None:
         """收尾再同步一次监控目录(2026-09-28)。
 
-        账本的 `run-summary` 是在步骤19 的归档同步**之后**才追加的 —— 不补这一下,
+        账本的 `run-summary` 是在步骤21 的归档同步**之后**才追加的 —— 不补这一下,
         归档里的 `llm-usage.jsonl` 会缺最后一行(归档是交付物, 应自包含)。
         """
         if not getattr(self, "_snapshot", None):
@@ -634,7 +694,7 @@ class PipelineRunner:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         titles = {s.number: s.title for s in get_steps()}
         alerts = self.paths.monitor_file("monitor-alerts.txt")
-        # 步骤号从注册表派生(不再写死 range(20)): 新增步骤(如步骤19 VOC)自动纳入中断标记
+        # 步骤号从注册表派生(不再写死 range(20)): 新增步骤(如步骤20 VOC)自动纳入中断标记
         for num in sorted(titles):
             if self.state.status_of(num) == "RUNNING":
                 self.state.mark_interrupted(num, f"运行被中断(Ctrl+C), 中断于 {now}")
@@ -661,8 +721,81 @@ class PipelineRunner:
         exec_sec = max(0.0, wall - wait)
         return format_duration(exec_sec)
 
+    def _execute_expansion(self, sid: str | None = None) -> int:
+        """串行执行扩搜。用量账本沿用整数步骤 14，进度、文件、耗时由分支单独登记。"""
+        from tools.brand_monthly_split.runner import collect_after_review, run_branch_step
+        label = sid or "14.1–14.6"
+        self.ctx.reset_step_wait()
+        self.ctx.begin_step(14)
+        status = "INTERRUPTED"
+        try:
+            if sid is None:
+                self.log.info("步骤 15 已确认，检查品牌扩搜 14.1–14.6 及断点")
+                monthly = collect_after_review(self.ctx, reuse_completed=True, log=self.log.info)
+                self.log.info("品牌扩搜 14.1–14.6 完成，进入属性集提取。月表 %s", monthly)
+            else:
+                # 先校验前置文件。仅在真正开始重跑时作废下游状态，保留 16–21 的旧文件。
+                run_branch_step(self.ctx, sid, before_run=lambda: self.state.reset_from(BRAND_EXPANSION_BEFORE))
+            status = "DONE"
+            return 0
+        except WaitingForHuman as exc:
+            status = "WAITING"
+            self.log.info("扩搜 %s 暂停，等待人工处理：%s", label, exc)
+            return 3
+        except Exception as exc:
+            status = "FAILED"
+            msg = f"品牌扩搜 {label} 失败，未进入步骤 16：{exc}"
+            self.log.exception(msg)
+            notify.append_alert(self.paths.monitor_file("monitor-alerts.txt"), notify.CRIT, msg)
+            notify.push_wecom(self.config.get("WECOM_WEBHOOK", ""), notify.with_context(msg, self.config))
+            notify.popup_critical(msg)
+            return 2
+        finally:
+            self._log_step_usage(14, status)
+
+    def run_branch_step(self, sid: str) -> int:
+        from tools.brand_monthly_split.config import SUBTASK_IDS
+        if sid not in SUBTASK_IDS or self.ctx.dry_run:
+            raise ValueError("请选择 14.1–14.6 中的一个子步骤并使用真实运行")
+        gate = self._blocking_manual_gate(BRAND_EXPANSION_BEFORE)
+        if gate:
+            self.log.info("⏸ 等待人工处理: %s", gate["message"])
+            return 3
+        # 复用对应抓取器的登录检查，避免为了本地筛选或计算启动浏览器。
+        login = {"14.2": 12, "14.3": 10, "14.4": 12, "14.5": 11}.get(sid)
+        uses_ss = login in SS_WORKFLOW_STEPS
+        if uses_ss:
+            self._hold_ss_workflow()
+        try:
+            if login and not self._precheck_step_login(login):
+                return 3 if getattr(self, "_login_waiting_for_admin", False) else 2
+            return self._execute_expansion(sid)
+        finally:
+            if uses_ss:
+                self._release_ss_workflow()
+
+    def reset_branch(self, sid: str) -> None:
+        from tools.attr_stability.export_state import reset_guard
+        from tools.brand_monthly_split.runner import reset_branch
+        with reset_guard(self.paths.cat_root):
+            removed = list(reset_branch(self.ctx, sid))
+            # 重置分支同样要把 16–21 的产物与状态一起清掉（下游有运行步骤，不能只标记待执行）
+            removed.extend(self._reset_steps_from(BRAND_EXPANSION_BEFORE, branch_reset=True))
+        self.log.info("从 %s 重置扩搜：清理 %d 个分支/下游产物，16–21 已清空并置为待执行", sid, len(removed))
+
     def _run_one(self, step: BaseStep) -> int:
         num = step.number
+        if num == BRAND_EXPANSION_BEFORE and not self.ctx.dry_run:
+            if getattr(self, "_single_step_mode", False) and self._has_reusable_monthly_workbook():
+                from tools.brand_monthly_split.config import monthly_path
+                self.log.info("单步运行步骤 16：复用已有扩搜月表 %s（不重跑 14.1–14.6）", monthly_path(self.paths.cat_root))
+            else:
+                # 兼容旧版本在扩搜前便写入 RUNNING 的中断现场。
+                if self.state.status_of(num) == "RUNNING":
+                    self.state.mark_pending(num)
+                code = self._execute_expansion()
+                if code:
+                    return code
         # 强杀残留(RUNNING 无结束): 以日志中该步最后活动时间近似中断时刻, 供重跑并入累计
         self.state.start_step(num, end_hint=self._stale_end_hint(num))
         self.ctx.reset_step_wait()  # 每步等待计数从 0 开始(等待不计入步骤耗时)
@@ -675,6 +808,9 @@ class PipelineRunner:
             self._sync_after_step(step)
             return 0
         try:
+            # 每步开始前重建可能被 RDP 注销/系统清理删掉的临时目录(见 core/tempdir.py)
+            from core.tempdir import ensure_tempdirs
+            ensure_tempdirs()
             step.validate_upstream(self.ctx)
             step.run(self.ctx)
         except WaitingForHuman as exc:
@@ -730,12 +866,7 @@ class PipelineRunner:
         self.state.mark_done(num)
         dur_text = self._step_duration_text(num)
         self.log.info(f"步骤 {num:02d} 完成(DONE)(耗时 {dur_text})")
-        if num in (0, 13) and not self.config.dry_run:
-            try:
-                from core.ss_auto_close import request_close
-                request_close(str(self.config.get('SS_CDP_URL', '') or ''), self.log.info)
-            except Exception as exc:
-                self.log.warning('步骤%02d完成，关闭浏览器时发生异常（不影响产物）: %s', num, type(exc).__name__)
+        # 卖家精灵会话由 run / run_single 统一释放。
         self._log_step_usage(num, "DONE")
         self._sync_after_step(step)
         if num == 8 and not getattr(self, "_refreshing_keywords", False):
@@ -950,7 +1081,7 @@ class PipelineRunner:
         return best
 
     def _log_run_summary(self, note: str) -> None:
-        """收尾运行小结: 20 步状态分组打印, 失败/中断步骤单列并给出重跑命令。
+        """收尾运行小结: 全部步骤状态分组打印, 失败/中断步骤单列并给出重跑命令。
 
         机制可见性: 一眼看出本轮哪些步骤 完成/跳过/失败/中断/未执行,
         以及"单步重跑 / run 续跑"该怎么敲。
@@ -979,23 +1110,7 @@ class PipelineRunner:
         self._sync_monitor_to_snapshot()
 
     def run_single(self, num: int) -> int:
-        if num not in (0, 11, 12, 13):
-            return self._run_single_impl(num)
-        if num in (11, 12, 13):
-            self._hold_ss_workflow()
-        try:
-            return self._run_single_impl(num)
-        finally:
-            self._release_ss_workflow()
-            if not self.config.dry_run:
-                try:
-                    from core.ss_auto_close import request_close
-                    request_close(str(self.config.get('SS_CDP_URL', '') or ''), self.log.info)
-                except Exception as exc:
-                    self.log.warning('步骤%02d结束，关闭浏览器时发生异常（不影响产物）: %s', num, type(exc).__name__)
-
-    def _run_single_impl(self, num: int) -> int:
-        """单独运行某个步骤(独立审查入口)。"""
+        """先核对人工确认，再为单步准备浏览器。"""
         if num >= 9 and self._keyword_confirmation_pending():
             self.log.info("⏸ 请先确认步骤 8 的关键词清单。")
             return 3
@@ -1003,6 +1118,30 @@ class PipelineRunner:
         if gate:
             self.log.info("⏸ 等待人工处理: %s", gate['message'])
             return 3
+        self._single_step_mode = True
+        try:
+            single_needs_ss = (num in SELLERSPRITE_LOGIN_STEPS) and (
+                num != BRAND_EXPANSION_BEFORE or self._step16_expansion_login_needs()[2]
+            )
+            if not single_needs_ss:
+                return self._run_single_impl(num)
+            if num in SS_WORKFLOW_STEPS:
+                self._hold_ss_workflow()
+            try:
+                return self._run_single_impl(num)
+            finally:
+                if not self.config.dry_run:
+                    try:
+                        from core.ss_auto_close import request_close
+                        request_close(str(self.config.get('SS_CDP_URL', '') or ''), self.log.info)
+                    except Exception as exc:
+                        self.log.warning('单步 %02d 结束，关闭卖家精灵浏览器时发生异常: %s', num, type(exc).__name__)
+                self._release_ss_workflow()
+        finally:
+            self._single_step_mode = False
+
+    def _run_single_impl(self, num: int) -> int:
+        """单独运行某个步骤(独立审查入口)。"""
         steps = {s.number: s for s in get_steps()}
         step = steps.get(num)
         if step is None:
@@ -1014,9 +1153,7 @@ class PipelineRunner:
             self.log.info(f"  -> 单步重跑: 上次状态 {cur}, 本次重新执行该步")
         elif cur == "DONE":
             self.log.info("  -> 该步已 DONE, 单步运行会强制重新执行(覆盖旧产物)")
-        # 单步运行只检查**这一步自己**依赖的登录态: 纯本地步骤(2/3/4/7/8/14-19)与
-        # MCP 接口步骤(5/6)不弹浏览器也不读 COOKIE, 由 _precheck_login 依赖表直接跳过;
-        # 步骤 0/1/9/10 查亚马逊, 0/11/12/13 查卖家精灵, 1/10 另查 COOKIE
+        # 单步与全流程共用登录依赖表。
         if not self._precheck_step_login(num):
             if getattr(self, '_login_waiting_for_admin', False):
                 self._log_run_summary(f"步骤 {num:02d} 等待管理员重新登录亚马逊")
@@ -1110,7 +1247,7 @@ class PipelineRunner:
             self.log.warning(f"LLM 账本保留失败(不阻断重置): {exc}")
 
     def snapshot_all(self) -> str:
-        """手动完整快照: 所有步骤产物归位到 00-20 目录(每次新建一轮)。"""
+        """手动完整快照: 所有步骤产物归位到 00-21 目录(每次新建一轮)。"""
         snap = self.paths.new_snapshot_dir()
         for step in get_steps():
             step.bind_cat(self.ctx)

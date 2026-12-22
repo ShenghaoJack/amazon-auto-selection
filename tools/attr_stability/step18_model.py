@@ -558,6 +558,676 @@ def audit_negatives(llm, items, progress=None, batch=20):
     return verdict
 
 
+_NON_TYPE_DIM_CANDIDATES = {"颜色", "商品尺寸", "商品重量"}
+_META_TYPE_ATTRS = {"产品类型", "产品细分类型"}
+_CLEAN_BOOL_VALUES = {"是", "否", "未明确", "不适用", ""}
+
+
+def scan_standardization_candidates(state) -> dict:
+    """扫描当前版本全部属性唯一值分布，自动过滤已干净的布尔/单值规范列，输出待审查清单。"""
+    attrs = [a for a in (state.get("attributes") or []) if isinstance(a, dict) and a.get("name")]
+    rows = list(state.get("rows") or [])
+    total = len(rows)
+    clean: list[dict] = []
+    candidates: list[dict] = []
+
+    for a in attrs:
+        name = a["name"]
+        if name in _META_TYPE_ATTRS:
+            continue
+        counts: dict[str, int] = {}
+        for row in rows:
+            cell = (row.get("attributes") or {}).get(name) or {}
+            v = value(cell.get("value"))
+            counts[v] = counts.get(v, 0) + 1
+        sorted_vals = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        non_unknown = [(k, c) for k, c in sorted_vals if not unknown(k)]
+        all_keys = set(counts.keys())
+
+        all_preview = "、".join(f"{k or '(空)'}({c})" for k, c in sorted_vals[:15])
+        if all_keys <= _CLEAN_BOOL_VALUES:
+            clean.append({
+                "attribute": name,
+                "dim": str(a.get("dim") or ""),
+                "reason": "纯三态布尔列（仅含 是/否/未明确/不适用）",
+                "distinct_count": len(non_unknown),
+                "values_preview": all_preview,
+                "values": [{"value": k, "count": c} for k, c in sorted_vals],
+            })
+            continue
+        if len(non_unknown) <= 1:
+            clean.append({
+                "attribute": name,
+                "dim": str(a.get("dim") or ""),
+                "reason": "有效取值 ≤ 1 种，无需归并",
+                "distinct_count": len(non_unknown),
+                "values_preview": all_preview,
+                "values": [{"value": k, "count": c} for k, c in sorted_vals],
+            })
+            continue
+
+        val_items = [{"value": k, "count": c} for k, c in non_unknown]
+        top_preview = "、".join(f"{k}({c})" for k, c in non_unknown[:30])
+        if len(non_unknown) > 30:
+            top_preview += f" …共{len(non_unknown)}种"
+        candidates.append({
+            "attribute": name,
+            "dim": str(a.get("dim") or ""),
+            "shape": str(a.get("shape") or ""),
+            "unit": str(a.get("unit") or ""),
+            "distinct_count": len(non_unknown),
+            "known_rows": sum(c for _, c in non_unknown),
+            "total_rows": total,
+            "values": val_items,
+            "dirty_summary": top_preview,
+        })
+
+    return {"total_rows": total, "clean": clean, "candidates": candidates}
+
+
+def _chunk_by_values(items: list[dict], max_attrs: int, max_values: int = 120) -> list[list[dict]]:
+    """按属性数和唯一值总数双重上限分批，避免高基数属性被截断或撑爆输出 token。"""
+    batches: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_vals = 0
+    for it in items:
+        v_cnt = len(it.get("values") or [])
+        if cur and (len(cur) >= max_attrs or cur_vals + v_cnt > max_values):
+            batches.append(cur)
+            cur = []
+            cur_vals = 0
+        cur.append(it)
+        cur_vals += v_cnt
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def generate_standardization_plan(llm, state, *, progress=None, batch=6) -> dict:
+    """由大模型扫描候选属性全部唯一值分布，输出「属性名 | 异常/待归并取值 | 建议标准值方案 + 初始映射」建议表。"""
+    scanned = scan_standardization_candidates(state)
+    candidates = scanned["candidates"]
+    clean = list(scanned["clean"])
+    items: list[dict] = []
+
+    if not candidates:
+        return {
+            "cat": str(state.get("cat") or ""),
+            "total_rows": scanned["total_rows"],
+            "clean_attrs": clean,
+            "items": [],
+        }
+
+    done_cnt = 0
+    for part in _chunk_by_values(candidates, max_attrs=max(1, int(batch or 6)), max_values=120):
+        done_cnt += len(part)
+        if progress:
+            progress("大模型扫描并生成标准值建议表：%d/%d 个属性" % (done_cnt, len(candidates)))
+        payload = [
+            {
+                "attribute": c["attribute"],
+                "dim": c["dim"],
+                "shape": c["shape"],
+                "unit": c["unit"],
+                "values": [{"v": x["value"], "n": x["count"]} for x in c["values"]],
+            }
+            for c in part
+        ]
+        prompt = f"""你是资深电商商品数据标准化专家。请审查类目【{state.get('cat', '')}】以下属性的**全部唯一值分布**（已过滤纯布尔列），逐一检查 `values` 中的**每一个取值（不得遗漏任何低频/长尾值）**，判断是否存在同义词分散、单位混杂、词序不一致、大小写/中英文混杂、过细碎片取值或**跨属性错位脏值**，并给出简洁清晰的「建议标准值方案」与完整确定性归并映射。
+
+【审查规则】
+1. 若该属性所有取值都已规范统一、无需改动，标记 `status: "already_clean"`，`proposal` 写 `"取值已规范，无需修改"`，`mapping` 留 `{{}}`；
+2. 若存在待归并/待清洗取值，标记 `status: "needs_fix"`：
+   - `dirty_summary`：用简洁中文列出当前主要异常/待归并取值及频次（如 `ABS塑料(28)、PP塑料(12)、塑料(61)`）；
+   - `proposal`：用 1 句业务人员一眼看懂的话写清建议标准值方案（如 `各类塑料(ABS/PP/PET)统一归为「塑料」；保留「不锈钢」「陶瓷」` 或 `统一主单位为 g，oz/cup 按换算公式转为 g；非重量/错位描述归为未明确`），方便人工直接修改这句话；
+   - `mapping`：必须**覆盖 `values` 中每一个需要修改的原值**（包括频次为 1 的长尾值！只写需要改变的原值，key 必须精确匹配输入中的原值 `v`，不要编造不存在的原值）。
+3. **跨属性错位/口径脏值处理**：若某取值明显不属于本属性口径（例如在「单份出粮重量」里出现 `1g精度`，或在「供电方式」里出现 `2.4G+5G双频WiFi`），必须将其映射为 `"未明确"`；严禁把属于本属性的正常有效取值清空为 `"未明确"` 或空串。
+4. 严禁合并语义本质不同的选项（例如 `不锈钢` 与 `陶瓷`、`WiFi` 与 `蓝牙`）。
+
+严格输出 JSON（必须覆盖输入的每个 attribute）：
+{{
+  "items": [
+    {{
+      "attribute": "属性名",
+      "status": "needs_fix 或 already_clean",
+      "dirty_summary": "待归并取值(频次)摘要",
+      "proposal": "一句话建议标准值方案",
+      "mapping": {{"原值1": "标准值1"}}
+    }}
+  ]
+}}
+
+待审查属性（共 {len(part)} 个）：
+{_json(payload)}
+"""
+        raw = llm.chat_json(prompt, temperature=0, max_tokens=6000)
+        raw_items = (raw.get("items") if isinstance(raw, dict) else []) or []
+        by_name = {
+            str(it.get("attribute") or "").strip(): it
+            for it in raw_items
+            if isinstance(it, dict) and str(it.get("attribute") or "").strip()
+        }
+        for c in part:
+            attr = c["attribute"]
+            real_vals = {x["value"] for x in c["values"]}
+            got = by_name.get(attr) or {}
+            raw_map = got.get("mapping") if isinstance(got.get("mapping"), dict) else {}
+            clean_map: dict[str, str] = {}
+            for k, v in raw_map.items():
+                sk = value(k)
+                sv = value(v)
+                if sk in real_vals and sv and sv != sk:
+                    clean_map[sk] = sv
+            status = str(got.get("status") or "").strip()
+            if status not in ("needs_fix", "already_clean"):
+                status = "needs_fix" if clean_map else "already_clean"
+            if status == "already_clean" and clean_map:
+                status = "needs_fix"
+            proposal_txt = str(got.get("proposal") or "").strip()
+            if not proposal_txt:
+                proposal_txt = (
+                    "、".join(f"{k}→{v}" for k, v in list(clean_map.items())[:6])
+                    if clean_map else "取值已规范，无需修改"
+                )
+            dirty_txt = str(got.get("dirty_summary") or "").strip() or c["dirty_summary"]
+            items.append({
+                "attribute": attr,
+                "dim": c["dim"],
+                "shape": c["shape"],
+                "unit": c["unit"],
+                "distinct_count": c["distinct_count"],
+                "known_rows": c["known_rows"],
+                "dirty_summary": dirty_txt,
+                "all_values_preview": c["dirty_summary"],
+                "values": c["values"],
+                "status": status,
+                "proposal": proposal_txt,
+                "original_proposal": proposal_txt,
+                "mapping": clean_map,
+                "checked": status == "needs_fix",
+            })
+
+    # 将 needs_fix 排在前面，方便人工优先核对
+    items.sort(key=lambda x: (0 if x["status"] == "needs_fix" else 1, x["dim"], x["attribute"]))
+    return {
+        "cat": str(state.get("cat") or ""),
+        "total_rows": scanned["total_rows"],
+        "clean_attrs": clean,
+        "items": items,
+    }
+
+
+def compile_standardization_plan(llm, state, plan_items, *, progress=None, batch=5) -> tuple[dict[str, dict[str, str]], list[dict]]:
+    """将人工确认/编辑后的「建议标准值方案表」编译为确定性 {属性: {原值: 标准值}} 映射。
+
+    - 若方案文本未被人工修改且自带有效 mapping：零 LLM 调用直接复用；
+    - 若人工修改了方案文本或缺少初始 mapping：调用 LLM 按最新方案编译为精确映射。
+    """
+    rows = list(state.get("rows") or [])
+    attr_names = {a["name"] for a in (state.get("attributes") or []) if isinstance(a, dict) and a.get("name")}
+    real_values_by_attr: dict[str, dict[str, int]] = {}
+    for a in attr_names:
+        cnt: dict[str, int] = {}
+        for r in rows:
+            v = value(((r.get("attributes") or {}).get(a) or {}).get("value"))
+            if not unknown(v):
+                cnt[v] = cnt.get(v, 0) + 1
+        real_values_by_attr[a] = cnt
+
+    mappings: dict[str, dict[str, str]] = {}
+    warnings: list[dict] = []
+    need_compile: list[dict] = []
+
+    for raw_it in (plan_items or []):
+        if not isinstance(raw_it, dict) or raw_it.get("checked") is False:
+            continue
+        attr = str(raw_it.get("attribute") or "").strip()
+        if not attr or attr not in attr_names:
+            continue
+        proposal_txt = str(raw_it.get("proposal") or "").strip()
+        orig_txt = str(raw_it.get("original_proposal") or "").strip()
+        edited = bool(raw_it.get("edited")) or (proposal_txt != orig_txt)
+        preset = raw_it.get("mapping") if isinstance(raw_it.get("mapping"), dict) else {}
+        real_vals = real_values_by_attr.get(attr) or {}
+
+        if not edited and preset:
+            clean_map = {
+                value(k): value(v)
+                for k, v in preset.items()
+                if value(k) in real_vals and value(v) and value(v) != value(k)
+            }
+            if clean_map:
+                mappings[attr] = clean_map
+                continue
+        if proposal_txt and proposal_txt != "取值已规范，无需修改":
+            sorted_vals = sorted(real_vals.items(), key=lambda kv: (-kv[1], kv[0]))
+            need_compile.append({
+                "attribute": attr,
+                "proposal": proposal_txt,
+                "values": [{"v": k, "n": c} for k, c in sorted_vals],
+            })
+
+    if need_compile:
+        if llm is None:
+            raise ValueError("存在人工编辑的标准值方案，需要大模型将其编译为精确映射")
+        done_cnt = 0
+        for part in _chunk_by_values(need_compile, max_attrs=max(1, int(batch or 5)), max_values=120):
+            done_cnt += len(part)
+            if progress:
+                progress("正在按人工调整的方案编译标准值映射：%d/%d 个属性" % (done_cnt, len(need_compile)))
+            prompt = f"""你是严谨的商品数据标准化规则编译器。请严格按照人工确认的「最终标准值方案」，逐一检查每个属性下**所有真实存在的原值（包括频次为 1 的长尾值，绝不遗漏）**并精确映射为标准值。
+
+【编译规则】
+1. 必须严格遵照 `proposal` 的要求执行归并、改名、单位统一、词序规范或错位脏值清理；
+2. `mapping` 的 key 必须精确来自输入 `values` 中的原值 `v`，只输出需要改变的原值；
+3. 如果某原值按方案无需变动，不要写入 `mapping`；若某原值按方案属于错位脏值/非本属性口径需要清空，可将其映射为 `"未明确"`，严禁把正常值误清为空串或 `"未明确"`。
+
+严格输出 JSON：
+{{
+  "mappings": {{
+    "属性名1": {{"原值A": "标准值A"}},
+    "属性名2": {{"原值B": "标准值B"}}
+  }}
+}}
+
+待编译属性（共 {len(part)} 个）：
+{_json(part)}
+"""
+            raw = llm.chat_json(prompt, temperature=0, max_tokens=6000)
+            got_maps = (raw.get("mappings") if isinstance(raw, dict) else {}) or {}
+            for item in part:
+                attr = item["attribute"]
+                real_vals = real_values_by_attr.get(attr) or {}
+                raw_m = got_maps.get(attr) if isinstance(got_maps.get(attr), dict) else {}
+                clean_m: dict[str, str] = {}
+                for k, v in raw_m.items():
+                    sk, sv = value(k), value(v)
+                    if sk in real_vals and sv and sv != sk:
+                        clean_m[sk] = sv
+                if clean_m:
+                    mappings[attr] = clean_m
+                else:
+                    warnings.append({
+                        "row_id": "",
+                        "attribute": attr,
+                        "reason": "方案未匹配到需要变更的取值，已保持原值",
+                        "proposed_value": item["proposal"],
+                        "basis": "",
+                    })
+
+    return mappings, warnings
+
+
+def build_product_type_profile(state, key_attributes=None) -> dict:
+    """汇总全表已标注属性的值分布与高频共现组合，供大模型定义互斥产品类型。"""
+    attrs = [a for a in (state.get("attributes") or []) if isinstance(a, dict) and a.get("name")]
+    attr_map = {a["name"]: a for a in attrs}
+    rows = list(state.get("rows") or [])
+    if not rows:
+        raise ValueError("当前工作区没有商品行，无法重定义产品类型")
+
+    locked: list[str] = []
+    if key_attributes:
+        seen_k: set[str] = set()
+        for raw_k in key_attributes:
+            k = str(raw_k or "").strip()
+            if not k or k == "产品类型":
+                continue
+            if k not in attr_map:
+                raise ValueError(f"指定的关键属性不存在: {k}")
+            if k not in seen_k:
+                seen_k.add(k)
+                locked.append(k)
+
+    total = len(rows)
+    cur_counts: dict[str, int] = {}
+    candidates: list[dict] = []
+    for a in attrs:
+        name = a["name"]
+        if name == "产品细分类型":
+            continue
+        counts: dict[str, int] = {}
+        known_n = 0
+        for row in rows:
+            cell = (row.get("attributes") or {}).get(name) or {}
+            v = value(cell.get("value"))
+            if unknown(v):
+                continue
+            known_n += 1
+            counts[v] = counts.get(v, 0) + 1
+        sorted_vals = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if name == "产品类型":
+            cur_counts = dict(sorted_vals[:20])
+            continue
+        candidates.append({
+            "name": name,
+            "dim": str(a.get("dim") or ""),
+            "shape": str(a.get("shape") or ""),
+            "coverage": round(known_n / total, 3),
+            "distinct_count": len(counts),
+            "top_values": [{"value": k, "count": c} for k, c in sorted_vals[:10]],
+        })
+
+    if locked:
+        combo_attrs = locked[:5]
+        # 保留锁定属性并排在最前，其余按覆盖率补充供上下文参考
+        locked_set = set(locked)
+        candidates.sort(key=lambda c: (
+            0 if c["name"] in locked_set else 1,
+            -c["coverage"],
+            c["distinct_count"],
+            c["name"],
+        ))
+    else:
+        filtered = [
+            c for c in candidates
+            if c["name"] not in _NON_TYPE_DIM_CANDIDATES and c["shape"] != "raw_size"
+        ]
+        pool = filtered if len(filtered) >= 2 else candidates
+        pool_sorted = sorted(
+            pool,
+            key=lambda c: (
+                0 if (c["coverage"] >= 0.20 and 2 <= c["distinct_count"] <= 20) else 1,
+                -c["coverage"],
+                abs(c["distinct_count"] - 5),
+                c["name"],
+            ),
+        )
+        qualified = [c["name"] for c in pool_sorted if c["coverage"] >= 0.20 and 2 <= c["distinct_count"] <= 20]
+        combo_attrs = qualified[:5] if len(qualified) >= 2 else [c["name"] for c in pool_sorted[:4]]
+        candidates.sort(key=lambda c: (
+            0 if c["name"] in set(combo_attrs) else 1,
+            0 if c["name"] not in _NON_TYPE_DIM_CANDIDATES else 1,
+            -c["coverage"],
+            c["name"],
+        ))
+
+    combo_groups: dict[tuple[str, ...], dict] = {}
+    for row in rows:
+        row_attrs = row.get("attributes") or {}
+        vals = tuple(
+            (value((row_attrs.get(k) or {}).get("value")) or "未明确")
+            if not unknown(value((row_attrs.get(k) or {}).get("value"))) else "未明确"
+            for k in combo_attrs
+        )
+        grp = combo_groups.get(vals)
+        if grp is None:
+            grp = {
+                "attrs": {k: v for k, v in zip(combo_attrs, vals)},
+                "count": 0,
+                "sample_titles": [],
+            }
+            combo_groups[vals] = grp
+        grp["count"] += 1
+        if len(grp["sample_titles"]) < 2:
+            t = str((row.get("input") or {}).get("标题") or "").strip()[:100]
+            if t and t not in grp["sample_titles"]:
+                grp["sample_titles"].append(t)
+
+    top_combos = sorted(combo_groups.values(), key=lambda g: (-g["count"], tuple(g["attrs"].values())))[:25]
+    cur_dist = [{"value": k, "count": c} for k, c in cur_counts.items()]
+
+    return {
+        "cat": str(state.get("cat") or ""),
+        "total_rows": total,
+        "locked_key_attributes": locked,
+        "candidate_attributes": candidates[:25],
+        "combo_attributes": combo_attrs,
+        "top_combos": top_combos,
+        "current_distribution": cur_dist,
+    }
+
+
+def define_product_types_from_attrs(llm, state, *, key_attributes=None, guidance="", progress=None) -> dict:
+    """基于全表已标关键属性分布与高频组合，让大模型设计互斥且有明确判定边界的产品类型体系。"""
+    profile = build_product_type_profile(state, key_attributes=key_attributes)
+    if progress:
+        progress("正在汇总全表关键属性分布并归纳互斥产品类型")
+
+    attr_names = {a["name"] for a in (state.get("attributes") or []) if isinstance(a, dict) and a.get("name")}
+    locked = profile["locked_key_attributes"]
+    cand_lines = [
+        f"- {c['name']}（覆盖 {c['coverage']*100:.0f}%，{c['distinct_count']} 种值）："
+        + " / ".join(f"{tv['value']}({tv['count']})" for tv in c["top_values"][:6])
+        for c in profile["candidate_attributes"]
+    ]
+    combo_lines = [
+        f"- [{g['count']}个] " + " | ".join(f"{k}={v}" for k, v in g["attrs"].items())
+        + (f" ｜例: {g['sample_titles'][0]}" if g["sample_titles"] else "")
+        for g in profile["top_combos"]
+    ]
+    cur_lines = " / ".join(f"{d['value']}({d['count']})" for d in profile["current_distribution"]) or "无"
+    lock_rule = (
+        f"必须严格锁定使用以下关键属性（原样填入 key_attributes，不得增删）：{_json(locked)}"
+        if locked else
+        "从上方候选属性中挑选 2~5 个最能区分整机形态/工作原理/核心用途的关键属性写入 key_attributes（禁止选颜色/尺寸/重量等外观参数，且不得选「产品类型」自身）"
+    )
+    guide_block = f"\n## 业务补充要求（优先遵循）\n{guidance.strip()}\n" if str(guidance or "").strip() else ""
+
+    prompt = f"""你是资深亚马逊品类结构化专家。现在类目【{profile['cat']}】（共 {profile['total_rows']} 个商品）已经完成了全部属性的逐行标注。
+请你**基于全表真实的属性值分布和组合共现情况**，重新定义一套**互斥且穷尽（MECE）、判定口径完全由关键属性组合决定**的二级产品类型体系（包含一级「产品大类 `parent_type`」与二级「产品细分类型 `name`」），修正原先杂乱或重叠的产品类型。
+
+## 1. 全表候选属性分布（已排除「产品类型」自身）
+{chr(10).join(cand_lines)}
+
+## 2. 高频属性组合分布（按 {' × '.join(profile['combo_attributes'])} 聚合）
+{chr(10).join(combo_lines)}
+
+## 3. 原「产品类型」分布（仅供参考其重叠/缺陷）
+{cur_lines}
+{guide_block}
+## 4. 定义规则
+1. {lock_rule}；
+2. 定义 3~10 个简洁规范的中文二级细分类型 `name`（若业务补充要求另行指定了数量或分类维度，以补充要求为准），并为每个细分类型指定上位一级产品大类 `parent_type`（若该形态本身无须细分，`parent_type` 可与 `name` 相同）；
+3. 严禁按品牌、颜色或单一尺寸/容量档位划分类型；
+4. 给出明确的互斥优先级 `priority`（从 1 开始，数字越小优先级越高；高阶/复合特征靠前，基础通用款兜底）；
+5. 严禁交叉重叠：每个类型必须给出 `criteria`，明确写出由哪些关键属性的什么取值（或组合/优先级规则）判定为该类，遇到多特征兼有时给出明确的优先归类边界。
+
+严格输出 JSON：
+{{"key_attributes": ["属性1", "属性2"], "rationale": "30~80字说明为何选这些关键属性划分", "types": [{{"priority": 1, "name": "二级细分类型名", "parent_type": "一级产品大类名", "criteria": "明确的判定条件与互斥边界"}}]}}
+"""
+    raw = llm.chat_json(prompt, temperature=0, max_tokens=3000)
+    raw = raw if isinstance(raw, dict) else {}
+
+    types: list[dict] = []
+    seen_t: set[str] = set()
+    for idx, t in enumerate(raw.get("types") or [], 1):
+        if not isinstance(t, dict):
+            continue
+        nm = str(t.get("name") or "").strip()
+        cr = str(t.get("criteria") or "").strip()
+        if not nm or nm in seen_t or unknown(nm):
+            continue
+        seen_t.add(nm)
+        parent = str(t.get("parent_type") or "").strip()
+        if not parent or unknown(parent):
+            parent = nm
+        try:
+            prio = int(t.get("priority") or idx)
+        except (TypeError, ValueError):
+            prio = idx
+        types.append({"priority": prio, "name": nm, "parent_type": parent, "criteria": cr})
+    if len(types) < 2:
+        raise ValueError("大模型未生成有效的产品类型定义，请调整说明后重试")
+    types.sort(key=lambda x: (x["priority"], x["name"]))
+
+    if locked:
+        key_attrs = list(locked)
+    else:
+        raw_keys = [str(k or "").strip() for k in (raw.get("key_attributes") or [])]
+        key_attrs = []
+        for k in raw_keys:
+            if k in attr_names and k not in _META_TYPE_ATTRS and k not in key_attrs:
+                key_attrs.append(k)
+        if not key_attrs:
+            key_attrs = list(profile["combo_attributes"])
+
+    has_hierarchy = any(t["parent_type"] != t["name"] for t in types)
+    return {
+        "key_attributes": key_attrs,
+        "rationale": str(raw.get("rationale") or "").strip(),
+        "has_hierarchy": has_hierarchy,
+        "types": types,
+    }
+
+
+def build_product_type_correction_report(before_state, after_state, taxonomy, *, limit=80) -> dict:
+    """生成原「产品类型」与新归纳「产品大类 + 产品细分类型」的纠偏对比报告。"""
+    before_map = {str(r["id"]): r for r in (before_state.get("rows") or [])}
+    after_rows = list(after_state.get("rows") or [])
+    has_subtype = any(a.get("name") == "产品细分类型" for a in (after_state.get("attributes") or []))
+
+    changed_rows = 0
+    transitions: dict[tuple[str, str, str], int] = {}
+    major_counts: dict[str, int] = {}
+    subtype_counts: dict[str, int] = {}
+    details: list[dict] = []
+
+    for row in after_rows:
+        rid = str(row["id"])
+        b_row = before_map.get(rid) or {}
+        old_pt = value(((b_row.get("attributes") or {}).get("产品类型") or {}).get("value")) or "未明确"
+        new_pt_cell = (row.get("attributes") or {}).get("产品类型") or {}
+        new_pt = value(new_pt_cell.get("value")) or "未明确"
+        new_sub_cell = (row.get("attributes") or {}).get("产品细分类型") or {} if has_subtype else {}
+        new_sub = value(new_sub_cell.get("value")) if has_subtype else new_pt
+        basis = str(new_sub_cell.get("basis") or new_pt_cell.get("basis") or "").strip()
+
+        major_counts[new_pt] = major_counts.get(new_pt, 0) + 1
+        if has_subtype:
+            subtype_counts[new_sub or "未明确"] = subtype_counts.get(new_sub or "未明确", 0) + 1
+
+        is_changed = (old_pt != new_pt) or (has_subtype and old_pt != new_sub)
+        if is_changed:
+            changed_rows += 1
+            tkey = (old_pt, new_pt, new_sub or "未明确")
+            transitions[tkey] = transitions.get(tkey, 0) + 1
+            if len(details) < limit:
+                inp = row.get("input") or {}
+                details.append({
+                    "row_id": rid,
+                    "asin": str(inp.get("变体ASIN") or inp.get("ASIN") or "").strip(),
+                    "title": str(inp.get("标题") or inp.get("商品标题") or "").strip()[:100],
+                    "before": old_pt,
+                    "after_major": new_pt,
+                    "after_subtype": new_sub or "未明确",
+                    "basis": basis,
+                })
+
+    top_transitions = [
+        {"before": k[0], "after_major": k[1], "after_subtype": k[2], "count": c}
+        for k, c in sorted(transitions.items(), key=lambda kv: (-kv[1], kv[0]))[:30]
+    ]
+    return {
+        "total_rows": len(after_rows),
+        "changed_rows": changed_rows,
+        "has_hierarchy": has_subtype,
+        "major_distribution": [
+            {"name": k, "count": c}
+            for k, c in sorted(major_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "subtype_distribution": [
+            {"name": k, "count": c}
+            for k, c in sorted(subtype_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "top_transitions": top_transitions,
+        "sample_corrections": details,
+    }
+
+
+def reclassify_product_types(llm, state, taxonomy, *, progress=None, batch=25) -> tuple[dict[str, tuple[str, str]], list[dict]]:
+    """严格依据新定义的产品类型体系及每行已标注的关键属性值，逐批重分类全部商品。"""
+    types = list(taxonomy.get("types") or [])
+    if not types:
+        raise ValueError("产品类型体系为空，无法重分类")
+    allowed = {t["name"] for t in types} | {"未明确"}
+    key_attrs = list(taxonomy.get("key_attributes") or [])
+    rows = list(state.get("rows") or [])
+    excluded_ctx = {"产品类型", "颜色", "商品尺寸", "商品重量"} | set(key_attrs)
+
+    type_block = "\n".join(f"- {t['name']}：{t.get('criteria') or '按关键属性匹配'}" for t in types)
+    results: dict[str, tuple[str, str]] = {}
+    warnings: list[dict] = []
+
+    for i in range(0, len(rows), batch):
+        part = rows[i:i + batch]
+        payload = []
+        for row in part:
+            rattrs = row.get("attributes") or {}
+            key_vals = {}
+            for k in key_attrs:
+                v = value((rattrs.get(k) or {}).get("value"))
+                key_vals[k] = "未明确" if unknown(v) else v
+            other_vals = {}
+            for a_name, cell in rattrs.items():
+                if a_name in excluded_ctx:
+                    continue
+                v = value((cell or {}).get("value"))
+                if not unknown(v):
+                    other_vals[a_name] = v
+                    if len(other_vals) >= 12:
+                        break
+            payload.append({
+                "row_id": row["id"],
+                "标题": str((row.get("input") or {}).get("标题") or "")[:160],
+                "原产品类型": value((rattrs.get("产品类型") or {}).get("value")),
+                "关键属性": key_vals,
+                "其他已标属性": other_vals,
+            })
+
+        prompt = f"""你是严谨的电商商品归类专家。请**严格依据下方已定义的产品类型体系**，结合每行商品已经标注好的「关键属性」取值，为每行判定新的「产品类型」。
+
+## 允许输出的新「产品类型」清单（必须逐字匹配其中之一，或信息全缺失时填「未明确」）
+{type_block}
+
+## 归类规则
+1. 必须优先依据「关键属性」的组合取值套用上述判定边界；「标题」与「其他已标属性」仅在关键属性缺失时作辅助印证；
+2. 严禁自造清单以外的新类型名；只有当决定归类的关键属性均未明确且标题也无法判断时才填「未明确」；
+3. `basis` 用 30 字以内简述所依据的关键属性取值。
+
+严格输出 JSON（必须覆盖每一条 row_id）：
+{{"items": [{{"row_id": "行号", "value": "精确匹配的新类型名", "basis": "引用的关键属性依据"}}]}}
+
+待归类商品（共 {len(part)} 条）：
+{_json(payload)}
+"""
+        raw = llm.chat_json(prompt, temperature=0, max_tokens=4000)
+        raw = raw if isinstance(raw, dict) else {}
+        expected_ids = {str(r["id"]) for r in part}
+        seen_ids: set[str] = set()
+        for item in (raw.get("items") or []):
+            if not isinstance(item, dict):
+                continue
+            rid = value(item.get("row_id"))
+            if not rid or rid not in expected_ids or rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+            val = value(item.get("value"))
+            basis = str(item.get("basis") or "").strip()[:120]
+            if val in allowed:
+                results[rid] = (val, basis)
+            else:
+                warnings.append({
+                    "row_id": rid,
+                    "attribute": "产品类型",
+                    "reason": "模型输出不在新定义的产品类型清单内，已保留原值",
+                    "proposed_value": val,
+                    "basis": basis,
+                })
+        for rid in expected_ids - seen_ids:
+            warnings.append({
+                "row_id": rid,
+                "attribute": "产品类型",
+                "reason": "模型未返回该商品的重分类结果，已保留原值",
+                "proposed_value": "",
+                "basis": "",
+            })
+        if progress:
+            progress("按关键属性重分类产品类型：%d/%d" % (min(i + batch, len(rows)), len(rows)))
+
+    return results, warnings
+
+
 def _locate_basis(basis, inputs):
     """依据在这行资料的哪个字段里真实出现过？返回字段名，找不到返回 ""。
 

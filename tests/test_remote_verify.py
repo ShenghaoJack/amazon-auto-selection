@@ -9,6 +9,33 @@ from types import SimpleNamespace
 import pytest
 
 
+def _wait_until(predicate, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    assert predicate()
+
+
+@pytest.mark.skipif(__import__('os').name != 'nt', reason='Windows file sharing semantics')
+def test_atomic_state_write_tolerates_brief_windows_read_lock(tmp_path, monkeypatch):
+    from core import remote_verify as rv
+    original = rv.os.replace
+    attempts = []
+
+    def replace(src, dst):
+        attempts.append(dst)
+        if len(attempts) < 3:
+            raise PermissionError("state.json is being read")
+        return original(src, dst)
+
+    monkeypatch.setattr(rv.os, 'replace', replace)
+    rv._atomic_write_json(tmp_path / 'state.json', {'status':'verified'})
+    assert rv._read_json_safe(tmp_path / 'state.json') == {'status':'verified'}
+    assert len(attempts) == 3
+
+
 def test_remote_verify_wecom_click_type_and_resolve(tmp_path, monkeypatch):
     from core import notify, remote_verify as rv
     from core.config import Config
@@ -80,6 +107,8 @@ def test_remote_verify_wecom_click_type_and_resolve(tmp_path, monkeypatch):
 
     assert len(sessions) == 1
     sid = sessions[0]["id"]
+    _wait_until(lambda: rv.get_frame_bytes(sid) and rv.get_session(sid)["wecom_sent"])
+    sessions = rv.list_active_sessions()
     assert sessions[0]["cat"] == "Humidifiers-US-202611"
     assert sessions[0]["wecom_sent"] is True
     assert rv.get_frame_bytes(sid) == b"\xff\xd8\xff\xe0FAKEJPEG"
@@ -105,7 +134,7 @@ def test_remote_verify_wecom_click_type_and_resolve(tmp_path, monkeypatch):
     assert ("type", "AB12CD") in events
     assert ("key", "Enter") in events
     assert rv.get_session(sid)["status"] == "verified"
-    assert any("亚马逊人机验证已通过" in m for _, m in wecom_msgs)
+    _wait_until(lambda: any("亚马逊人机验证已通过" in m for _, m in wecom_msgs))
 
 
 def test_remote_verify_abort_stops_wait_immediately(tmp_path, monkeypatch):
@@ -191,6 +220,7 @@ def test_remote_verify_wecom_periodic_and_final_20s_reminders(tmp_path, monkeypa
         final_remind_sec=0.25,
     )
     assert ok is False
+    _wait_until(lambda: any("仅剩 20 秒超时" in m for m in msgs))
     assert any("需要人工完成亚马逊人机验证" in m for m in msgs)
     assert any("再次提醒" in m for m in msgs)
     assert sum(1 for m in msgs if "仅剩 20 秒超时" in m) == 1
@@ -277,3 +307,100 @@ def test_webui_wires_remote_verify_endpoints_and_modal():
     assert "rvOverlay" in html_src
     assert "syncRemoteVerify" in html_src
     assert "/api/remote-verify/action" in html_src
+
+
+@pytest.mark.parametrize("blocked_kind", ["initial", "resolved"])
+def test_slow_notification_never_holds_session_or_verified_state(tmp_path, monkeypatch, blocked_kind):
+    from core import remote_verify as rv
+    from core.config import Config
+
+    monkeypatch.setenv("PIPELINE_REMOTE_VERIFY_DIR", str(tmp_path / "rv_slow_notify"))
+    blocked, release = threading.Event(), threading.Event()
+    done = threading.Event()
+    delivered = []
+
+    def slow_notify(*args, kind="initial", **kwargs):
+        delivered.append(kind)
+        if kind == blocked_kind:
+            blocked.set()
+            release.wait(5)
+        return True
+
+    monkeypatch.setattr(rv, "_notify_wecom_human_verify", slow_notify)
+    page = SimpleNamespace(
+        url="https://www.amazon.com/challenge", viewport_size={"width": 1280, "height": 800},
+        title=lambda: "Check", screenshot=lambda **kw: b"jpeg",
+        mouse=SimpleNamespace(click=lambda x, y: done.set()),
+    )
+    holder = {}
+    thread = threading.Thread(target=lambda: holder.update(ok=rv.wait_for_human_verification(
+        SimpleNamespace(config=Config({"CAT": "Test", "WECOM_WEBHOOK": "mock"})),
+        SimpleNamespace(), page, step_label="步骤00", url=page.url,
+        is_resolved=lambda p: done.is_set(), timeout=5, poll_interval=.05,
+    )), daemon=True)
+    thread.start()
+    try:
+        _wait_until(lambda: rv.list_active_sessions())
+        sid = rv.list_active_sessions()[0]["id"]
+        if blocked_kind == "initial":
+            assert blocked.wait(1)
+        queued = rv.enqueue_action(sid, {"type": "click", "x": 10, "y": 20})
+        thread.join(1)
+        assert not thread.is_alive(), "验证线程不应等待通知网络请求"
+        assert blocked.wait(1)
+        assert not release.is_set()
+        assert holder["ok"] is True
+        state = rv.get_session(sid)
+        assert state["status"] == "verified"
+        assert state["last_action_id"] == queued["action_id"]
+    finally:
+        release.set()
+        thread.join(2)
+        _wait_until(lambda: delivered == ["initial", "resolved"])
+
+
+def test_action_order_is_preserved_within_same_millisecond(tmp_path, monkeypatch):
+    from core import remote_verify as rv
+    monkeypatch.setenv("PIPELINE_REMOTE_VERIFY_DIR", str(tmp_path / "rv_order"))
+    sid = "rv-order-test"
+    sdir = rv.remote_verify_root() / sid
+    rv._atomic_write_json(sdir / "state.json", {"status": "waiting"})
+    monkeypatch.setattr(rv.time, "time", lambda: 1000.123)
+    times = iter([1000123000001, 1000123000002, 1000123000003])
+    monkeypatch.setattr(rv.time, "time_ns", lambda: next(times))
+    for payload in [{"type": "click", "x": 1, "y": 2}, {"type": "type", "text": "ABC"}, {"type": "key", "key": "Enter"}]:
+        rv.enqueue_action(sid, payload)
+    assert [act["type"] for act in rv._consume_actions(sdir)] == ["click", "type", "key"]
+
+
+def test_action_error_is_reported_even_when_frame_capture_fails(tmp_path, monkeypatch):
+    from core import remote_verify as rv
+    from core.config import Config
+    monkeypatch.setenv("PIPELINE_REMOTE_VERIFY_DIR", str(tmp_path / "rv_error"))
+    screenshots = []
+
+    def screenshot(**kwargs):
+        screenshots.append(kwargs)
+        raise TimeoutError("capture timeout")
+
+    def click(x, y):
+        raise RuntimeError("browser disconnected")
+
+    page = SimpleNamespace(url="https://www.amazon.com/challenge", viewport_size={"width": 1280, "height": 800},
+                           title=lambda: "Check", screenshot=screenshot, mouse=SimpleNamespace(click=click))
+    thread = threading.Thread(target=lambda: rv.wait_for_human_verification(
+        SimpleNamespace(config=Config({"CAT": "Test"})), SimpleNamespace(), page,
+        step_label="步骤00", url=page.url, is_resolved=lambda p: False, timeout=5, poll_interval=.05,
+    ), daemon=True)
+    thread.start()
+    try:
+        _wait_until(lambda: rv.list_active_sessions())
+        sid = rv.list_active_sessions()[0]["id"]
+        action = rv.enqueue_action(sid, {"type": "click", "x": 10, "y": 20})
+        _wait_until(lambda: rv.get_session(sid)["last_action_id"] == action["action_id"])
+        assert "browser disconnected" in rv.list_active_sessions()[0]["last_action_error"]
+        assert all(shot["timeout"] == 1000 and shot["scale"] == "css" for shot in screenshots)
+        rv.enqueue_action(sid, {"type": "abort"})
+    finally:
+        thread.join(6)
+    assert not thread.is_alive()

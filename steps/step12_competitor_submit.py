@@ -69,6 +69,8 @@ class Step12CompetitorSubmit(BaseStep):
     # "月份下拉找不到 → 误判 2026-08 不存在 → 触发最近30天回退" 的偶发失败。
     # 在每个关键点击后留出渲染时间, 避免控件还没出来就操作下一步。
     _RENDER_WAIT = 1.5
+    _DEFAULT_QUERY_TIMEOUT = 120
+    _EXCLUDED_EXPORT_TEXTS = ("我的导出", "导出明细", "批量下载", "批量删除")
 
     @property
     def artifacts(self) -> list[str]:
@@ -516,7 +518,11 @@ class Step12CompetitorSubmit(BaseStep):
                 dismiss_sellersprite_promotions(page, lambda m: self.log(ctx, m))
                 self._click_by_text(ctx, page, "立即查询", required=True)
                 time.sleep(self._RENDER_WAIT)                 # 点查询后等结果表格/遮罩加载
-                b.wait_selector(page, "table", timeout=60000)
+                query_timeout = self._query_wait_timeout(ctx)
+                self._wait_query_results(
+                    ctx, b, page, first_asin=first_asin, attempt=attempt + 1,
+                    timeout_sec=query_timeout,
+                )
                 self._uncheck_show_all_variants(ctx, page)
                 time.sleep(self._RENDER_WAIT)                 # 取消勾选后等列表刷新
                 self._check_quota(ctx, page)  # 配额提示"当天剩余0次"→ 抛 QuotaExhausted 换号
@@ -771,13 +777,271 @@ class Step12CompetitorSubmit(BaseStep):
         )
 
     def _click_by_text(self, ctx: StepContext, page, text: str, required: bool = False) -> bool:
-        """按文本点击(2026-09-16: 走 `_browser_ux.click_by_text` —— 可见候选 + 命中判定 + 短超时)。"""
+        """按文本点击(2026-09-16: 走 `_browser_ux.click_by_text` —— 可见候选 + 命中判定 + 短超时)。
+
+        2026-12-16: 对「立即查询」优先匹配可见且未禁用的按钮元素, 避免误点到含同名文案的非按钮节点。
+        """
+        if text == "立即查询" and hasattr(page, "locator"):
+            if click_verified(
+                page,
+                "button:has-text('立即查询'):not([disabled]):not(.is-disabled), "
+                "[role='button']:has-text('立即查询'):not([disabled]):not(.is-disabled), "
+                "[class*=search-btn]:has-text('查询'):not([disabled]):not(.is-disabled)",
+                what="按钮「立即查询」",
+                timeout=8000,
+                log=lambda m: self.log(ctx, m),
+            ):
+                return True
         if click_by_text(page, text, what=f"文本「{text}」", timeout=8000,
                          log=lambda m: self.log(ctx, m)):
             return True
         if required:
             raise StepFailedError(f"未找到可点击元素: {text}")
         return False
+
+    def _query_wait_timeout(self, ctx: StepContext) -> int:
+        """查询结果等待超时(秒): 优先读取 `QUERY_WAIT_TIMEOUT`, 其次 `DOWNLOAD_TIMEOUT`, 默认 120s。"""
+        cfg = getattr(ctx, "config", None) or {}
+        for key in ("QUERY_WAIT_TIMEOUT", "DOWNLOAD_TIMEOUT"):
+            try:
+                val = int(cfg.get(key, 0) or 0)
+            except (TypeError, ValueError):
+                val = 0
+            if val > 0:
+                return max(10, val)
+        return self._DEFAULT_QUERY_TIMEOUT
+
+    def _save_debug_screenshot(self, ctx: StepContext, page, tag: str) -> str:
+        """失败/超时时落盘现场截图到 20_备份与监控/screenshots/, 失败不阻断主流程。"""
+        paths = getattr(ctx, "paths", None)
+        if paths is None or not hasattr(page, "screenshot"):
+            return ""
+        try:
+            shot_dir = os.path.join(paths.step_dir(20), "screenshots")
+            os.makedirs(shot_dir, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag).strip("_") or "debug"
+            out = os.path.join(shot_dir, f"step12-{safe_tag}-{ts}.png")
+            page.screenshot(path=out, full_page=False, timeout=8000)
+            return out
+        except Exception:
+            return ""
+
+    def _visible_texts(self, page, selector: str, limit: int = 4) -> list[str]:
+        texts: list[str] = []
+        try:
+            loc = page.locator(selector)
+            cnt = min(int(loc.count() or 0), limit)
+            for i in range(cnt):
+                el = loc.nth(i)
+                try:
+                    if not el.is_visible():
+                        continue
+                    txt = re.sub(r"\s+", " ", str(el.inner_text(timeout=1000) or "")).strip()
+                    if txt and txt not in texts:
+                        texts.append(txt[:160])
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return texts
+
+    def _has_ready_export_button(self, page) -> bool:
+        """检查页面是否已出现可见且可用的数据「导出」按钮(排除顶栏'我的导出'等)。"""
+        try:
+            nodes = page.locator(
+                "//*[self::button or self::a or self::span][contains(., '导出')]"
+            ).all()
+        except Exception:
+            return False
+        for node in nodes:
+            try:
+                if not node.is_visible():
+                    continue
+                text = re.sub(r"\s+", " ", str(node.inner_text(timeout=1000) or "")).strip()
+                if not text or any(w in text for w in self._EXCLUDED_EXPORT_TEXTS):
+                    continue
+                cls = str(node.get_attribute("class") or "")
+                disabled = node.get_attribute("disabled")
+                if disabled is not None or "is-disabled" in cls:
+                    continue
+                return True
+            except Exception:
+                continue
+        return False
+
+    def _collect_page_diagnostics(self, page) -> str:
+        """收集查竞品页诊断摘要(URL/加载遮罩/提示/弹窗/表格/导出按钮), 便于排障。"""
+        parts: list[str] = []
+        try:
+            url = str(getattr(page, "url", "") or "")
+            if url:
+                parts.append(f"url={url}")
+        except Exception:
+            pass
+        try:
+            mask_loc = page.locator(".el-loading-mask, [class*=loading-mask]")
+            if mask_loc.count() > 0 and mask_loc.first.is_visible():
+                parts.append("loading=可见")
+        except Exception:
+            pass
+        errs = self._visible_texts(
+            page,
+            ".el-message--error, .el-message--warning, .el-message, .el-notification, "
+            "[class*=error-msg], [class*=error-message]",
+        )
+        if errs:
+            parts.append("提示=" + " | ".join(errs))
+        dlgs = self._visible_texts(page, ".el-dialog, .el-message-box")
+        if dlgs:
+            parts.append("弹窗=" + " | ".join(dlgs))
+        try:
+            tbl = page.locator("table")
+            tbl_total = int(tbl.count() or 0)
+            tbl_vis = sum(
+                1 for i in range(min(tbl_total, 8))
+                if tbl.nth(i).is_visible()
+            )
+            parts.append(f"table={tbl_vis}/{tbl_total}")
+        except Exception:
+            pass
+        parts.append(f"导出按钮={'可用' if self._has_ready_export_button(page) else '未就绪'}")
+        return "; ".join(parts)
+
+    def _query_ready_signal(self, page) -> str | None:
+        """判断查竞品查询结果是否已就绪; 就绪返回命中信号名, 否则 None。
+
+        兼容传统 <table> 表格与新版 div/vxe 虚拟表格:
+        1) 数据行可见 (.el-table__row / table tbody tr / .vxe-body--row)
+        2) 可见 <table> (保留既有兼容口径)
+        3) 可见且未禁用的数据「导出」按钮(排除'我的导出'等顶栏项)
+        """
+        for label, sel in (
+            ("row", ".el-table__row, table tbody tr, .vxe-table--body-wrapper .vxe-body--row"),
+            ("table", "table"),
+        ):
+            try:
+                loc = page.locator(sel)
+                cnt = min(int(loc.count() or 0), 6)
+                for i in range(cnt):
+                    if loc.nth(i).is_visible():
+                        return label
+            except Exception:
+                continue
+        if self._has_ready_export_button(page):
+            return "export_btn"
+        return None
+
+    def _empty_result_visible(self, page) -> bool:
+        """检测查竞品结果区是否出现明确的空结果提示。"""
+        for sel in (".el-table__empty-text", ".el-table__empty-block", ".el-empty"):
+            try:
+                loc = page.locator(sel)
+                if loc.count() > 0 and loc.first.is_visible():
+                    return True
+            except Exception:
+                continue
+        try:
+            body_text = page.locator("main, [class*=content], [class*=result], body").first.inner_text(timeout=1000)
+            if any(k in body_text for k in ("暂无数据", "未查询到相关数据", "没有找到相关数据", "暂无查询结果")):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _wait_query_results(
+        self,
+        ctx: StepContext,
+        b,
+        page,
+        *,
+        first_asin: str,
+        attempt: int,
+        timeout_sec: int,
+    ) -> str:
+        """轮询等待查竞品查询结果, 同时识别错误提示/弹窗/空态/登录失效并在失败时截图留证。"""
+        if not hasattr(page, "locator"):
+            b.wait_selector(page, "table", timeout=max(10, int(timeout_sec)) * 1000)
+            return "table"
+
+        deadline = time.monotonic() + max(10, int(timeout_sec))
+        empty_seen = 0
+        while True:
+            # 1. 登录态跳转检测
+            try:
+                cur_url = str(getattr(page, "url", "") or "").lower()
+                if "/login" in cur_url or "/w/user/login" in cur_url:
+                    shot = self._save_debug_screenshot(ctx, page, f"{first_asin}-try{attempt}-login")
+                    raise BrowserError(
+                        f"查竞品查询过程中页面跳转登录页({cur_url})"
+                        + (f"; 截图={shot}" if shot else "")
+                    )
+            except BrowserError:
+                raise
+            except Exception:
+                pass
+
+            # 2. 页面显式错误 toast 检测(不再傻等到超时)
+            errs = self._visible_texts(
+                page, ".el-message--error, [class*=error-msg], [class*=error-message]"
+            )
+            if errs:
+                shot = self._save_debug_screenshot(ctx, page, f"{first_asin}-try{attempt}-error")
+                diag = self._collect_page_diagnostics(page)
+                raise BrowserError(
+                    f"查竞品查询页面报错: {' | '.join(errs)} ({diag})"
+                    + (f"; 截图={shot}" if shot else "")
+                )
+
+            # 3. 拦截弹窗检测(如人机验证/验证码/权限或上限提示)
+            dlgs = self._visible_texts(page, ".el-dialog, .el-message-box")
+            for dlg_txt in dlgs:
+                if any(k in dlg_txt for k in ("验证", "滑块", "频繁", "上限", "超限", "权限", "升级", "会员", "登录")):
+                    shot = self._save_debug_screenshot(ctx, page, f"{first_asin}-try{attempt}-dialog")
+                    raise BrowserError(
+                        f"查竞品查询出现拦截弹窗: {dlg_txt}"
+                        + (f"; 截图={shot}" if shot else "")
+                    )
+
+            # 4. loading 遮罩仍在时继续等待
+            loading = False
+            try:
+                mask_loc = page.locator(".el-loading-mask, [class*=loading-mask]")
+                if mask_loc.count() > 0 and mask_loc.first.is_visible():
+                    loading = True
+            except Exception:
+                pass
+
+            if not loading:
+                # 5. 先查真实数据行(有行绝不误判空态), 再查空态(连续 5 次确认防初始空态/加载间隙误判)
+                ready = self._query_ready_signal(page)
+                if ready == "row":
+                    self.log(ctx, "查竞品结果已就绪(命中=row)")
+                    return ready
+                if self._empty_result_visible(page):
+                    empty_seen += 1
+                    if empty_seen >= 5:
+                        shot = self._save_debug_screenshot(ctx, page, f"{first_asin}-try{attempt}-empty")
+                        diag = self._collect_page_diagnostics(page)
+                        raise BrowserError(
+                            f"查竞品查询结果为空(暂无数据) ({diag})"
+                            + (f"; 截图={shot}" if shot else "")
+                        )
+                else:
+                    empty_seen = 0
+                    if ready:
+                        if ready != "table":
+                            self.log(ctx, f"查竞品结果已就绪(命中={ready})")
+                        return ready
+
+            if time.monotonic() >= deadline:
+                shot = self._save_debug_screenshot(ctx, page, f"{first_asin}-try{attempt}-timeout")
+                diag = self._collect_page_diagnostics(page)
+                raise BrowserError(
+                    f"查竞品等待查询结果超时({timeout_sec}s): {diag}"
+                    + (f"; 截图={shot}" if shot else "")
+                )
+            time.sleep(1.0)
 
     def _uncheck_show_all_variants(self, ctx: StepContext, page) -> None:
         """取消勾选'展示所有变体'(FR-12: 只导出单变体数据)。
@@ -786,13 +1050,31 @@ class Step12CompetitorSubmit(BaseStep):
         文本在 span.el-checkbox__label 内, 状态由 label.el-checkbox 的
         is-checked 类标识——点击 label 切换(不能直接操作隐藏 input)。
         2026-09-16: 点击改走命中判定版(被弹层/顶栏菜单遮住时先退遮挡再点)。
+        2026-12-08: 加开关 `SS_KEEP_SHOW_ALL_VARIANTS` —— 14.4「按月回填历史」需要
+        **每个变体 ASIN 各一行**(否则只有畅销变体, 子变体当月无数据), 那边会把它设成 true,
+        此时本函数改为**确保勾选**; 默认(未设置)行为与原来完全一致(取消勾选)。
         """
+        keep = str(ctx.config.get("SS_KEEP_SHOW_ALL_VARIANTS", "") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
         try:
             label = page.locator("label.el-checkbox", has_text="展示所有变体").first
             if label.count() == 0 or not label.is_visible():
                 self.log(ctx, "未找到'展示所有变体'勾选框, 跳过")
                 return
             cls = label.get_attribute("class") or ""
+            if keep:
+                if "is-checked" in cls:
+                    self.log(ctx, "保留勾选'展示所有变体'(需要每个变体 ASIN 各一行)")
+                    return
+                click_verified(page, "label.el-checkbox:has-text('展示所有变体')",
+                               what="'展示所有变体'勾选框", timeout=5000,
+                               log=lambda m: self.log(ctx, m))
+                if "is-checked" not in (label.get_attribute("class") or ""):
+                    click_by_text(page, "展示所有变体", what="'展示所有变体'再点一次",
+                                  timeout=5000, log=lambda m: self.log(ctx, m))
+                self.log(ctx, "已勾选'展示所有变体', 导出将包含每个变体")
+                return
             if "is-checked" not in cls:
                 self.log(ctx, "'展示所有变体'未勾选, 无需取消")
                 return
@@ -806,10 +1088,10 @@ class Step12CompetitorSubmit(BaseStep):
                               timeout=5000, log=lambda m: self.log(ctx, m))
             self.log(ctx, "已取消勾选'展示所有变体'")
         except Exception as exc:
-            self.log(ctx, f"取消勾选'展示所有变体'失败: {exc}")
+            self.log(ctx, f"处理'展示所有变体'勾选框失败: {exc}")
 
     def _click_export(self, ctx: StepContext, page) -> None:
-        excluded = ("我的导出", "导出明细", "批量下载", "批量删除")
+        excluded = self._EXCLUDED_EXPORT_TEXTS
         try:
             nodes = page.locator(
                 "//*[self::button or self::a or self::span][contains(., '导出')]"

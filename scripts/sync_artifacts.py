@@ -3,8 +3,8 @@
 
 ## 为什么需要它
 
-设想是"**要爬数据的步骤在本地跑**(0/1/9/10/11/12/13), **LLM/数据处理/MCP 放服务器跑**
-(2–8、14–19)"。流水线 20 步之间**只靠 `data/<CAT>/` 里的文件衔接**, 所以拆分能否成立取决于两件事:
+建议本地执行 0/1/9–16，服务器执行 2–8、17–21。确认步骤 15 后，步骤 16 提取前在线扩搜，
+需要卖家精灵浏览器。role 仅记录交接来源。流水线 22 步之间靠 `data/<CAT>/` 里的文件衔接:
 
   ① 两端看到的产物**完整且一致** —— 半同步的大文件绝不能被当成"这步跑好了";
   ② 同一时刻**只有一端在写** —— `step-status.txt` / `.run.lock` 都是**本地文件**, 跨机无效。
@@ -17,7 +17,7 @@
 
     write   产出端跑完后写/刷新 manifest
     verify  读取端开跑前校验(缺文件/内容被改 → 退出码 2)
-    status  一屏看 0..19: 哪步、谁跑的、什么时候、现在还一致吗
+    status  一屏看 0..21: 哪步、谁跑的、什么时候、现在还一致吗
     push    把类目产物 + 步骤状态 + manifest 推到目标目录(NAS/SMB/网盘挂载点)
     pull    反向拉取
 
@@ -53,6 +53,10 @@ from pathlib import Path
 # 否则 `import core` / `steps` 会 ModuleNotFoundError(脚本目录才是 sys.path[0])。
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from core.branch_schedule import BRAND_EXPANSION_BEFORE
+from core.state import RunState
+from steps.ids import INNOVATION_STEP, MONITOR_STEP, PIPELINE_STEP_NUMBERS, VOC_STEP
+
 SCHEMA = 1
 MANIFEST_SUBDIR = "step-manifests"
 STEP_STATUS_NAME = "step-status.txt"
@@ -61,8 +65,8 @@ STEP_STATUS_NAME = "step-status.txt"
 HASH_FULL_MAX = 64 * 1024 * 1024
 HASH_PART = 4 * 1024 * 1024
 # 这些目录名/文件名不参与指纹(备份、归档、浏览器 Profile、缓存等"非步骤产物")
-# `step-manifests` 必须排除: manifest 自己就写在步骤19 的目录里, 不排除就会**把自己算进指纹**,
-# 于是每次 write 之后 verify(19) 必定报"内容已变"(自指)。
+# `step-manifests` 必须排除: manifest 自己就写在体检步骤的目录里, 不排除就会**把自己算进指纹**,
+# 于是每次 write 之后 verify(21) 必定报"内容已变"(自指)。
 EXCLUDE_DIRS = {"config-backups", "backups", "archive", "profiles", "__pycache__",
                 ".webui", ".git", "tmp", "pytest_ws", ".pytest-tmp", "node_modules",
                 "step-manifests"}
@@ -202,13 +206,35 @@ def resolve_target(cli_target: str | None = None, root: Path | None = None) -> s
 
 # --------------------------------------------------------------------------- 文件集合
 
+def _monthly_files(cat_root: Path, step: int) -> list[Path]:
+    """跨步骤共用的扩搜目录仅交接本轮需要的文件，保留另存文件的定位信息。"""
+    from tools.brand_monthly_split.config import (
+        OUTPUT_DIR_NAME, STANDARDIZED_FILENAME, STATE_FILE_NAME, UNIQUE_REL,
+        SubtaskStateStore, annotation_source, monthly_path, read_json,
+    )
+
+    work = cat_root / OUTPUT_DIR_NAME
+    if step == BRAND_EXPANSION_BEFORE:
+        outputs = SubtaskStateStore(work).get("14.6").get("outputs", {})
+        audit = Path(outputs.get("audit_workbook") or "月度拆分审计记录.xlsx").name
+        return [monthly_path(cat_root), work / audit, work / STATE_FILE_NAME]
+    if step == 18:
+        return [work / STANDARDIZED_FILENAME]
+    # 18 复验 17 输入时使用原始工作簿的 SHA，不能用重建的 xlsx 替代。
+    if step == 17 and (cat_root / UNIQUE_REL).is_file():
+        snapshot = read_json(cat_root / "17_属性标注/input.json", {})
+        if annotation_source(snapshot) == UNIQUE_REL:
+            return [cat_root / UNIQUE_REL]
+    return []
+
+
 def step_files(cat_root: Path, step: int, decls: dict[int, list[str]] | None = None) -> list[Path]:
     """某步骤的产物文件集合。
 
     规则(与 webui 的"点击步骤卡片"同口径, 但排除备份/归档等噪音):
       * 该步**声明**的产物(相对类目根), 存在才算;
-      * 有独立实时子目录的步骤(11/12/13/14/19)再并入该子目录下的全部文件(递归)。
-    平铺在类目根的步骤(0..10、15..18)只认声明产物 —— 否则会把别的步骤的产物也扫进来。
+      * 有独立实时子目录的步骤(11/12/13/14/19/20/21)再并入该子目录下的全部文件(递归)。
+      * 16/17/18 单列扩搜月表、输入与交付，避免扫入历次下载及缓存。
     """
     from core.paths import REALTIME_SUBDIRS, STEP_DIR_NAMES
 
@@ -218,6 +244,10 @@ def step_files(cat_root: Path, step: int, decls: dict[int, list[str]] | None = N
         p = cat_root / rel
         if p.is_file() and not _excluded(p.relative_to(cat_root)):
             out.append(p)
+    if int(step) in (BRAND_EXPANSION_BEFORE, 17, 18):
+        for p in _monthly_files(cat_root, int(step)):
+            if p.is_file() and not _excluded(p.relative_to(cat_root)):
+                out.append(p)
     if int(step) in REALTIME_SUBDIRS:
         d = cat_root / STEP_DIR_NAMES[int(step)]
         if d.is_dir():
@@ -234,7 +264,7 @@ def step_files(cat_root: Path, step: int, decls: dict[int, list[str]] | None = N
 def manifest_dir(cat_root: Path) -> Path:
     from core.paths import STEP_DIR_NAMES
 
-    return cat_root / STEP_DIR_NAMES[19] / MANIFEST_SUBDIR
+    return cat_root / STEP_DIR_NAMES[MONITOR_STEP] / MANIFEST_SUBDIR
 
 
 def manifest_path(cat_root: Path, step: int) -> Path:
@@ -245,20 +275,17 @@ def read_step_status(cat_root: Path, step: int) -> dict:
     """从 `step-status.txt` 取该步那一行(状态/起止/失败数); 缺失则空。"""
     from core.paths import STEP_DIR_NAMES
 
-    p = cat_root / STEP_DIR_NAMES[19] / STEP_STATUS_NAME
+    p = cat_root / STEP_DIR_NAMES[MONITOR_STEP] / STEP_STATUS_NAME
     if not p.is_file():
         return {}
     try:
-        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = ln.split("|")
-            if len(parts) >= 4 and parts[0].strip() == str(int(step)):
-                return {"state": parts[1].strip(), "started_at": parts[2].strip(),
-                        "finished_at": parts[3].strip(),
-                        "fails": int(parts[6]) if len(parts) > 6 and parts[6].strip().isdigit() else 0,
-                        "interrupts": int(parts[7]) if len(parts) > 7 and parts[7].strip().isdigit() else 0}
+        row = RunState(str(p), str(p.with_name("step-duration.csv"))).steps.get(int(step))
     except OSError:
         return {}
-    return {}
+    if not row:
+        return {}
+    return {"state": row["status"], "started_at": row["start"], "finished_at": row["end"],
+            "fails": row["fails"], "interrupts": row["ints"]}
 
 
 # --------------------------------------------------------------------------- write
@@ -310,6 +337,13 @@ def write_manifests(cat_root: Path, steps: list[int], *, role: str, cat: str = "
     """写/刷新若干步骤的 manifest, 并更新 `index.json`。返回写出的 manifest 列表。"""
     if decls is None:
         decls = step_declarations(cat)
+    # 只刷新 19 或 20 之前，先给会被覆盖的旧版清单保留正确的编号。
+    if INNOVATION_STEP in steps or VOC_STEP in steps:
+        for number in (MONITOR_STEP, VOC_STEP):
+            if number not in steps:
+                previous = load_manifest(cat_root, number)
+                if previous and previous != _read_manifest(manifest_path(cat_root, number)):
+                    _atomic_write_json(manifest_path(cat_root, number), previous)
     written = []
     for step in steps:
         man = build_manifest(cat_root, step, role=role, decls=decls, cat=cat,
@@ -324,9 +358,8 @@ def _update_index(cat_root: Path) -> dict:
     """汇总类目下所有 manifest → index.json(便于 status 一屏看)。"""
     idx = {"schema": SCHEMA, "cat": cat_root.name, "updated_at": _now(), "steps": {}}
     for p in sorted(manifest_dir(cat_root).glob("step*.json")):
-        try:
-            man = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        man = _read_manifest(p)
+        if not man:
             continue
         step = int(man.get("step", -1))
         if step < 0:
@@ -340,14 +373,34 @@ def _update_index(cat_root: Path) -> dict:
     return idx
 
 
-def load_manifest(cat_root: Path, step: int) -> dict | None:
-    p = manifest_path(cat_root, step)
-    if not p.is_file():
-        return None
+def _read_manifest(path: Path) -> dict | None:
+    """历史清单按实际目录识别归属。旧版清单文件名与内部步骤号有时也不一致。"""
+    from core.paths import STEP_DIR_NAMES
+
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        man = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    folder = man.get("step_dir")
+    if folder == STEP_DIR_NAMES[VOC_STEP]:
+        man["step"] = VOC_STEP
+    elif folder in ("17_备份与监控", STEP_DIR_NAMES[MONITOR_STEP]):
+        man["step"] = MONITOR_STEP
+        if folder != STEP_DIR_NAMES[MONITOR_STEP]:
+            man["step_dir"] = STEP_DIR_NAMES[MONITOR_STEP]
+            for sig in man.get("files", []):
+                sig["rel"] = sig["rel"].replace(folder + "/", man["step_dir"] + "/", 1)
+    return man
+
+
+def load_manifest(cat_root: Path, step: int) -> dict | None:
+    step = int(step)
+    candidates = range(step, INNOVATION_STEP - 1, -1) if step in (MONITOR_STEP, VOC_STEP) else [step]
+    for number in candidates:
+        man = _read_manifest(manifest_path(cat_root, number))
+        if man and man.get("step") == step:
+            return man
+    return None
 
 
 # --------------------------------------------------------------------------- verify
@@ -425,7 +478,7 @@ def steps_to_check(cat_root: Path, only: list[int] | None = None) -> list[int]:
     steps = []
     for p in sorted(manifest_dir(cat_root).glob("step*.json")):
         try:
-            steps.append(int(json.loads(p.read_text(encoding="utf-8")).get("step")))
+            steps.append(int((_read_manifest(p) or {}).get("step")))
         except (OSError, ValueError, TypeError):
             continue
     return sorted(set(steps))
@@ -462,7 +515,7 @@ def transfer(cat_root: Path, target: Path, *, direction: str, steps: list[int] |
         p = src_root / rel
         if p.is_file():
             files.append(p)
-    for p in sorted((src_root / STEP_DIR_NAMES[19] / MANIFEST_SUBDIR).glob("*")):
+    for p in sorted((src_root / STEP_DIR_NAMES[MONITOR_STEP] / MANIFEST_SUBDIR).glob("*")):
         if p.is_file():
             files.append(p)
     uniq = {str(p.relative_to(src_root)).replace("\\", "/"): p for p in files}
@@ -498,7 +551,7 @@ def _resolve_cat_root(args) -> tuple[Path, str, str]:
 
 def _status_rows(cat_root: Path, *, check_hash: bool, decls: dict[int, list[str]] | None = None) -> list[dict]:
     rows = []
-    for step in range(20):        # 0–19，最后一步为备份与最终体检
+    for step in PIPELINE_STEP_NUMBERS:
         man = load_manifest(cat_root, step)
         if man is None:
             rows.append({"step": step, "manifest": None})
@@ -510,7 +563,7 @@ def _status_rows(cat_root: Path, *, check_hash: bool, decls: dict[int, list[str]
 
 def cmd_write(args) -> int:
     cat_root, cat, data_root = _resolve_cat_root(args)
-    steps = [int(x) for x in args.steps] if args.steps else list(range(20))   # 0–19
+    steps = [int(x) for x in args.steps] if args.steps else list(PIPELINE_STEP_NUMBERS)
     role = resolve_role(args.role)
     out = write_manifests(cat_root, steps, role=role, cat=cat, data_root=data_root)
     if args.json:
@@ -636,9 +689,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="分端部署交接层: 产物 manifest(写/校验) + 推送拉取",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="示例:\n"
-               "  # 本地跑完爬取步骤(0/1/9/10/11/12/13)后\n"
+               "  # 本地跑完爬取与品牌扩搜步骤后\n"
                "  python scripts/sync_artifacts.py write  --config \"data/Dog Dryer-US-202608/config.yaml\" "
-               "--steps 0 1 9 10 11 12 13 --role local\n"
+               "--steps 0 1 9 10 11 12 13 14 15 16 --role local\n"
                "  python scripts/sync_artifacts.py push   --config ... --target \\\\NAS\\awp\n"
                "  # 服务器上开跑前\n"
                "  python scripts/sync_artifacts.py pull   --config ... --target \\\\NAS\\awp\n"
@@ -647,7 +700,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     w = sub.add_parser("write", parents=[common], help="写/刷新 manifest(产出端跑完这步后)")
-    w.add_argument("--steps", nargs="*", default=None, help="只写这些步骤(默认 0..19)")
+    w.add_argument("--steps", nargs="*", default=None, help="只写这些步骤(默认 0..21)")
     w.set_defaults(func=cmd_write)
 
     v = sub.add_parser("verify", parents=[common], help="校验产物与 manifest 是否一致(读取端开跑前)")
@@ -656,7 +709,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--strict", action="store_true", help="把 extra(manifest 未记录的文件)也算问题")
     v.set_defaults(func=cmd_verify)
 
-    s = sub.add_parser("status", parents=[common], help="一屏看 0..19 的 manifest 与一致性")
+    s = sub.add_parser("status", parents=[common], help="一屏看 0..21 的 manifest 与一致性")
     s.add_argument("--hash", action="store_true", help="连内容一起校验(慢)")
     s.set_defaults(func=cmd_status)
 

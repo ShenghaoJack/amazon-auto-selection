@@ -1,0 +1,125 @@
+"""正式扩搜必须发起新请求。页面与接口均为内存替身，使用真实的 Excel 读写和合并。"""
+import json
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import openpyxl
+import pytest
+
+from core.config import Config
+from steps import _ss_accounts, step12_competitor_submit
+from steps.step10_variants import Step10Variants
+from steps.step11_traffic_source import Step11TrafficSource
+from tools.brand_monthly_split import live_adapters as live
+
+
+MONTH = "2026-10"
+
+
+def _xlsx(path, header, values):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    wb.active.append(header)
+    wb.active.append(values)
+    wb.save(path)
+    wb.close()
+
+
+@pytest.fixture
+def ctx():
+    config = Config(dict(CAT="demo", SITE="美国", COMPETITOR_MONTH=MONTH,
+                         TRAFFIC_MONTH=MONTH, SS_CDP_URL="test"))
+    return SimpleNamespace(config=config, dry_run=False, log=Mock(), http=Mock(), mcp=Mock())
+
+
+@pytest.fixture
+def seller(monkeypatch):
+    monkeypatch.setattr(_ss_accounts, "account_plan", lambda cfg: [{"kind": "main", "account": "test"}])
+    monkeypatch.setattr(_ss_accounts, "login_as_account", lambda b, page, acct: page)
+    monkeypatch.setattr(live, "_open_ss_browser", lambda *a: nullcontext(Mock()))
+    submit = Mock(_RENDER_WAIT=0)
+    submit._wait_export_task_created.return_value = "task"
+    submit._submit_group_real.return_value = "task"
+    monkeypatch.setattr(step12_competitor_submit, "Step12CompetitorSubmit", lambda: submit)
+    monkeypatch.setattr(live, "_wait_lookup_ready", lambda *a, **kw: True)
+    monkeypatch.setattr(live, "_fill_lookup_tags", lambda page, field, tags, *a: len(tags))
+
+    def download(ctx, step13, browser, page, folder, tasks, **kwargs):
+        assert folder.is_absolute() and not list(folder.iterdir())
+        _xlsx(folder / "task.xlsx", ["ASIN", "月销量"], ["C1", 87])
+
+    monkeypatch.setattr(live, "_download_and_extract_with_retry", download)
+    return submit
+
+
+def test_expand_reexports_same_batch_without_touching_old_files(tmp_path, ctx, seller):
+    old = tmp_path / "14_2_raw_exports" / "B001.xlsx"
+    _xlsx(old, ["ASIN"], ["OLD"])
+    sources = [live.run_live_sellersprite_expand(ctx, ["kw"], ["brand"], tmp_path, fresh=True)[0]
+               for _ in range(2)]
+    assert seller._click_export.call_count == 2
+    assert len({s["path"] for s in sources}) == 2
+    assert all(live._read_excel_rows(Path(s["path"]))[0]["ASIN"] == "C1" for s in sources)
+    assert live._read_excel_rows(old) == [{"ASIN": "OLD"}]
+
+
+def test_verify_fetches_page_even_when_step10_succeeded(tmp_path, ctx, monkeypatch):
+    cached = {"ok": True, "asin": "C1", "title": "old"}
+    (tmp_path / "demo-results.jsonl").write_text(json.dumps(cached), encoding="utf-8")
+    request = Mock(return_value=dict(cached, title="new"))
+    monkeypatch.setattr(Step10Variants, "_fetch_one", request)
+    result = live.make_step10_page_fetcher(ctx, tmp_path, "demo", fresh=True)("C1")
+    request.assert_called_once()
+    assert result["title"] == "new" and result["relation_source"] == "step10_live_http"
+
+
+def test_history_ignores_step13_month_json_and_existing_download(tmp_path, ctx, seller):
+    out = tmp_path / "expand"
+    for path in (tmp_path / "13_查竞品下载/合并-13_查竞品下载.xlsx", out / "14_4_raw_exports/task.xlsx"):
+        _xlsx(path, ["ASIN", "月销量"], ["C1", 9])
+    cache = out / "14_4_monthly_ss" / f"{MONTH}.json"
+    cache.parent.mkdir()
+    cache.write_text('[{"asin":"C1","monthly_sales":8}]', encoding="utf-8")
+    for _ in range(2):
+        result = live.fetch_live_monthly_ss_records(ctx, ["C1"], [MONTH], out, cat_root=tmp_path, fresh=True)
+        assert result[0]["monthly_sales"] == 87
+    assert seller._submit_group_real.call_count == 2
+    ctx.mcp.assert_not_called()
+    assert json.loads(cache.read_text(encoding="utf-8"))[0]["monthly_sales"] == 87
+
+
+def test_history_missing_variant_uses_online_fallback_not_old_month(tmp_path, ctx, seller):
+    cache = tmp_path / "14_4_monthly_ss" / f"{MONTH}.json"
+    cache.parent.mkdir()
+    cache.write_text('[{"asin":"C2","monthly_sales":8}]', encoding="utf-8")
+    lookup = ctx.mcp.return_value.competitor_lookup
+    lookup.return_value = [{"asin": "C2", "units": 42}]
+    rows = live.fetch_live_monthly_ss_records(ctx, ["C1", "C2"], [MONTH], tmp_path, fresh=True)
+    lookup.assert_called_once_with(MONTH, ["C2"])
+    assert {r["asin"]: r["monthly_sales"] for r in rows} == {"C1": 87, "C2": 42}
+
+
+def test_traffic_ignores_step11_month_json_and_completed_groups(tmp_path, ctx, monkeypatch):
+    out = tmp_path / "expand"
+    cache = out / "14_5_monthly_traffic" / f"{MONTH}.json"
+    header = ["父ASIN", "变体ASIN", "全部流量词"]
+    _xlsx(tmp_path / "11_查流量来源/合并-11_查流量来源.xlsx", header, ["P1", "C1", 10])
+    _xlsx(cache.parent / MONTH / "P1.xlsx", header, ["P1", "C1", 11])
+    cache.write_text('{"items":[{"asin":"C1","traffic_count":12}]}', encoding="utf-8")
+    calls = []
+
+    def export(self, ctx, groups, site, month, timeout, screenshot_every, folder):
+        dest = Path(folder)
+        assert dest.is_absolute() and not list(dest.iterdir())
+        calls.append(groups)
+        _xlsx(dest / "P1.xlsx", header, ["P1", "C1", 73])
+        self._completed_names = {"P1.xlsx"}
+
+    monkeypatch.setattr(Step11TrafficSource, "_run_real", export)
+    for _ in range(2):
+        result = live.fetch_live_monthly_traffic_records(
+            ctx, {MONTH: ["P1"]}, [MONTH], out, cat_root=tmp_path, fresh=True)
+        assert len(result) == 1 and result[0]["traffic_count"] == 73
+    assert calls == [[["P1"]], [["P1"]]]

@@ -295,6 +295,25 @@ class Step18Standardization(Step17AttrAnnotation):
                     validation["无词表属性"]))
         self._write_deliverables(ctx, out_dir, rows, res, std_map, raw_too=False)
         self._review_vocab(ctx, out_dir, res, cat_dir, cat_id)
+        self._publish_monthly(ctx)
+
+    def _publish_monthly(self, ctx):
+        from tools.brand_monthly_split.config import uses_monthly_samples
+        if uses_monthly_samples(ctx):
+            from tools.brand_monthly_split.attributes import publish_standardized
+            llm = None
+            if not ctx.dry_run and str(ctx.config.get("LLM_API_KEY") or "").strip():
+                try:
+                    llm = ctx.llm()
+                except Exception as exc:  # noqa: BLE001 — 无可用 LLM 时退回缓存/原值
+                    self.log(ctx, f"产品细分类型全自动归类跳过（LLM初始化失败）：{exc}")
+            path = publish_standardized(
+                ctx.paths.cat_root,
+                ctx.resolve_artifact(self.artifacts[0]),
+                llm=llm,
+                log=lambda m: self.log(ctx, m),
+            )
+            self.log(ctx, f"已回填扩搜月表与产品细分类型 {path}")
 
     @staticmethod
     def _check_unit_mix(ctx, definitions: dict, deliverable: list) -> None:
@@ -414,11 +433,21 @@ class Step18Standardization(Step17AttrAnnotation):
                 values = cell.get("values")
                 if not isinstance(values, list):
                     values = []
-                # 视觉值作为新提名追加(来源标记 vision); 去重(同值不重复加)
-                if not any(g.get("value") == v for g in values if isinstance(g, dict)):
+                # 视觉值作为新提名追加(来源标记 vision); 已存在同值则补充 "vision" 到 by
+                matched = False
+                for g in values:
+                    if isinstance(g, dict) and g.get("value") == v:
+                        by = g.setdefault("by", [])
+                        if isinstance(by, list) and "vision" not in by:
+                            by.append("vision")
+                        matched = True
+                        break
+                if not matched:
                     values.append({"value": v, "by": ["vision"]})
                 cell["values"] = values
                 cell["n_votes"] = len(values)
+                if str(cell.get("mode") or "").strip() in ("", "未明确", "未知", "待确认"):
+                    cell["mode"] = v
             # 视觉来源 → attr.<属性>_来源 格(free 类)
             s = vision_src.get((rid, attr))
             if s:

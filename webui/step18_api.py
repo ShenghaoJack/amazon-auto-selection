@@ -101,6 +101,20 @@ def retry_job(workspace, job_id, expected, config_values):
         raise ValueError("任务仍在运行，请先等待结束")
     if job.get("job_type") == "audit":
         return start_audit(workspace, {"expected_version": expected}, config_values)
+    if job.get("job_type") == "redefine_product_type":
+        req = dict(job.get("request") or {})
+        req["expected_version"] = expected
+        return start_redefine_product_type(workspace, req, config_values)
+    if job.get("job_type") == "std_plan":
+        return start_std_plan(workspace, {"expected_version": expected}, config_values)
+    if job.get("job_type") == "apply_std_plan":
+        req = dict(job.get("request") or {})
+        req["expected_version"] = expected
+        return start_apply_std_plan(workspace, req, config_values)
+    if job.get("job_type") == "dsh_chat":
+        req = dict(job.get("request") or {})
+        req["expected_version"] = expected
+        return start_dsh_chat(workspace, req, config_values)
     request = job.get("request")
     if not isinstance(request, dict):
         raise ValueError("旧任务未保存完整执行参数，请按原要求重新提交")
@@ -456,6 +470,480 @@ def start_audit(workspace, request, config_values, *, client_factory=new_client)
     return {"ok": True, "job_id": ident, "candidate_cells": len(items)}
 
 
+def load_std_plan(workspace):
+    """读取最近一次生成的标准值建议表，并标记是否与当前版本一致。"""
+    path = workspace.store / "std-plan.json"
+    if not path.is_file():
+        return None
+    try:
+        plan = read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(plan, dict) or not isinstance(plan.get("items"), list):
+        return None
+    cur_ver = None
+    if workspace.pointer.exists():
+        try:
+            cur_ver = read_json(workspace.pointer).get("version")
+        except (OSError, ValueError):
+            cur_ver = None
+    plan = dict(plan)
+    plan["stale"] = bool(cur_ver and plan.get("base_version") != cur_ver)
+    return plan
+
+
+def start_std_plan(workspace, request, config_values, *, client_factory=new_client):
+    """由大模型扫描当前步骤18全部属性唯一值，生成「建议标准值方案表」。"""
+    from tools.attr_stability.step18_model import generate_standardization_plan
+
+    current = workspace.open()
+    workspace._fresh(current, request.get("expected_version"))
+    rows = list(current.get("rows") or [])
+    if not rows:
+        raise ValueError("当前工作区没有商品行，无法生成标准值建议表")
+
+    ident = token("J")
+    path = workspace._path("jobs", ident, "J")
+    key = str(workspace.store), ident
+    with _JOB_GUARD:
+        if (key[0], '__export__') in _ACTIVE:
+            raise ValueError('标准化结果正在导出，请等待完成')
+        if sum(k[0] == key[0] for k in _ACTIVE) >= 4:
+            raise ValueError("当前已有4个预览任务，请等待一个完成后再提交")
+        _ACTIVE.add(key)
+
+    job = {
+        "id": ident,
+        "status": "pending",
+        "base_version": current["version"],
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        "message": "准备扫描属性分布并生成标准值建议表",
+        "result": None,
+        "job_type": "std_plan",
+        "selection": {"attributes": []},
+        "row_count": len(rows),
+        "requirement": "大模型扫描全部属性唯一值并生成建议标准值方案表",
+        "request": {},
+    }
+    try:
+        with spec_lock(workspace.store):
+            write_json_atomic(path, job)
+    except BaseException:
+        with _JOB_GUARD:
+            _ACTIVE.discard(key)
+        raise
+
+    def run():
+        meter = None
+
+        def progress(message):
+            _job_progress(workspace, path, job, message)
+
+        try:
+            job["status"] = "running"
+            progress("正在连接大模型")
+            llm, meter = _metered_client(workspace, config_values, ident, client_factory)
+            plan = generate_standardization_plan(llm, current, progress=progress)
+            plan["base_version"] = current["version"]
+            plan["generated_at"] = stamp()
+            plan["job_id"] = ident
+            with spec_lock(workspace.store):
+                write_json_atomic(workspace.store / "std-plan.json", plan)
+            fix_count = sum(1 for it in plan["items"] if it.get("status") == "needs_fix")
+            job.update(
+                status="done",
+                message=f"建议表已生成：待清洗 {fix_count} 个属性，已自动跳过 {len(plan['clean_attrs'])} 个干净属性",
+                result={
+                    "plan_ready": True,
+                    "needs_fix_count": fix_count,
+                    "candidate_count": len(plan["items"]),
+                    "clean_count": len(plan["clean_attrs"]),
+                },
+            )
+        except JobCancelled:
+            job.update(status="cancelled", message="已取消", result=None)
+        except Exception as exc:
+            job.update(status="failed", message=str(exc), result=None)
+        finally:
+            try:
+                _job_finish(workspace, path, job)
+            finally:
+                if meter is not None:
+                    meter.finish_step(
+                        18,
+                        "DONE" if job["status"] == "done" else "INTERRUPTED" if job["status"] == "cancelled" else "FAILED",
+                    )
+                with _JOB_GUARD:
+                    _ACTIVE.discard(key)
+
+    threading.Thread(target=run, name="step18-plan-" + ident[1:9], daemon=True).start()
+    return {"ok": True, "job_id": ident, "row_count": len(rows)}
+
+
+def start_apply_std_plan(workspace, request, config_values, *, client_factory=new_client):
+    """按人工确认/编辑后的「建议标准值方案表」批量编译并生成标准 Workspace 预览。"""
+    import copy as _copy
+    from tools.attr_stability.step18_model import compile_standardization_plan
+    from tools.attr_stability.step18_workspace import value as _val
+
+    current = workspace.open()
+    workspace._fresh(current, request.get("expected_version"))
+    raw_items = request.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("请先生成标准值建议表并至少勾选一个属性")
+    chosen = [it for it in raw_items if isinstance(it, dict) and it.get("checked") is not False]
+    if not chosen:
+        raise ValueError("请至少勾选一个要执行标准化的属性")
+
+    chosen_names = [str(it.get("attribute") or "").strip() for it in chosen if str(it.get("attribute") or "").strip()]
+    needs_llm = any(
+        bool(it.get("edited"))
+        or (str(it.get("proposal") or "").strip() != str(it.get("original_proposal") or "").strip())
+        or not isinstance(it.get("mapping"), dict)
+        or not it.get("mapping")
+        for it in chosen
+    )
+
+    ident = token("J")
+    path = workspace._path("jobs", ident, "J")
+    key = str(workspace.store), ident
+    with _JOB_GUARD:
+        if (key[0], '__export__') in _ACTIVE:
+            raise ValueError('标准化结果正在导出，请等待完成')
+        if sum(k[0] == key[0] for k in _ACTIVE) >= 4:
+            raise ValueError("当前已有4个预览任务，请等待一个完成后再提交")
+        _ACTIVE.add(key)
+
+    job = {
+        "id": ident,
+        "status": "pending",
+        "base_version": current["version"],
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        "message": "准备按标准值方案表生成预览",
+        "result": None,
+        "job_type": "apply_std_plan",
+        "selection": {"attributes": chosen_names},
+        "row_count": len(current["rows"]),
+        "requirement": f"按建议标准值方案表批量标准化 {len(chosen_names)} 个属性",
+        "request": {"items": chosen},
+    }
+    try:
+        with spec_lock(workspace.store):
+            write_json_atomic(path, job)
+    except BaseException:
+        with _JOB_GUARD:
+            _ACTIVE.discard(key)
+        raise
+
+    def run():
+        meter = None
+
+        def progress(message):
+            _job_progress(workspace, path, job, message)
+
+        try:
+            job["status"] = "running"
+            llm = None
+            if needs_llm:
+                progress("正在连接大模型编译人工调整后的方案")
+                llm, meter = _metered_client(workspace, config_values, ident, client_factory)
+            else:
+                progress("直接应用确定性标准值映射（0 大模型调用）")
+
+            mappings, warnings = compile_standardization_plan(llm, current, chosen, progress=progress)
+            if not mappings:
+                raise ValueError("当前勾选的方案未产生任何取值变更，请检查建议方案内容")
+
+            after = _copy.deepcopy(current)
+            for row in after["rows"]:
+                for attr, mp in mappings.items():
+                    cell = (row.get("attributes") or {}).get(attr)
+                    if not isinstance(cell, dict):
+                        continue
+                    cur_v = _val(cell.get("value"))
+                    if cur_v in mp and mp[cur_v] != cur_v:
+                        new_v = mp[cur_v]
+                        old_basis = str(cell.get("basis") or "").strip()
+                        note = f"按标准值方案归并：{cur_v}→{new_v}"
+                        cell["value"] = new_v
+                        cell["source"] = cell.get("source") or "标准值方案"
+                        cell["basis"] = f"{old_basis}；{note}" if old_basis else note
+
+            workspace._update_vocabulary(after, mappings=mappings)
+
+            # 同步更新已保存的建议表缓存（记录人工修改后的方案和编译出的映射）
+            plan_path = workspace.store / "std-plan.json"
+            if plan_path.is_file():
+                try:
+                    cached = read_json(plan_path)
+                    by_attr = {str(it.get("attribute") or ""): it for it in chosen}
+                    for it in (cached.get("items") or []):
+                        nm = it.get("attribute")
+                        if nm in by_attr:
+                            it["proposal"] = str(by_attr[nm].get("proposal") or it.get("proposal") or "")
+                            it["original_proposal"] = it["proposal"]
+                            if nm in mappings:
+                                it["mapping"] = mappings[nm]
+                    with spec_lock(workspace.store):
+                        write_json_atomic(plan_path, cached)
+                except (OSError, ValueError):
+                    pass
+
+            op = {
+                "kind": "std_plan",
+                "job_id": ident,
+                "requirement": job["requirement"],
+                "mode": "text",
+                "selection": job["selection"],
+                "warnings": warnings,
+                "reviewed_rows": len(current["rows"]),
+                "reviewed_attributes": sorted(mappings.keys()),
+                "plan": [
+                    {"type": f"标准值方案 · {a}", "method": "方案表映射", "mappings": {a: m}}
+                    for a, m in mappings.items()
+                ],
+            }
+            summary = workspace._save_proposal(
+                current, after, op,
+                scope=({r["id"] for r in current["rows"]}, set(mappings.keys())),
+            )
+            job.update(
+                status="done",
+                message="批量标准化预览已生成，确认应用后才改变数据",
+                result=summary,
+            )
+        except JobCancelled:
+            job.update(status="cancelled", message="已取消，未应用数据", result=None)
+        except Exception as exc:
+            job.update(status="failed", message=str(exc), result=None)
+        finally:
+            try:
+                _job_finish(workspace, path, job)
+            finally:
+                if meter is not None:
+                    meter.finish_step(
+                        18,
+                        "DONE" if job["status"] == "done" else "INTERRUPTED" if job["status"] == "cancelled" else "FAILED",
+                    )
+                with _JOB_GUARD:
+                    _ACTIVE.discard(key)
+
+    threading.Thread(target=run, name="step18-apply-plan-" + ident[1:9], daemon=True).start()
+    return {"ok": True, "job_id": ident, "attribute_count": len(chosen_names)}
+
+
+def start_redefine_product_type(workspace, request, config_values, *, client_factory=new_client):
+    """基于全表已标关键属性分布，由大模型重定义互斥二级产品类型体系（大类+细分）并重分类（仅生成预览，确认后才改数据）。"""
+    import copy as _copy
+    from collections import Counter
+
+    from tools.attr_stability.step18_model import (
+        build_product_type_correction_report,
+        define_product_types_from_attrs,
+        reclassify_product_types,
+    )
+    from tools.attr_stability.step18_workspace import unknown
+
+    current = workspace.open()
+    workspace._fresh(current, request.get("expected_version"))
+    existing_names = {a["name"] for a in (current.get("attributes") or []) if isinstance(a, dict) and a.get("name")}
+    rows = list(current.get("rows") or [])
+    if not rows:
+        raise ValueError("当前工作区没有商品行，无法重定义产品类型")
+
+    key_attributes: list[str] = []
+    seen_keys: set[str] = set()
+    for raw_k in (request.get("key_attributes") or []):
+        k = str(raw_k or "").strip()
+        if k and k not in ("产品类型", "产品细分类型") and k in existing_names and k not in seen_keys:
+            seen_keys.add(k)
+            key_attributes.append(k)
+    guidance = str(request.get("guidance") or "").strip()
+    force_hierarchy = request.get("hierarchy") is True
+
+    requirement = (
+        f"按关键属性（{'、'.join(key_attributes)}）重定义产品类型"
+        if key_attributes else
+        "由大模型自动选取关键属性重定义产品类型"
+    )
+    if guidance:
+        requirement += f"；补充要求：{guidance}"
+
+    ident = token("J")
+    path = workspace._path("jobs", ident, "J")
+    key = str(workspace.store), ident
+    with _JOB_GUARD:
+        if (key[0], '__export__') in _ACTIVE:
+            raise ValueError('标准化结果正在导出，请等待完成')
+        if sum(k[0] == key[0] for k in _ACTIVE) >= 4:
+            raise ValueError("当前已有4个预览任务，请等待一个完成后再提交")
+        _ACTIVE.add(key)
+
+    job = {
+        "id": ident,
+        "status": "pending",
+        "base_version": current["version"],
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        "message": "准备按关键属性重定义产品类型",
+        "result": None,
+        "job_type": "redefine_product_type",
+        "selection": {"attributes": ["产品类型"]},
+        "row_count": len(rows),
+        "requirement": requirement,
+        "request": {"key_attributes": key_attributes, "guidance": guidance, "hierarchy": force_hierarchy},
+    }
+    try:
+        with spec_lock(workspace.store):
+            write_json_atomic(path, job)
+    except BaseException:
+        with _JOB_GUARD:
+            _ACTIVE.discard(key)
+        raise
+
+    def run():
+        meter = None
+
+        def progress(message):
+            _job_progress(workspace, path, job, message)
+
+        try:
+            job["status"] = "running"
+            progress("正在连接大模型")
+            llm, meter = _metered_client(workspace, config_values, ident, client_factory)
+            taxonomy = define_product_types_from_attrs(
+                llm, current,
+                key_attributes=key_attributes or None,
+                guidance=guidance,
+                progress=progress,
+            )
+            classified, warnings = reclassify_product_types(
+                llm, current, taxonomy, progress=progress,
+            )
+
+            use_hierarchy = bool(force_hierarchy or taxonomy.get("has_hierarchy"))
+            sub_to_major = {t["name"]: (t.get("parent_type") or t["name"]) for t in taxonomy["types"]}
+
+            after = _copy.deepcopy(current)
+            # 兼容旧版已有大类列，以及步骤16不再提供分类列的新规格。
+            reviewed_attrs = ["产品类型", "产品细分类型"] if use_hierarchy else ["产品类型"]
+            missing = [name for name in reviewed_attrs if name not in existing_names]
+            for name in missing:
+                anchor = "产品类型" if name == "产品细分类型" else "产品细分类型"
+                for columns, meta in (
+                    (after["attributes"], {
+                        "dim": "结构与规格", "shape": "single_enum",
+                        "hint": f"基于全量标准化属性归纳的{name}",
+                    }),
+                    (after.setdefault("definitions", {}).setdefault("attributes", []),
+                     {"params": {"values": [], "aliases": {}}}),
+                ):
+                    index = next((i + int(anchor == "产品类型") for i, col in enumerate(columns)
+                                  if col.get("name") == anchor), len(columns))
+                    columns.insert(index, {"name": name, "rule": "enum", **meta})
+                for row in after["rows"]:
+                    row["attributes"][name] = {"value": "未明确", "source": "关键属性归纳", "basis": ""}
+
+            cells = workspace._cells(after)
+            for rid, (sub_val, basis) in classified.items():
+                major_val = sub_to_major.get(sub_val, sub_val) if use_hierarchy else sub_val
+                basis_txt = f"按关键属性归类：{basis}" if basis else "按关键属性归纳重分类"
+                if (rid, "产品类型") in cells:
+                    cell = cells[rid, "产品类型"]
+                    cell.clear()
+                    cell.update({"value": major_val, "source": "关键属性归纳", "basis": basis_txt})
+                if use_hierarchy and (rid, "产品细分类型") in cells:
+                    scell = cells[rid, "产品细分类型"]
+                    scell.clear()
+                    scell.update({"value": sub_val, "source": "关键属性归纳", "basis": basis_txt})
+
+            target_col = "产品细分类型" if use_hierarchy else "产品类型"
+            actual_sub_counts = Counter(
+                str(((r.get("attributes") or {}).get(target_col) or {}).get("value") or "").strip()
+                for r in after["rows"]
+            )
+            actual_major_counts = Counter(
+                str(((r.get("attributes") or {}).get("产品类型") or {}).get("value") or "").strip()
+                for r in after["rows"]
+            )
+            tax_names = [t["name"] for t in taxonomy["types"]]
+            major_names = list(dict.fromkeys(sub_to_major[n] for n in tax_names))
+            ordered_major = list(dict.fromkeys(
+                [n for n in major_names if not unknown(n) and actual_major_counts.get(n, 0) > 0]
+                + sorted(v for v in actual_major_counts if not unknown(v) and v not in major_names)
+            ))
+            ordered_sub = list(dict.fromkeys(
+                [n for n in tax_names if not unknown(n) and actual_sub_counts.get(n, 0) > 0]
+                + sorted(v for v in actual_sub_counts if not unknown(v) and v not in tax_names)
+            ))
+            for t in taxonomy["types"]:
+                t["count"] = int(actual_sub_counts.get(t["name"], 0))
+
+            for definition in (after.get("definitions") or {}).get("attributes") or []:
+                if not isinstance(definition, dict):
+                    continue
+                dname = definition.get("name")
+                if dname == "产品类型":
+                    params = definition.setdefault("params", {})
+                    params["values"] = ordered_major
+                    if "values" in definition:
+                        definition["values"] = ordered_major
+                    aliases = params.get("aliases")
+                    if isinstance(aliases, dict):
+                        for canon in ordered_major:
+                            aliases.pop(canon, None)
+                elif use_hierarchy and dname == "产品细分类型":
+                    params = definition.setdefault("params", {})
+                    params["values"] = ordered_sub
+                    if "values" in definition:
+                        definition["values"] = ordered_sub
+
+            correction_report = build_product_type_correction_report(current, after, taxonomy)
+            op = {
+                "kind": "redefine_product_type",
+                "job_id": ident,
+                "requirement": job["requirement"],
+                "mode": "text",
+                "selection": {"attributes": reviewed_attrs},
+                "warnings": warnings,
+                "reviewed_rows": len(rows),
+                "reviewed_attributes": reviewed_attrs,
+                "taxonomy": taxonomy,
+                "correction_report": correction_report,
+            }
+            scope = None if missing else ({r["id"] for r in rows}, set(reviewed_attrs))
+            summary = workspace._save_proposal(current, after, op, scope=scope)
+            summary["correction_report"] = correction_report
+            summary["taxonomy"] = taxonomy
+            job.update(
+                status="done",
+                message="二级产品类型归纳完成，确认应用后才改变数据" if use_hierarchy else "产品类型重定义完成，确认应用后才改变数据",
+                result=summary,
+            )
+        except JobCancelled:
+            job.update(status="cancelled", message="已取消，未应用数据", result=None)
+        except Exception as exc:
+            job.update(status="failed", message=str(exc), result=None)
+        finally:
+            try:
+                _job_finish(workspace, path, job)
+            finally:
+                if meter is not None:
+                    meter.finish_step(
+                        18,
+                        "DONE" if job["status"] == "done" else "INTERRUPTED" if job["status"] == "cancelled" else "FAILED",
+                    )
+                with _JOB_GUARD:
+                    _ACTIVE.discard(key)
+
+    threading.Thread(target=run, name="step18-redefine-pt-" + ident[1:9], daemon=True).start()
+    return {
+        "ok": True,
+        "job_id": ident,
+        "row_count": len(rows),
+        "key_attributes": key_attributes,
+    }
+
+
 def start_preview(workspace, request, config_values, *, client_factory=new_client):
     started_at = time.perf_counter()
     current = workspace.open()
@@ -545,4 +1033,125 @@ def start_preview(workspace, request, config_values, *, client_factory=new_clien
                     _ACTIVE.discard(key)
 
     threading.Thread(target=run, name="step18-preview-" + ident[1:9], daemon=True).start()
+    return {"ok": True, "job_id": ident}
+
+
+def get_grid_payload(workspace, config_values=None):
+    from webui.step18_dsh_chat import build_grid_payload
+    return build_grid_payload(
+        workspace,
+        config_values=config_values,
+        std_plan=load_std_plan(workspace),
+    )
+
+
+def start_dsh_chat(workspace, request, config_values, *, runner=None):
+    """Run a DeepSeek Harness CLI (`dsh`) multi-attribute standardization turn in a background job."""
+    from webui.step18_dsh_chat import run_dsh_chat_turn
+
+    started_at = time.perf_counter()
+    current = workspace.open()
+    workspace._fresh(current, request.get("expected_version"))
+    message = str(request.get("message") or "").strip()
+    if not message:
+        raise ValueError("请输入标准化对话指令")
+    if len(message) > 12000:
+        raise ValueError("对话内容过长（最多 12000 字）")
+    selected_attrs = request.get("selected_attrs")
+    if selected_attrs is not None and not isinstance(selected_attrs, list):
+        selected_attrs = None
+
+    ident = token("J")
+    path = workspace._path("jobs", ident, "J")
+    key = str(workspace.store), ident
+    chat_key = (str(workspace.store), "__dsh_chat__")
+    with _JOB_GUARD:
+        if (key[0], "__export__") in _ACTIVE:
+            raise ValueError("标准化结果正在导出，请等待完成")
+        if chat_key in _ACTIVE:
+            raise ValueError("当前已有 DeepSeek CLI 对话任务正在处理，请等待完成后再发送")
+        if sum(k[0] == key[0] for k in _ACTIVE) >= 4:
+            raise ValueError("当前已有4个任务，请等待一个完成后再提交")
+        _ACTIVE.add(key)
+        _ACTIVE.add(chat_key)
+
+    job = {
+        "id": ident,
+        "status": "pending",
+        "base_version": current["version"],
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        "message": "正在准备调用 DeepSeek Harness CLI",
+        "result": None,
+        "selection": {"attributes": selected_attrs or []},
+        "row_count": len(current["rows"]),
+        "requirement": message,
+        "job_type": "dsh_chat",
+        "request": {
+            "message": message,
+            "selected_attrs": selected_attrs or [],
+        },
+        "timings_ms": {"prepare": round((time.perf_counter() - started_at) * 1000, 1)},
+    }
+    try:
+        with spec_lock(workspace.store):
+            write_json_atomic(path, job)
+        # O3: 新 dsh_chat 任务已成功提交，立即清空旧 pending_proposal_id，避免运行中刷新恢复旧预览按钮
+        from webui.step18_dsh_chat import discard_dsh_pending
+        discard_dsh_pending(workspace)
+    except BaseException:
+        with _JOB_GUARD:
+            _ACTIVE.discard(key)
+            _ACTIVE.discard(chat_key)
+        raise
+
+    def run():
+        processing_start = time.perf_counter()
+
+        def progress(msg):
+            _job_progress(workspace, path, job, msg)
+
+        try:
+            job["status"] = "running"
+            result = run_dsh_chat_turn(
+                workspace,
+                message,
+                expected_version=current["version"],
+                selected_attrs=selected_attrs,
+                std_plan=load_std_plan(workspace),
+                config_values=config_values,
+                job_id=ident,
+                progress=progress,
+                runner=runner,
+            )
+            if result.get("discarded_by_reset"):
+                job.update(status="cancelled", message="会话已重置，本次结果已丢弃", result=None)
+            else:
+                has_changes = bool(result.get("proposal"))
+                job.update(
+                    status="done",
+                    message=(
+                        f"DeepSeek CLI 预览完成（涉及 {len(result.get('unique_value_diff') or [])} 个属性、{result.get('changed_cells', 0)} 格），确认应用后才改变数据"
+                        if has_changes else "DeepSeek CLI 已回复（无单元格修改）"
+                    ),
+                    result=result,
+                )
+        except JobCancelled:
+            job.update(status="cancelled", message="已取消，未应用数据", result=None)
+        except Exception as exc:
+            msg = str(exc)
+            secrets = [*dict(config_values or {}).items(), *apply_env_overrides(dict(config_values or {})).items()]
+            for k, v in secrets:
+                if any(part in k.upper() for part in ("KEY", "TOKEN", "PASSWORD", "COOKIE")) and v:
+                    msg = msg.replace(str(v), "[已隐藏]")
+            job.update(status="failed", message=msg, result=None)
+        finally:
+            job["timings_ms"]["processing"] = round((time.perf_counter() - processing_start) * 1000, 1)
+            try:
+                _job_finish(workspace, path, job)
+            finally:
+                with _JOB_GUARD:
+                    _ACTIVE.discard(key)
+                    _ACTIVE.discard(chat_key)
+
+    threading.Thread(target=run, name="step18-dsh-chat-" + ident[1:9], daemon=True).start()
     return {"ok": True, "job_id": ident}

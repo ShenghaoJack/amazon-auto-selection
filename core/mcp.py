@@ -804,7 +804,10 @@ class MCPClient:
     def competitor_lookup(self, month: str, asins: list[str]) -> list[dict]:
         """查竞品批量查询(V2 asin_list, FR-14 物流/上架时间补齐用)。
 
-        每批最多 40 个 ASIN; 按 cursor 自动翻页拉全, 命中全部请求 ASIN 或到末页即停;
+        **单批上限 40 个 ASIN**(平台限制); 每个批次内部按 cursor 自动翻页拉全,
+        命中该批全部请求 ASIN 或到末页即停。
+        2026-12-08: 原实现是 `asins[:40]` —— 传超过 40 个时**多余的会被静默丢掉**
+        (不报错、不打日志), 上游根本看不出来。现改为按 40 自动分批, 传多少都安全。
         availableDate(ISO 日期字符串)统一归一为毫秒时间戳, 保持下游兼容。
         """
         if self._mock is not None:
@@ -814,40 +817,44 @@ class MCPClient:
             return []
         mp = _marketplace(str(self.config.get("SITE", "美国") or "美国"))
         month = _month_yyyymm(month)
-        request_asins = asins[:40]
+        batch_size = 40
+        batches = [asins[i:i + batch_size] for i in range(0, len(asins), batch_size)]
+        if len(batches) > 1:
+            _mcp_log(f"asin_list 单批上限 {batch_size}, 本次 {len(asins)} 个 ASIN 拆成 {len(batches)} 批顺序拉取")
         out_v2: list[dict] = []
         seen_v2: set[str] = set()
-        cursor = 0
-        for _ in range(20):
-            args: dict[str, Any] = {
-                "marketplace": mp,
-                "asins": request_asins,
-                "page": {"cursor": cursor, "size": 100},
-            }
-            if month:
-                args["dataMonth"] = month
-            data = self._call("asin_list", args)
-            items = data.get("items") if isinstance(data, dict) else []
-            if not isinstance(items, list):
-                break
-            new = []
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                a = str(it.get("asin") or "").strip()
-                if not a or a in seen_v2:
-                    continue
-                seen_v2.add(a)
-                row = dict(it)
-                row["availableDate"] = _normalize_available_date_ms(row.get("availableDate"))
-                new.append(row)
-            out_v2.extend(new)
-            if set(request_asins) <= seen_v2:
-                break
-            page_info = data.get("page") if isinstance(data, dict) and isinstance(data.get("page"), dict) else {}
-            if not new or not page_info.get("hasMore") or page_info.get("nextCursor") is None:
-                break
-            cursor = int(page_info["nextCursor"])
+        for request_asins in batches:
+            cursor = 0
+            for _ in range(20):
+                args: dict[str, Any] = {
+                    "marketplace": mp,
+                    "asins": request_asins,
+                    "page": {"cursor": cursor, "size": 100},
+                }
+                if month:
+                    args["dataMonth"] = month
+                data = self._call("asin_list", args)
+                items = data.get("items") if isinstance(data, dict) else []
+                if not isinstance(items, list):
+                    break
+                new = []
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    a = str(it.get("asin") or "").strip()
+                    if not a or a in seen_v2:
+                        continue
+                    seen_v2.add(a)
+                    row = dict(it)
+                    row["availableDate"] = _normalize_available_date_ms(row.get("availableDate"))
+                    new.append(row)
+                out_v2.extend(new)
+                if set(request_asins) <= seen_v2:
+                    break
+                page_info = data.get("page") if isinstance(data, dict) and isinstance(data.get("page"), dict) else {}
+                if not new or not page_info.get("hasMore") or page_info.get("nextCursor") is None:
+                    break
+                cursor = int(page_info["nextCursor"])
         return out_v2
 
 

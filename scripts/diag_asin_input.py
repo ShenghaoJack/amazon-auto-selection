@@ -53,7 +53,7 @@ def main() -> int:
             time.sleep(1)
             print("点击后 editable:", asin_input.is_editable())
             try:
-                asin_input.fill("B06A902C65")
+                asin_input.fill("B00005EBH5")
                 print("fill 成功, 值:", asin_input.input_value())
             except Exception as fe:
                 print("fill 失败:", fe)
@@ -64,7 +64,7 @@ def main() -> int:
                 }""", "input[placeholder*='ASIN']")
                 time.sleep(0.5)
                 try:
-                    asin_input.fill("B06A902C65")
+                    asin_input.fill("B00005EBH5")
                     print("JS 解除后 fill 成功, 值:", asin_input.input_value())
                 except Exception as fe2:
                     print("JS 解除后仍失败:", fe2)

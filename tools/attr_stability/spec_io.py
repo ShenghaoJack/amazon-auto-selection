@@ -84,6 +84,11 @@ def validate_attr_spec(spec, *, allow_empty=False):
         for field in ("hint", "hint_short"):
             if field in entry and not isinstance(entry[field], str):
                 raise ValueError(f"{name} 的 {field} 必须是字符串")
+        if "hint_schema" in entry and entry["hint_schema"] is not None:
+            from tools.attr_stability.hint_schema import validate_hint_schema
+            hs_errs = validate_hint_schema(entry["hint_schema"])
+            if hs_errs:
+                raise ValueError(f"{name} 的 hint_schema 无效: {'; '.join(hs_errs)}")
         if 'group_members' in entry:
             children = entry['group_members']
             if not isinstance(children, list) or len(children) < 2:
@@ -183,8 +188,8 @@ def write_json_atomic(path, value):
 def assert_rule_alignment(spec, rules):
     validate_attr_spec(spec)
     validate_attr_spec(rules)
-    from tools.attr_stability.feature_groups import expand_attributes
-    expected = {a["name"] for a in expand_attributes(spec["attributes"])}
+    from tools.attr_stability.feature_groups import annotation_attributes
+    expected = {a["name"] for a in annotation_attributes(spec["attributes"])}
     actual = {a["name"] for a in rules["attributes"]}
     if actual != expected:
         raise ValueError("属性集与规则不一致: 缺少 %s，多余 %s；请重新保存并确认属性集"
@@ -201,6 +206,8 @@ def commit_attr_spec(cat_root, draft, *, expected_revision=None):
         if expected_revision is not None and expected_revision != spec_revision(previous):
             raise ValueError("属性集已被其他操作更新，请重新加载后再保存")
         spec = copy.deepcopy(validate_attr_spec(draft))
+        from tools.attr_stability.feature_groups import normalize_combined_attribute
+        spec["attributes"] = [normalize_combined_attribute(a) for a in spec["attributes"]]
         spec["cat"] = root.name
         own = own_spec_path(root)
         if previous and source.resolve() != own.resolve():
@@ -216,13 +223,50 @@ def commit_attr_spec(cat_root, draft, *, expected_revision=None):
             rules = {"category": root.name, "attributes": []}
             target_rules = root / (cat_rules_stem(root.name) + ".rules.json")
         existing = {a["name"]: a for a in rules["attributes"]}
-        from tools.attr_stability.feature_groups import expand_attributes
-        names = [a["name"] for a in expand_attributes(spec["attributes"])]
+        from tools.attr_stability.feature_groups import COMBINED_VALUE_SEPARATOR, annotation_attributes
+        from tools.attr_stability.hint_schema import compute_semantic_sha256, derive_rules_entry
+        annot_attrs = annotation_attributes(spec["attributes"])
+        attr_by_name = {a["name"]: a for a in annot_attrs}
+        names = [a["name"] for a in annot_attrs]
         added = [n for n in names if n not in existing]
         removed = [n for n in existing if n not in names]
-        rules["attributes"] = [existing.get(n, {"name": n, "rule": "enum", "params": {}})
-                               for n in names]
-        if spec.get("status") == SPEC_STATUS_PENDING or added or removed:
+        combined_names = {a["name"] for a in spec["attributes"] if a.get("group_members")}
+        rules["attributes"] = [
+            derive_rules_entry(attr_by_name[n], existing.get(n))
+            if isinstance(attr_by_name[n].get("hint_schema"), dict)
+            else copy.deepcopy(existing.get(n, {"name": n, "rule": "enum", "params": {}}))
+            for n in names
+        ]
+        # 单向派生与对齐 cross_checks：覆盖冷启动重命名、页面改名、删属性与重新确认
+        from tools.attr_stability.cross_checks import reconcile_cross_checks_with_attrs
+        if isinstance(spec.get("cross_checks"), dict):
+            reconciled_spec_xc, _ = reconcile_cross_checks_with_attrs(spec["cross_checks"], annot_attrs)
+            if reconciled_spec_xc is None:
+                spec.pop("cross_checks", None)
+            else:
+                spec["cross_checks"] = reconciled_spec_xc
+        if isinstance(spec.get("cross_checks"), dict):
+            old_xc = rules.get("cross_checks")
+            xc_locked = isinstance(old_xc, dict) and (
+                old_xc.get("_锁定") is True or str(old_xc.get("_来源") or "").strip() == "人工"
+            )
+            if not xc_locked:
+                rules["cross_checks"] = copy.deepcopy(spec["cross_checks"])
+        elif isinstance(rules.get("cross_checks"), dict):
+            reconciled_rules_xc, _ = reconcile_cross_checks_with_attrs(rules["cross_checks"], annot_attrs)
+            if reconciled_rules_xc is None:
+                rules.pop("cross_checks", None)
+            else:
+                rules["cross_checks"] = reconciled_rules_xc
+        spec["semantic_sha256"] = compute_semantic_sha256(spec)
+        combined_rules_changed = False
+        for rule in rules["attributes"]:
+            if rule["name"] in combined_names:
+                params = rule.setdefault("params", {})
+                combined_rules_changed |= rule.get("rule") != "multi" or params.get("join_sep") != COMBINED_VALUE_SEPARATOR
+                rule["rule"] = "multi"
+                params["join_sep"] = COMBINED_VALUE_SEPARATOR
+        if spec.get("status") == SPEC_STATUS_PENDING or added or removed or combined_rules_changed:
             spec["definition_revision"] = uuid.uuid4().hex
             rules.pop("vocab_status", None)
         else:
@@ -336,7 +380,11 @@ def make_annotation_contract(spec, rows, *, source_path, input_mode="auto"):
         raise ValueError("输入模式必须是 auto 或 snapshot")
     if not spec.get("definition_revision"):
         raise ValueError("属性集缺少定义版本，请重新运行步骤17")
-    return {"version": 1, "completed": False, "definition_revision": spec["definition_revision"], "spec_sha256": spec_revision(spec),
+    from tools.attr_stability.hint_schema import compute_semantic_sha256
+    has_schema = any(isinstance(a.get("hint_schema"), dict) for a in (spec.get("attributes") or []) if isinstance(a, dict))
+    return {"version": 1, "completed": False, "definition_revision": spec["definition_revision"],
+            "spec_sha256": spec_revision(spec),
+            "semantic_sha256": compute_semantic_sha256(spec) if has_schema else None,
             "input_sha256": rows_digest(rows), "input_mode": input_mode,
             "source_sha256": file_digest(source_path) if input_mode == "auto" else None}
 
@@ -351,7 +399,11 @@ def verify_annotation_contract(spec, rules, result, rows, *, source_path):
     if not spec.get("definition_revision") or contract.get("definition_revision") != spec["definition_revision"]:
         raise ValueError("步骤17结果的属性集版本已过期，请重新运行步骤17")
     if contract.get("spec_sha256") != spec_revision(spec):
-        raise ValueError("属性集内容已更新，请重新运行步骤17")
+        from tools.attr_stability.hint_schema import compute_semantic_sha256
+        has_schema = any(isinstance(a.get("hint_schema"), dict) for a in (spec.get("attributes") or []) if isinstance(a, dict))
+        c_sem = contract.get("semantic_sha256")
+        if not (has_schema and c_sem and c_sem == compute_semantic_sha256(spec)):
+            raise ValueError("属性集内容已更新，请重新运行步骤17")
     if not isinstance(rows, list) or not rows or contract.get("input_sha256") != rows_digest(rows):
         raise ValueError("步骤17输入快照与结果不匹配，请重新运行步骤17")
     if contract.get("input_mode") not in ("auto", "snapshot"):
@@ -368,8 +420,8 @@ def verify_annotation_contract(spec, rules, result, rows, *, source_path):
             or len(set(incoming)) != len(incoming) or len(set(outgoing)) != len(outgoing)
             or set(incoming) != set(outgoing)):
         raise ValueError("步骤17交付行号缺失、重复或多余")
-    from tools.attr_stability.feature_groups import expand_attributes
-    names = [a["name"] for a in expand_attributes(spec["attributes"])]
+    from tools.attr_stability.feature_groups import annotation_attributes
+    names = [a["name"] for a in annotation_attributes(spec["attributes"])]
     for row in delivered:
         attrs = row.get("attributes")
         if not isinstance(attrs, dict) or any(n not in attrs or n + "_来源" not in attrs for n in names):

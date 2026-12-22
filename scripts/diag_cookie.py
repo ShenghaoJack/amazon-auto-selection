@@ -11,7 +11,7 @@ from core.cookie_check import analyze_page
 
 cfg = Config.load("config.yaml")
 fetcher = HttpFetcher(cfg, cookie=str(cfg.get("COOKIE", "")) or None)
-url = "https://amazon.com/dp/B03A9C46E9"
+url = "https://amazon.com/dp/B0047OWK76"
 resp = fetcher.get(url, retries=1)
 low = resp.text.lower()
 

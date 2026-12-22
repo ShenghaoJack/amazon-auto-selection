@@ -406,6 +406,7 @@ class Step11TrafficSource(BaseStep):
         # (SsBrowserLease), 直接赋值再用会报没有 new_page。
         with ctx.browser(
             "sellersprite",
+            account=acct.get("account", ""),
             downloads_path=download_dir,
         ) as browser:
             page = browser.new_page()
@@ -689,8 +690,8 @@ class Step11TrafficSource(BaseStep):
         if browser.check_sellersprite_login(page):
             return
         self.log(ctx, "卖家精灵未登录, 尝试自动登录")
-        account = str(ctx.config.get("SS_ACCOUNT", "") or "")
-        password = str(ctx.config.get("SS_PASSWORD", "") or "")
+        from core.ss_account_plan import main_credentials
+        account, password = main_credentials(ctx.config)
         ok = browser.login_sellersprite(page, account, password, click_wait=_RENDER_WAIT)
         if ok:
             return

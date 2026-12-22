@@ -194,6 +194,7 @@ class LLMClient:
         channel: str = "text",
         purpose: str = "chat",
         attempt: int = 1,
+        timeout: int | None = None,
     ) -> tuple[str, str]:
         if not api_key:
             raise LLMError(f"LLM 密钥未配置: {base_url}")
@@ -233,9 +234,9 @@ class LLMClient:
             # 否则 httpx 会走 Windows 系统代理(如 Veee 设的 localhost:15236), 而 localhost 先解析
             # 成 IPv6 ::1、代理常只监听 IPv4 127.0.0.1 → SYN_SENT 永久等待, LLM 调用"卡死"
             # (judge_batch/过滤阶段整批超时重试, 步骤看似 RUNNING 实则冻结)。
-            timeout = max(10, int(self.config.get("LLM_TIMEOUT", 60) or 60))
+            req_timeout = max(10, int((self.config.get("LLM_TIMEOUT", 60) or 60) if timeout is None else timeout))
             data = self._post_with_watchdog(
-                self._endpoint(base_url), headers, payload, timeout
+                self._endpoint(base_url), headers, payload, req_timeout
             )
         except LLMError as exc:
             self._note_failure(exc, channel, purpose, model, attempt)
@@ -369,6 +370,7 @@ class LLMClient:
         *,
         output_token_cap: int | None = None,
         purpose: str = "chat_json",
+        timeout: int | None = None,
     ) -> Any:
         """JSON 模式对话(强制 JSON 输出)并容错解析。
 
@@ -403,6 +405,7 @@ class LLMClient:
                         channel="text",
                         purpose=purpose,
                         attempt=attempt,
+                        timeout=timeout,
                     )
                     if finish_reason == "length":
                         # 输出被截断: 未到上限则升 max_tokens 重试, 已到上限则抛专用错误交上层拆批
@@ -467,7 +470,8 @@ class LLMClient:
                 return extract_json(text)
             except LLMError as exc:
                 last_err = str(exc)
-                if self._is_hard_error(str(exc)):
+                # 400 是请求体错误，换温度无法修复；交由上层缩减或更换图片。
+                if self._is_hard_error(str(exc)) or re.search(r"HTTPStatusError.*\b400\b", str(exc)):
                     raise
                 self._cool_down(str(exc))
         raise LLMError(f"vision 全部重试失败: {last_err}")

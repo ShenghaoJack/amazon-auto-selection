@@ -20,14 +20,19 @@ def setup_logger(progress_log: str | None = None, level: int = logging.INFO) -> 
     """
     logger = logging.getLogger("pipeline")
     logger.setLevel(level)
-    logger.handlers.clear()
+    for handler in list(logger.handlers):
+        if getattr(handler, "_pipeline_owned", False):
+            logger.removeHandler(handler)
+            handler.close()
     fmt = logging.Formatter(_FORMAT, datefmt=_DATEFMT)
     console = logging.StreamHandler(sys.stdout)
+    console._pipeline_owned = True
     console.setFormatter(fmt)
     logger.addHandler(console)
     if progress_log:
         Path(progress_log).parent.mkdir(parents=True, exist_ok=True)
         fh = logging.FileHandler(progress_log, encoding="utf-8")
+        fh._pipeline_owned = True
         fh.setFormatter(fmt)
         logger.addHandler(fh)
     logger.propagate = False

@@ -19,7 +19,7 @@ DESK = r"C:\Users\Jack_New\Desktop\亚马逊选品类目分类\类目分组\Auto
 BASE = "Automatic Cat Feeders-最终销量拆分结果-产品属性提炼版-单位统一_已填充About.xlsx"
 P = os.path.join(DESK, BASE)
 SRC = P + ".bak-before-delete-others.xlsx"      # 删行前状态（已存在）
-TARGET_ROW, TARGET_ASIN, TARGET_VAL = 180, "B08B9FCE1F", "其他非自动喂食用品"
+TARGET_ROW, TARGET_ASIN, TARGET_VAL = 180, "B0DXV2F5QM", "其他非自动喂食用品"
 MARK = "2026-09-29 人工处理"
 
 wb = openpyxl.load_workbook(SRC)
@@ -80,7 +80,7 @@ r = note_ws.max_row + 2
 note_ws.cell(row=r, column=1).value = MARK + "（删行）"
 note_ws.cell(row=r, column=2).value = (
     "删除 Sheet1 中「产品类型 = 其他非自动喂食用品」的行共 1 行：变体 %s"
-    "（SAROSORA Cat Feeder Stainless Steel Bowl，$10.99，父 ASIN B0EC63910C 下食碗变体）。"
+    "（SAROSORA Cat Feeder Stainless Steel Bowl，$10.99，父 ASIN B0G1YKVYGV 下食碗变体）。"
     "该行非自动喂食器、也非耗材，按「只保留自动喂食器」口径剔除；删除后 Sheet1 为 %d 行。"
     "证据仍保留在「属性证据审计」备查。" % (TARGET_ASIN, last - 1))
 wb.save(P)

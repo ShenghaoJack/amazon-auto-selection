@@ -64,17 +64,18 @@ def test_high_cpc_core_keywords_still_display_volumes_cpc_and_trends(tmp_path: P
     rows = assess(frame, keywords, tmp_path, cat, "USD", "美国", step15_settings.defaults(), "202610")
     by = {r["指标"]: r for r in rows}
 
-    # 核心词搜索量应如实展示 4 个生效核心词搜索量，且 95422 > 30000 -> 达标
+    # 核心词搜索量应展示所有搜索量达标的大词（> 30000），排除未达标词
     assert "soda streaming machine: 95422" in str(by["核心词搜索量"]["实际值"])
-    assert "sparkling water maker: 21830" in str(by["核心词搜索量"]["实际值"])
+    assert "sparkling water maker: 21830" not in str(by["核心词搜索量"]["实际值"])
     assert by["核心词搜索量"]["判定"] == "达标"
 
-    # 核心词数量保持按「搜索量>阈值且CPC<阈值」计数 = 0 -> 不达标
-    assert by["核心词数量"]["实际值"] == 0
+    # 核心词数量按所有搜索量达标大词计数 = 1（<= 2 阈值 -> 不达标）
+    assert by["核心词数量"]["实际值"] == 1
     assert by["核心词数量"]["判定"] == "不达标"
 
-    # CPC竞价应如实展示最高 $4.8 且判不达标（不再误判为数据不足）
-    assert "最高 $4.8" in str(by["CPC竞价"]["实际值"])
+    # CPC竞价展示搜索量达标大词各自CPC及均值（4.8 >= 3 -> 不达标）
+    assert "均值 $4.8" in str(by["CPC竞价"]["实际值"])
+    assert "soda streaming machine: $4.8" in str(by["CPC竞价"]["实际值"])
     assert by["CPC竞价"]["判定"] == "不达标"
 
     # 站内趋势、Google 趋势、季节波动系数、旺淡季均基于步骤8生效核心词正常计算，不再全部数据不足

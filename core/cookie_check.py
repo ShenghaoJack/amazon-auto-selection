@@ -58,7 +58,7 @@ def check_cookie(config: Config, asin: str = PROBE_ASIN) -> dict:
     if kind == "signin":
         return {"valid": False, "status": "expired", "message": "返回登录页, COOKIE 已过期或未登录"}
     if resp.status_class == "bot_blocked" or kind == "bot":
-        return {"valid": False, "status": "bot_blocked", "message": "被亚马逊风控拦截(COOKIE 失效或 IP 被标记)"}
+        return {"valid": False, "status": "bot_blocked", "message": "探测请求返回亚马逊验证页，需结合匿名与对照站结果判断"}
     if resp.status_class == "http_0":
         return {"valid": False, "status": "network", "message": "网络连接失败(SSL/超时), 与 COOKIE 无关, 检查网络环境"}
     # 兜底: 页面既非商品页也非已知失败形态(如只渲染了骨架)。**不能把 status_class 的 "ok" 当结论**
@@ -106,21 +106,10 @@ def _same_blocking_page(a: dict, b: dict) -> bool:
 def diagnose_cookie(config: Config, result: dict | None = None, *,
                     asin: str = PROBE_ASIN,
                     other_sites: tuple[str, ...] | None = None) -> dict:
-    """COOKIE 检查失败时的**自动定性**: 究竟是 COOKIE 失效, 还是本机 IP/客户端形态被标记。
+    """Compare authenticated and anonymous responses on this market and control markets.
 
-    **只在失败时调用**(正常通过时一个请求都不多打); 代价 = 3 个探测请求(同站匿名 + 其它站 2 个)。
-    做什么 = 把项目 2026-09-16 定下的**人工判据自动化**(见 STEP_DEVELOPMENT_GUIDE / CONFIG_GUIDE):
-      ① 同一站点**不带 COOKIE(匿名)**再探一次 —— 若与"带 COOKIE"得到**同一张拦截页**, 说明 COOKIE 不是变量;
-      ② 再匿名探 2 个**其它站点** —— 若其它站点正常, 说明被标记的是"这个站 + 这份 IP/客户端形态";
-      ③ 若其它站点**也全被拦** —— 本机 IP 被大范围标记(更严重, 换 COOKIE 更加无用)。
-
-    返回 `{verdict, message, probes:[{site, with_cookie, status, kind, len}]}`; `verdict` 取值:
-      - `ip_or_client_marked` : 该站被标记(匿名同样被拦 + 其它站正常) → **换 COOKIE 无用**
-      - `cookie_suspect`      : 带 COOKIE 被拦但匿名正常 → 指向该站 COOKIE 本身(失效/跨站混用/站别错)
-      - `cookie_expired`      : 返回登录页 → COOKIE 已过期
-      - `network`             : 连接失败, 与 COOKIE 无关
-      - `all_sites_blocked`   : 其它站点也被拦 → 本机 IP 被大范围标记
-      - `unknown`             : 探测结果无法归因(留人工判断)
+    The legacy verdict codes describe observed response patterns. A challenge page
+    cannot establish that an IP or an account is blocked.
     """
     from core.amazon_login_share import resolve_cookie_header
     market = str(getattr(config, "market", "") or "")
@@ -131,7 +120,7 @@ def diagnose_cookie(config: Config, result: dict | None = None, *,
     probes = [_probe(config, market, asin, cookie), _probe(config, market, asin, "")]
     probes += [_probe(config, s, asin, "") for s in sites]
     with_c, anon = probes[0], probes[1]
-    other_bad = [p for p in probes[2:] if p["kind"] != "ok"]
+    other_blocked = [p for p in probes[2:] if p["kind"] == "bot"]
     other_ok = [p for p in probes[2:] if p["kind"] == "ok"]
     other_txt = ("、".join(f"{p['site']}({p['kind']})" for p in probes[2:])) or "无对照站点"
 
@@ -140,21 +129,18 @@ def diagnose_cookie(config: Config, result: dict | None = None, *,
         msg = (f"探测连接失败(与 COOKIE 无关): 本机 {market} 请求异常 —— 检查网络/代理后重试")
     elif _same_blocking_page(with_c, anon) and with_c["kind"] == "bot" and other_ok:
         verdict = "ip_or_client_marked"
-        msg = (f"匿名请求同样被拦(**同一张 {with_c['len']} 字节拦截页**), 且其它站点正常({other_txt}) "
-               f"→ 结论: **本机 IP/客户端形态在 {market} 被风控, 换 COOKIE 无用**; "
-               f"请换网络(热点/代理)、等冷却, 或改用浏览器兜底(FALLBACK: auto)")
+        msg = f"{market} 带 COOKIE 和匿名探测均返回相同特征的验证页，其他站可访问({other_txt})。具体触发原因待核实。"
     elif with_c["kind"] == "bot" and anon["kind"] == "ok":
         verdict = "cookie_suspect"
         msg = (f"**带 COOKIE 被拦、不带 COOKIE 反而正常**(匿名 kind={anon['kind']}) "
                f"→ 指向 {market} 的 COOKIE 本身(失效/跨站混用/站别错): 请登录**同一站点**后"
                f"F12→Network→复制 document 请求的整条 Cookie 头(一行)替换")
-    elif with_c["kind"] == "signin" or anon["kind"] == "signin":
+    elif with_c["kind"] == "signin":
         verdict = "cookie_expired"
         msg = f"返回登录页 → COOKIE 已过期(或未登录该站点), 请重新登录 {market} 并更新 COOKIE"
-    elif other_bad and len(other_bad) == len(probes[2:]) and probes[2:]:
+    elif with_c["kind"] == anon["kind"] == "bot" and other_blocked and len(other_blocked) == len(probes[2:]):
         verdict = "all_sites_blocked"
-        msg = (f"对照站点**也全被拦**({other_txt}) → 本机 IP 被**大范围**标记"
-               f"(换 COOKIE 无用): 优先换网络出口(手机热点/代理)或等冷却")
+        msg = f"{market} 带 COOKIE 及匿名请求、对照站探测({other_txt})均返回验证页。仅凭这些响应无法定位到 IP。"
     else:
         verdict = "unknown"
         msg = (f"探测结果无法归因(带 COOKIE kind={with_c['kind']}/匿名 kind={anon['kind']}; {other_txt}) "

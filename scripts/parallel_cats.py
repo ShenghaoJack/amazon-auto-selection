@@ -12,7 +12,7 @@
           共享默认路径 data/profiles/amz-profile、ss-profile, 但运行期会按类目隔离成
           `*-<CAT>`; 旧版比字面值 → **任意两个真实类目都被误判"Profile 冲突"而拒绝启动**)
        - SS_CDP_URL 相同 -> **警告**(2026-09-15 起卖家精灵浏览器有跨进程全局锁
-         core/ss_lock.py: 共用同一个 Chrome 时自动排队串行, 可以并行, 但步骤 0/11/12/13
+         core/ss_lock.py: 共用同一个 Chrome 时自动排队串行, 可以并行, 但步骤 0/11/12/13/16
          会互相等待)
        - SS_ACCOUNTS 账号重叠 -> 警告(共享 50 次/天配额, 并行会互抢; --strict 时视为错误)
      LIST_URLS 规范格式由流水线 step0 启动前预检把关, 这里不重复判定。
@@ -151,7 +151,7 @@ def validate(configs: list[Path]) -> tuple[list[dict], list[str]]:
                 else:
                     warns.append(f"SS_CDP_URL 相同({a['cdp']}, 且账号相同): 共用同一个卖家精灵 "
                                  f"Chrome —— 由资源锁**自动排队串行**(同一份登录态不能同时用), "
-                                 f"步骤 0/11/12/13 会互相等待; 想真并行请给其中一个换端口")
+                                 f"步骤 0/11/12/13/16 会互相等待; 想真并行请给其中一个换端口")
     if errors:
         raise RuntimeError("并行隔离校验未通过:\n  - " + "\n  - ".join(errors))
     return infos, warns

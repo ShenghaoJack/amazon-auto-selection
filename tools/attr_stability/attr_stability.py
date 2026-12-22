@@ -449,16 +449,22 @@ def cell_kind(path: str) -> str:
 
 
 def _key_of(v: Any) -> str:
-    """语义键：数值归一、数组归一，避免 `2` 与 `2.0` 被当成不同值。"""
+    """语义键：数值归一、数组归一、顿号多值词序归一，避免 `2`/`2.0` 或 `A、B`/`B、A` 被误判为不同值。"""
     if isinstance(v, list):
         return "L:" + json.dumps([str(x).strip() for x in v], ensure_ascii=False)
+    t = str(v).strip()
+    if "、" in t:
+        parts = sorted({p.strip() for p in t.split("、") if p.strip()})
+        if len(parts) >= 2:
+            return "M:" + "、".join(parts)
+        if len(parts) == 1:
+            t = parts[0]
     try:
-        t = str(v).strip()
         if t:
             return "N:%.6f" % float(t)
     except (TypeError, ValueError):
         pass
-    return "S:" + str(v).strip()
+    return "S:" + t
 
 
 # ================================================================ 结构闸门

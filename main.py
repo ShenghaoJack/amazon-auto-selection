@@ -1,10 +1,12 @@
 """Amazon 类目选品流水线 CLI 入口。
 
 用法:
-  python main.py run                 # 全流程 0-19(断点续跑; 19=备份与最终体检)
+  python main.py run                 # 全流程 0-21(断点续跑; 19=新老品四维分析, 20=VOC, 21=备份与最终体检)
   python main.py run --from 5        # 从步骤 5 续跑
   python main.py run --dry-run       # 离线模拟(生成模拟数据, 便于逐步骤审查)
   python main.py step 14             # 单独运行步骤 14(独立审查)
+  python main.py branch-step 14.2    # 仅运行品牌扩搜子任务
+  python main.py reset-branch 14.2   # 重置扩搜分支，步骤 16 及下游标为待执行
   python main.py login --site amz    # 一键登录亚马逊(有头浏览器, 手动完成)
   python main.py login --site ss     # 一键登录卖家精灵
   python main.py reset               # 重置类目(归档现有数据后清空实时目录)
@@ -18,7 +20,7 @@ import os
 import sys
 from typing import TYPE_CHECKING
 
-from steps.ids import PIPELINE_STEP_NUMBERS
+from steps.ids import MONITOR_STEP, PIPELINE_STEP_NUMBERS
 
 
 class _SafeStream:
@@ -108,7 +110,9 @@ if TYPE_CHECKING:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Amazon 类目选品流水线 (0-19)")
+    from tools.brand_monthly_split.config import SUBTASK_IDS
+
+    parser = argparse.ArgumentParser(description=f"Amazon 类目选品流水线 (0-{MONITOR_STEP})")
     parser.add_argument("--config", default="config.yaml", help="配置文件路径")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -130,6 +134,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_step.add_argument("number", type=int, choices=PIPELINE_STEP_NUMBERS)
     p_step.add_argument("--dry-run", action="store_true")
     p_step.set_defaults(func="step")
+
+    for name, help_text in (("branch-step", "单独运行品牌扩搜子任务"),
+                            ("reset-branch", "重置品牌扩搜子任务，步骤 16 及下游标为待执行")):
+        branch = sub.add_parser(name, help=help_text)
+        add_config(branch)
+        branch.add_argument("number", choices=SUBTASK_IDS)
+        branch.set_defaults(func=name.replace("-", "_"))
 
     p_kw = sub.add_parser("confirm-keywords", help="确认步骤 8 关键词并续跑")
     add_config(p_kw)
@@ -163,6 +174,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     harden_streams()      # 断管(webui 重启)时只丢输出, 不让长跑步骤失败(见 _SafeStream)
+    # 临时目录加固(2026-12-13): RDP 注销/系统清理删掉 Temp\N 后, 长步骤末尾写 xlsx 不再失败(见 core/tempdir.py)
+    from core.tempdir import install_tempdir
+    install_tempdir()
     args = build_parser().parse_args(argv)
     from core.config import Config
     from core.orchestrator import PipelineRunner
@@ -174,11 +188,13 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("PIPELINE_CONFIG_SOURCE", os.path.abspath(config_path))
     config = Config.load(config_path)
     func = args.func
+    is_branch = func in ("branch_step", "reset_branch")
+    is_run = func in ("run", "step", "confirm_keywords", "branch_step")
     cat = config.cat
     droot = str(config.get("DATA_ROOT", "data") or "data")
     # 防呆(2026-09-13): 类目配置里的 CAT 必须等于它所在目录名 —— 否则 "配置在 data/A/ 里却写着 CAT=B"
     # 会让运行静默读写 data/B/, 并可能在 webui 误选时把 A 的内容覆盖到 B 的配置上(实战遗留目录事故)。
-    if func in ("run", "step", "confirm_keywords"):
+    if is_run or is_branch:
         from core.category_config import check_cat_dir_consistency
         _mismatch = check_cat_dir_consistency(config_path, cat, droot)
         if _mismatch:
@@ -186,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     # 配置随类目(2026-09): CLI 直接运行 run/step 时, 若该类目已有 data/<CAT>/config.yaml
     # 则以其为"真源"(webui 里改过的东西才会生效); 没有则用当前种子首次创建。
-    if not webui_run and func in ("run", "step", "confirm_keywords"):
+    if not webui_run and is_run:
         if cat:
             from core.category_config import ensure_category_config, is_placeholder_cat
             if not is_placeholder_cat(cat):
@@ -195,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ["PIPELINE_CONFIG_SOURCE"] = str(percat)
     # 站点口径提示(2026-09-14): CAT 站点后缀 / SITE / MARKET 三者矛盾时告警(**不阻断运行**)。
     # 混用会静默产出"某国关键词数据 + 另一国商品页面"; SITE 写成非站点名还会静默回落美国站。
-    if func in ("run", "step", "confirm_keywords"):
+    if is_run:
         try:
             from core.category_config import check_site_market_consistency
             for _w in check_site_market_consistency(
@@ -204,19 +220,28 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[站点口径] WARN {_w}", flush=True)
         except Exception:
             pass
+    if func == "branch_step" and config.dry_run:
+        print("当前为离线模拟模式，不能单独运行在线品牌扩搜。", flush=True)
+        return 2
     runner = PipelineRunner(config, dry_run=getattr(args, "dry_run", None))
 
     # 每类目单实例锁(2026-09-08, 方案A): run/step 前检查 data/<CAT>/.run.lock——
     # 同类目已有存活进程(无论 web/CLI 谁启动)则拒绝, 防双跑/僵尸叠加
     lock = None
-    if func in ("run", "step", "confirm_keywords") and cat:
+    if (is_run or is_branch) and cat:
         try:
             from core.run_lock import acquire_run_lock
             lock = acquire_run_lock(os.path.abspath(os.path.join(droot, cat)), f"{func} {cat}")
+            if is_branch and not lock.holds_os_lock:
+                lock.release()
+                raise RuntimeError("未取得类目独占锁，取消扩搜分支操作")
         except RuntimeError as exc:
             print(f"[单实例锁] {exc}", flush=True)
             return 2
         except Exception as exc:  # noqa: BLE001 - 锁异常不阻断运行(退化为无锁)
+            if is_branch:
+                print(f"[单实例锁] 获取失败，取消扩搜分支操作: {exc}", flush=True)
+                return 2
             print(f"[单实例锁] 获取异常(继续运行): {exc}", flush=True)
             lock = None
 
@@ -225,6 +250,11 @@ def main(argv: list[str] | None = None) -> int:
             return runner.run(from_step=args.from_step)
         if func == "step":
             return runner.run_single(args.number)
+        if func == "branch_step":
+            return runner.run_branch_step(args.number)
+        if func == "reset_branch":
+            runner.reset_branch(args.number)
+            return 0
         if func == "confirm_keywords":
             return runner.confirm_keywords_and_resume(args.revision)
         if func == "login":
@@ -235,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if func == "reset_step":
             runner.reset_steps_from(args.number)
-            runner.log.info(f"步骤 {args.number}-19 已重置, 可执行 python main.py run 续跑")
+            runner.log.info(f"步骤 {args.number}-{MONITOR_STEP} 已重置, 可执行 python main.py run 续跑")
             return 0
         if func == "archive":
             snap = runner.snapshot_all()

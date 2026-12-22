@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pipeline Console · 真实数据快照</title>
+<style>
+/*__PROTOTYPE_CSS__*/
+  :root{--snapshot-styled:1}
+  [hidden]{display:none!important}
+  .snapshot-note{padding:10px 14px;background:var(--accent-soft);border:1px solid var(--accent-border);border-radius:10px;color:var(--txt);font-size:12px;line-height:1.6}
+  .snapshot-detail{padding:20px 24px;overflow:auto;flex:1}
+  .snapshot-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.6 var(--mono);max-height:350px;overflow:auto}
+  .snapshot-record{padding:12px 0;border-bottom:1px solid var(--line)}
+  .snapshot-record dl{display:grid;grid-template-columns:minmax(100px,190px) minmax(0,1fr);gap:6px 14px;margin:8px 0}
+  .snapshot-record dt{color:var(--muted);overflow-wrap:anywhere}.snapshot-record dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+  .snapshot-files{display:flex;gap:7px;flex-wrap:wrap;margin:14px 0}.snapshot-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .node{cursor:pointer}.snapshot-blank{padding:28px;text-align:center;color:var(--muted)}
+  .snapshot-table th,.snapshot-table td{padding:10px 12px;overflow-wrap:anywhere}
+  .cat-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  @media(max-width:1050px){.cat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(max-width:700px){
+    .snapshot-record dl{grid-template-columns:1fr}.snapshot-detail,.hub-wrap{padding:16px}
+    .topbar{height:auto;min-height:58px;flex-wrap:wrap;padding:10px 16px}
+    .kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cat-grid{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand" id="brandHome"><span class="logo">A</span><span>Pipeline Console</span></div>
+  <nav class="nav-pills" id="snapshotNav" hidden><button id="navHub" class="on" type="button">类目中心</button><button id="navRun" type="button">运行台</button></nav>
+  <span class="tag-iso">真实数据 · 只读快照</span>
+  <div class="top-right" id="snapshotTheme" hidden><button class="theme-toggle" id="btnTheme" type="button">切换深色</button></div>
+</header>
+<section class="view active" id="snapshotFallback"><div class="hub-wrap">
+  <h1>类目中心</h1>
+  <p class="snapshot-note" style="margin:12px 0">快照生成于 <!--__GENERATED__-->，共 <!--__CATEGORY_COUNT__--> 个类目。要使用筛选、运行台和 JSONL 预览，请在 Chrome 或 Edge 中打开本地 HTML 文件。</p>
+  <div style="overflow:auto"><table class="hub-tbl snapshot-table" style="width:100%;text-align:left">
+    <thead><tr><th scope="col">类目</th><th scope="col">站点</th><th scope="col">状态</th><th scope="col">完成步骤</th><th scope="col">归档快照</th></tr></thead>
+    <tbody><!--__CATEGORY_ROWS__--></tbody>
+  </table></div>
+</div></section>
+<section class="view active" id="viewHub" hidden><div class="hub-wrap">
+  <div class="snapshot-note" id="snapshotNote"></div>
+  <div class="kpi-grid" id="kpiGrid" style="margin-top:16px"></div>
+  <div class="hub-toolbar"><input class="hub-search" id="hubSearch" placeholder="搜索类目或站点">
+    <div class="filter-pills" id="hubFilter"><button class="on" data-f="all">全部</button><button data-f="running">运行中</button><button data-f="gate">待人工处理</button><button data-f="failed">失败 / 中断</button><button data-f="done">已完成</button></div>
+  </div><div id="hubContainer"></div>
+</div></section>
+<section class="view" id="viewRun" hidden><div class="cmd-strip"><div class="cmd-row1">
+  <button class="btn btn-sm" id="backHub">← 类目中心</button><select class="cat-select" id="runCatSel"></select>
+  <div class="env-pill" id="envSummary"></div><span class="badge b-pend">只读快照</span>
+</div><div class="snapshot-note" id="runNote" style="margin-top:12px"></div><div id="gateActionBar" style="margin-top:10px"></div></div>
+<div class="main"><div class="canvas-wrap"><div class="stage-canvas" style="min-width:0"><div class="lanes" id="lanes"></div></div></div></div></section>
+<div class="modal-scrim" id="modalScrim"></div><div class="modal-sheet" id="modalSheet" role="dialog" aria-modal="true" aria-label="步骤详情"></div>
+<script>
+/*__SNAPSHOT__*/
+const $ = id => document.getElementById(id);
+const esc = x => String(x ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let active=DATA.categories[0] || null, filter="all", step=0, file=0;
+const sections=[{name:"榜单与商品初筛",ids:[0,1,2,3],color:"var(--s1)"},{name:"关键词与趋势评估",ids:[4,5,6,7,8],color:"var(--s2)"},{name:"深度抓取与选品判定",ids:[9,10,11,12,13,14,15],color:"var(--s3)"},{name:"属性标准化与新老品分析",ids:[16,17,18,19],color:"var(--s4)"},{name:"VOC 评论分析",ids:[20],color:"var(--accent)"},{name:"归档与最终体检",ids:[21],color:"var(--dim)"}];
+const labels={DONE:"已完成",SKIP:"已跳过",RUNNING:"运行中",PENDING:"未开始",FAILED:"失败",INTERRUPTED:"已中断",UNKNOWN:"状态待核实",NOT_APPLICABLE:"不适用"};
+function badge(status){return status==="DONE"?"b-done":status==="RUNNING"?"b-run":status==="FAILED"||status==="INTERRUPTED"?"b-bad":status==="UNKNOWN"?"b-gate":"b-pend"}
+function group(c){if(c.active)return "running";if(c.gates.length)return "gate";if(c.steps.some(s=>["FAILED","INTERRUPTED","UNKNOWN"].includes(s.status)))return "failed";if(c.steps.every(s=>["DONE","SKIP","NOT_APPLICABLE"].includes(s.status)))return "done";return "pending"}
+function matches(c,f){return f==="all"||(f==="running"&&c.active)||(f==="gate"&&c.gates.length>0)||(f==="failed"&&c.steps.some(s=>["FAILED","INTERRUPTED","UNKNOWN"].includes(s.status)))||(f==="done"&&c.steps.every(s=>["DONE","SKIP","NOT_APPLICABLE"].includes(s.status)))}
+function totalSteps(c){return c.steps.filter(s=>s.status!=="NOT_APPLICABLE").length}
+function counts(c){return c.steps.filter(s=>["DONE","SKIP"].includes(s.status)).length}
+function duration(n){return n==null?"—":`${Math.floor(n/3600)}h ${Math.floor(n%3600/60)}m`}
+function view(v){
+ const isHub = v === "hub";
+ $("viewHub").hidden = !isHub;
+ $("viewRun").hidden = isHub;
+ $("viewHub").classList.toggle("active", isHub);
+ $("viewRun").classList.toggle("active", !isHub);
+ $("navHub").classList.toggle("on", isHub);
+ $("navRun").classList.toggle("on", !isHub);
+ closeDetail();
+}
+function renderHub(){
+ const cats=DATA.categories, q=$("hubSearch").value.trim().toLowerCase();
+ const totals=[cats.length,cats.filter(c=>matches(c,"running")).length,cats.filter(c=>matches(c,"gate")).length,cats.filter(c=>matches(c,"failed")).length];
+ const names=["本地类目","运行中","待人工处理","失败或中断"], colors=["var(--s1)","var(--run)","var(--warn)","var(--bad)"];
+ $("kpiGrid").innerHTML=names.map((name,i)=>`<div class="kpi"><div class="k-lbl">${name}</div><div class="kpi-mid"><div class="k-num" style="color:${colors[i]}">${totals[i]}</div></div><div class="k-sub">${i===0?"已读取类目配置":i===1?"快照生成时进程状态":i===2?"按后端人工闸门判断":"按步骤状态判断"}</div></div>`).join("");
+ const list=cats.filter(c=>matches(c,filter)&&`${c.id} ${c.site} ${c.market}`.toLowerCase().includes(q));
+ $("hubContainer").innerHTML=list.length?`<div class="cat-grid">${list.map(c=>{const grp=group(c), text=grp==="running"?"运行中":grp==="gate"?"待人工处理":grp==="failed"?"失败 / 中断":grp==="done"?"已完成":"进行中 / 待续跑";return `<article class="cat-card" data-cat="${esc(c.id)}" tabindex="0" role="button"><div class="cc-top"><span class="site-tag">${esc(c.market||c.site||"站点未知")}</span><div class="cc-name">${esc(c.id)}</div><span class="badge ${grp==="failed"?"b-bad":grp==="running"?"b-run":grp==="done"?"b-done":grp==="gate"?"b-gate":"b-pend"}">${text}</span></div><div class="seg-bar">${[ [0,1,2,3],[4,5,6,7,8],[9,10,11,12,13,14,15],[16,17,18,19,20,21] ].map((arr,i)=>`<span><i style="width:${arr.filter(n=>["DONE","SKIP"].includes(c.steps[n].status)).length/arr.filter(n=>c.steps[n].status!=="NOT_APPLICABLE").length*100}%;background:${["var(--s1)","var(--s2)","var(--s3)","var(--s4)"][i]}"></i></span>`).join("")}</div><div class="cc-metrics"><div><span>步骤</span>${counts(c)}/${totalSteps(c)}</div><div><span>已用关键词</span>${c.keywords??"—"}</div><div><span>变体清单</span>${c.variants??"—"}</div><div><span>累计耗时</span>${duration(c.duration)}</div></div><div class="cc-foot">${esc(c.snapshot||"暂无归档快照")} <span style="margin-left:auto;color:var(--accent)">查看运行台 →</span></div></article>`}).join("")}</div>`:`<div class="snapshot-blank">没有符合条件的类目</div>`;
+ $("hubContainer").querySelectorAll("[data-cat]").forEach(el=>{const open=()=>openCat(el.dataset.cat);el.onclick=open;el.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();open()}}});
+}
+function openCat(id){active=DATA.categories.find(c=>c.id===id)||active;if(!active)return;view("run");renderRun()}
+function renderRun(){
+ $("runCatSel").innerHTML=DATA.categories.map(c=>`<option value="${esc(c.id)}" ${c.id===active.id?"selected":""}>${esc(c.id)}</option>`).join("");
+ $("envSummary").textContent=`${active.market||active.site||"站点未知"} · 趋势月 ${active.trend||"—"} · ${active.dry?"离线模式":"真实模式"}`;
+ $("runNote").textContent=`步骤状态来自 ${active.id}/20_备份与监控/step-status.txt；产物来自 ${active.snapshot||"暂无归档快照"}。已完成 ${counts(active)}/${totalSteps(active)} 步，累计耗时 ${duration(active.duration)}。`;
+ $("gateActionBar").innerHTML=active.gates.length?`<div class="gate-banner" style="display:flex"><b>人工处理：</b> ${active.gates.map(g=>esc(g.message)).join("；")}</div>`:`<div style="font-size:12px;color:var(--muted)">当前未检测到待处理人工闸门。</div>`;
+ $("lanes").innerHTML=sections.map(sec=>`<section class="lane"><div class="lane-head"><span class="lane-dot" style="background:${sec.color}"></span><span class="lane-title">${sec.name}</span></div><div class="tree-row" style="flex-wrap:wrap">${sec.ids.map(n=>{const s=active.steps[n];return `<div class="node" role="button" tabindex="0" data-step="${n}"><div class="n-top"><span class="n-id">STEP ${String(n).padStart(2,"0")}</span><span class="badge ${badge(s.status)}">${labels[s.status]||esc(s.status)}</span></div><div class="n-name">${esc(s.name)}</div><div class="n-pill">${s.files.length===40?"至少 ":""}${s.files.length} 个归档文件</div></div>`}).join("")}</div></section>`).join("");
+ $("lanes").querySelectorAll("[data-step]").forEach(el=>{const open=()=>openStep(Number(el.dataset.step));el.onclick=open;el.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();open()}}});
+}
+function value(v){return typeof v==="string"?v:JSON.stringify(v,null,2)}
+function preview(f){if(!f.preview)return `<div class="snapshot-blank">此文件暂不支持内容预览；文件清单来自归档快照。</div>`;const p=f.preview;
+ if(p.kind==="jsonl")return (p.records||[]).map((r,i)=>{const entries=r&&typeof r==="object"&&!Array.isArray(r)?Object.entries(r):[["内容",r]];return `<article class="snapshot-record"><b>第 ${i+1} 条</b><dl>${entries.map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(value(v))}</dd>`).join("")}</dl><details><summary>查看原始 JSON</summary><pre>${esc(JSON.stringify(r,null,2))}</pre></details></article>`}).join("")+`<p style="color:var(--muted);font-size:12px">快照最多展示前 5 条记录。</p>`;
+ if(p.kind==="table")return `<div style="overflow:auto"><table class="pv"><tbody>${p.rows.map(row=>`<tr>${row.map(x=>`<td>${esc(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div><p style="color:var(--muted);font-size:12px">快照最多展示前 9 行。</p>`;
+ return `<pre class="json-box">${esc(p.text)}</pre>${p.text.length>=12000?'<p>内容已截断。</p>':""}`;
+}
+function openStep(n){step=n;file=0;renderDetail();$("modalScrim").classList.add("on");$("modalSheet").classList.add("open")}
+function closeDetail(){$("modalScrim").classList.remove("on");$("modalSheet").classList.remove("open")}
+function renderDetail(){const s=active.steps[step],f=s.files[file];$("modalSheet").innerHTML=`<div class="det-head"><h2>STEP ${String(step).padStart(2,"0")} · ${esc(s.name)} <span class="badge ${badge(s.status)}">${labels[s.status]||esc(s.status)}</span></h2><div class="det-right"><button class="btn btn-sm" id="detailClose">关闭</button></div></div><div class="snapshot-detail"><p>${esc(s.description)}</p><p style="color:var(--muted);font-size:12px">开始：${esc(s.start||"—")}　结束：${esc(s.end||"—")}${s.reason?"　说明："+esc(s.reason):""}</p><div class="snapshot-note">归档：${esc(active.snapshot||"暂无")}。只读快照最多列出每步前 40 个文件；运行、确认和下载请在现有工作台操作。</div><div class="snapshot-files">${s.files.map((x,i)=>`<button class="file-pill ${i===file?"on":""}" data-file="${i}">${esc(x.name)}</button>`).join("")}</div>${f?preview(f):'<div class="snapshot-blank">暂无归档文件</div>'}</div>`;$("detailClose").onclick=closeDetail;$("modalSheet").querySelectorAll("[data-file]").forEach(b=>b.onclick=()=>{file=Number(b.dataset.file);renderDetail()})}
+$("snapshotNote").textContent=`快照生成于 ${DATA.generated}，取自当前部署仓的类目配置、步骤状态和最新归档。${DATA.errors.length?` ${DATA.errors.length} 个类目未能读取。`:""}`;
+$("hubSearch").oninput=renderHub;$("hubFilter").onclick=e=>{const b=e.target.closest("[data-f]");if(!b)return;filter=b.dataset.f;$("hubFilter").querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));renderHub()};
+$("navHub").onclick=()=>view("hub");$("brandHome").onclick=()=>view("hub");$("backHub").onclick=()=>view("hub");$("navRun").onclick=()=>active&&openCat(active.id);$("runCatSel").onchange=e=>openCat(e.target.value);$("modalScrim").onclick=closeDetail;document.onkeydown=e=>{if(e.key==="Escape")closeDetail()};
+const themeKey = "proto_v5_theme";
+function applyTheme(theme) {
+ document.documentElement.setAttribute("data-theme", theme);
+ $("btnTheme").textContent = theme === "dark" ? "切换浅色" : "切换深色";
+}
+function startSnapshot() {
+ if (!getComputedStyle(document.documentElement).getPropertyValue("--snapshot-styled").trim()) return;
+ let preferredTheme = "light";
+ try {
+  if (window.localStorage.getItem(themeKey) === "dark") preferredTheme = "dark";
+ } catch {
+  // Local file and embedded previews can disallow storage.
+ }
+ applyTheme(preferredTheme);
+ $("btnTheme").onclick = () => {
+  const theme = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+  applyTheme(theme);
+  try { window.localStorage.setItem(themeKey, theme); } catch { /* theme still applies to this page */ }
+ };
+ renderHub();
+ view("hub");
+ $("snapshotNav").hidden = false;
+ $("snapshotTheme").hidden = false;
+ $("snapshotFallback").hidden = true;
+}
+startSnapshot();
+</script></body></html>

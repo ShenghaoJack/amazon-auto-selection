@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """撤销 2 处误填的联网方式（复核发现）：
-  · B01A69D32D（行67 重力式喂食器）：唯一"证据"是 OCR 里的 `45g`，被正则 `5\\s*g` 误当成 5G。无任何联网证据。
-  · B0D70D1C70（行223 程序定时干粮喂食器）：证据只有 Bluetooth（`Bluetooth APP Control`），
+  · B0DCJX824R（行67 重力式喂食器）：唯一"证据"是 OCR 里的 `45g`，被正则 `5\\s*g` 误当成 5G。无任何联网证据。
+  · B0GJRY41RV（行223 程序定时干粮喂食器）：证据只有 Bluetooth（`Bluetooth APP Control`），
     按既定口径「Bluetooth 不算联网方式」应保持未明确。
 """
 from __future__ import annotations
@@ -17,8 +17,8 @@ FN = "Automatic Cat Feeders-最终销量拆分结果-产品属性提炼版-单�
 P = os.path.join(DESK, FN)
 BAK = P + ".bak-before-net-revert2.xlsx"
 MARK = "2026-09-30 人工修正"
-REVERT = {"B01A69D32D": "误填：唯一线索是 OCR 的 `45g`，被正则误判为 5G；无联网证据",
-          "B0D70D1C70": "误填：证据仅 Bluetooth；按口径蓝牙不算联网方式"}
+REVERT = {"B0DCJX824R": "误填：唯一线索是 OCR 的 `45g`，被正则误判为 5G；无联网证据",
+          "B0GJRY41RV": "误填：证据仅 Bluetooth；按口径蓝牙不算联网方式"}
 SEG = re.compile(r"联网方式=[^；]*")
 
 shutil.copy2(P, BAK)
@@ -64,10 +64,10 @@ nn = wb["提取说明"]
 rr = nn.max_row + 2
 nn.cell(row=rr, column=1).value = MARK + "（撤销误填）"
 nn.cell(row=rr, column=2).value = (
-    "撤销 2 处联网方式回填：① B01A69D32D（重力式喂食器）—— 唯一线索是图片 OCR 里的 `45g`，"
-    "被正则 `5\\s*g` 误当成 5G，无任何联网证据；② B0D70D1C70 —— 证据仅 Bluetooth，"
+    "撤销 2 处联网方式回填：① B0DCJX824R（重力式喂食器）—— 唯一线索是图片 OCR 里的 `45g`，"
+    "被正则 `5\\s*g` 误当成 5G，无任何联网证据；② B0GJRY41RV —— 证据仅 Bluetooth，"
     "按「蓝牙不算联网方式」口径保持「未明确」。"
-    "另注：B047043728 / B063EB0692 / B01CA5FED0 三行的文本是"
+    "另注：B0G4MBJN3F / B0DRCZJ314 / B0GDFFTQT3 三行的文本是"
     "「doesn't need to be connected to WiFi to set up … WiFi disconnection」——"
     "语义为「不依赖 WiFi 也能用」但同时提到 WiFi 断开，属**存疑**，已按「存在 WiFi」回填，可据口径调整。")
 wb.save(P)

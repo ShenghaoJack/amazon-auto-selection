@@ -10,9 +10,9 @@ from core.currency import SITE_CURRENCY
 
 # 业务解释与计算口径分开维护；实际计算和阈值仍以各行结果为准。
 BUSINESS_MEANINGS = {
-    "核心词搜索量": "反映通过搜索量和CPC筛选的核心词的站内搜索需求；不等于销量或全类目搜索量。",
-    "核心词数量": "反映满足当前筛选条件的核心词覆盖广度；并非所有潜在搜索词的数量。",
-    "CPC竞价": "反映筛选后核心词的广告点击成本压力；CPC不是订单获客成本，也不能直接推算利润。",
+    "核心词搜索量": "反映站内月搜索量达标的全部核心大词的搜索需求；不等于销量或全类目搜索量。",
+    "核心词数量": "反映站内月搜索量达标的核心大词覆盖广度；并非所有潜在搜索词的数量。",
+    "CPC竞价": "反映所有搜索量达标核心大词的各自CPC及平均广告点击成本压力；CPC不是订单获客成本，也不能直接推算利润。",
     "平均客单价": "反映样本变体的价格水平；这里是价格算术均值，并非基于订单的真实客单价。",
     "月需求量估算": "反映样本平均每个变体的月销量，不是整个市场的月销量。",
     "类目GMV估算": "反映采集样本的月销额规模，不代表完整类目的市场GMV。",
@@ -199,7 +199,55 @@ _BARRIER_METRICS = {
 _WINDOW_METRICS = {"新卖家占比", "新卖家占比/存活率"}
 _LOCAL_METRICS = {"本土卖家占比", "卖家地分布"}
 _COMP_METRICS = _MONOPOLY_METRICS | _BARRIER_METRICS | _WINDOW_METRICS | _LOCAL_METRICS | {"卖家总数"}
-_ADVICE_TIERS = ("可进入", "低风险条件进入", "高风险条件进入", "有条件进入", "暂不建议进入", "数据不足无法判断")
+_ADVICE_TIERS = (
+    "可进入",
+    "低风险条件进入",
+    "中风险条件进入",
+    "高风险条件进入",
+    "有条件进入",
+    "暂不建议进入",
+    "数据不足无法判断",
+)
+
+# 6 档类目进入判定标准（单一真源：供 PDF 附录与 WebUI 共同展示，避免前后端/文档口径漂移）
+SIX_TIER_CRITERIA: list[dict[str, str]] = [
+    {
+        "优先级": "1",
+        "档位": "数据不足无法判断",
+        "触发条件": "有效已判定指标 < 50%，或 A1 为数据不足，或竞争端有效判定 < 3 项，或 B/C 任一维度有效判定为 0。",
+        "行动边界": "补齐缺失的关键数据后再评估。",
+    },
+    {
+        "优先级": "2",
+        "档位": "暂不建议进入",
+        "触发条件": "满足任一即拦截：① A1 需求底盘不成立；② B 重度 + C 重度（双维重度封锁）；③ B/C 任一重度且 D 无窗口；④ B/C 任一极端且 D 为弱窗口；⑤ A2 高约束叠加（A1 偏弱 或 B/C 重度）。",
+        "行动边界": "明确核心阻断因素，仅在具备极高差异化/低成本冷启动门槛时才值得复评。",
+    },
+    {
+        "优先级": "3",
+        "档位": "可进入",
+        "触发条件": "A1 健康或仅 1 项次要偏弱且站内趋势达标、A2 ≤ 轻度约束（且 A1+A2 合计不达标 ≤ 1 项）、B 与 C 均 ≤ 轻度、且 D 非无窗口。",
+        "行动边界": "优先立项推进，明确首选切入方向与验证重点。",
+    },
+    {
+        "优先级": "4",
+        "档位": "高风险条件进入",
+        "触发条件": "未触发暂不建议进入，但满足任一：① B/C 单维极端（且 D 有窗口）；② 重度 + 中度叠加（D 有窗口或弱窗口）；③ 单维重度叠加 D 弱窗口或 A2 ≥ 中度约束；④ A2 高约束叠加 B/C 中度或 D 非有窗口。",
+        "行动边界": "必须先人工核实高风险前提（排除大牌/自营造成的伪新品窗口、价格带/BuyBox/专利壁垒、毛利与资金周转）。",
+    },
+    {
+        "优先级": "5",
+        "档位": "中风险条件进入",
+        "触发条件": "未触发高风险/暂不建议，满足任一：① 单维重度（非极端）但另一维可控、A2 ≤ 轻度且 D 有窗口；② 单纯 A2 高约束但 A1 健康、B/C ≤ 轻度且 D 有窗口；③ B 与 C 双维中度；④ A2 中度约束；⑤ B/C 轻/中度但 D 无窗口。",
+        "行动边界": "明确核心压力点，要求具备明确差异化卖点或成本控制优势，并核实新品窗口真实性。",
+    },
+    {
+        "优先级": "6",
+        "档位": "低风险条件进入",
+        "触发条件": "以上均未命中时的轻度中间态：A1 成立、A2 ≤ 轻度约束、B 与 C 至多单维中度且无重度/极端、D 非无窗口。",
+        "行动边界": "明确必须满足的 1–2 个常规差异化或供应链前提即可推进。",
+    },
+]
 
 _DEFAULT_LIMITS = {
     "头部链接销售额占比": 60.0,
@@ -279,6 +327,7 @@ def _summarize_assessment(rows: list[dict]) -> dict:
     review_fail = False
     review_val = None
     review_lim = 5000.0
+    old_fail = False
     vc_fail = False
     vc_val = None
     vc_lim = 20.0
@@ -395,14 +444,15 @@ def _summarize_assessment(rows: list[dict]) -> dict:
                     extreme_r = review_lim * 4.0
                     heavy_r = review_lim * 2.0
                     mid_r = review_lim * 1.3
-                    if val >= heavy_r:
+                    if val >= extreme_r:
                         barrier_level = bump(barrier_level, "重度")
-                        if val >= extreme_r:
-                            note = f"评论壁垒极端高企({int(round(val))}条≥{int(round(extreme_r))})"
-                        else:
-                            note = f"评论壁垒重度高企({int(round(val))}条≥{int(round(heavy_r))})"
+                        note = f"评论壁垒极端高企({int(round(val))}条≥{int(round(extreme_r))})"
                         barrier_notes.append(note)
                         severe_fails.append(note)
+                    elif val >= heavy_r:
+                        # 2x~4x 区间：先定中度，循环后结合大卖占比/老品占比是否超标决定是否升重度
+                        # （避免大盘分散类目因极少数老爆款拉高Top10算术均值而误判高风险）
+                        barrier_level = bump(barrier_level, "中度")
                     elif val >= mid_r:
                         barrier_level = bump(barrier_level, "中度")
                         note = f"评论壁垒高({int(round(val))}条≥{int(round(mid_r))})"
@@ -426,6 +476,7 @@ def _summarize_assessment(rows: list[dict]) -> dict:
                     else:
                         barrier_notes.append(f"大卖占比略超标({val:.1f}%)")
                 elif name in ("老品占比", "上架超3年链接销额占比") and val is not None:
+                    old_fail = True
                     if val >= (lim or 70.0) + 10.0:
                         barrier_level = bump(barrier_level, "中度")
                         barrier_notes.append(f"上架超3年链接销额占比偏高({val:.1f}%)")
@@ -434,12 +485,18 @@ def _summarize_assessment(rows: list[dict]) -> dict:
                 elif name in ("评分", "平均评分数") and val is not None:
                     barrier_notes.append(f"类目均分偏低({val:.2f}分)")
 
-        # 本土卖家占比：辅助身份提醒（不计入垄断/壁垒重度）
+        # 本土卖家占比：按超标幅度分层给出辅助身份提醒（不计入垄断/壁垒重度，避免略超阈值时措辞过绝对）
         elif name in _LOCAL_METRICS and status == "不达标":
+            local_lim = lim or 20.0
             if val is not None:
-                local_note = f"本土卖家占比{val:.1f}%超标（本土同行已较多，本土身份不再具备稀缺优势，属辅助提醒）"
+                if val >= max(50.0, local_lim * 2.5):
+                    local_note = f"本土卖家占比{val:.1f}%显著偏高（本土同行已占主导，本土身份差异化空间有限，属辅助提醒）"
+                elif val >= local_lim + 15.0:
+                    local_note = f"本土卖家占比{val:.1f}%偏高（本土同行有一定规模，本土身份优势有所减弱，属辅助提醒）"
+                else:
+                    local_note = f"本土卖家占比{val:.1f}%略高于{local_lim:g}%阈值（本土同行已有一定存在但远未占主导，属轻度辅助提醒）"
             else:
-                local_note = "本土卖家占比超标（本土身份不再具备稀缺优势，属辅助提醒）"
+                local_note = "本土卖家占比高于阈值（本土同行有一定存在，属辅助提醒）"
 
         # 维度 A 突出不达标项记录
         elif sec == "市场需求" and status == "不达标":
@@ -465,7 +522,20 @@ def _summarize_assessment(rows: list[dict]) -> dict:
                 monopoly_notes.append(combo_note)
             if combo_note not in severe_fails:
                 severe_fails.append(combo_note)
-    # 2) 大卖偏高(≥+15pct)叠加高评论(≥1.6×阈值)升为重度壁垒
+    # 2) 评价壁垒同维修正：
+    #    - 评论壁垒 2x~4x 区间：叠加大卖占比或老品占比不达标 → 升为重度；
+    #      若大卖与老品占比均达标，说明仅极少数头部老品拉高Top10均值，保持中度不误判高风险。
+    if review_fail and review_val is not None and review_lim * 2.0 <= review_val < review_lim * 4.0:
+        heavy_r = review_lim * 2.0
+        if big_seller_fail or old_fail:
+            barrier_level = bump(barrier_level, "重度")
+            note = f"评论壁垒重度高企({int(round(review_val))}条≥{int(round(heavy_r))})"
+            barrier_notes.append(note)
+            severe_fails.append(note)
+        else:
+            note = f"评论壁垒偏高({int(round(review_val))}条≥{int(round(heavy_r))}，大卖与老品占比达标，属局部头部高评)"
+            barrier_notes.append(note)
+    #    - 大卖偏高(≥+15pct)叠加高评论(≥1.6×阈值)升为重度壁垒
     if big_seller_fail and review_fail:
         barrier_level = bump(barrier_level, "中度")
         if (
@@ -569,7 +639,8 @@ def _summarize_assessment(rows: list[dict]) -> dict:
         review_fail and review_val is not None and review_val >= review_lim * 4.0
     )
 
-    # 五档判定边界（完全基于 A1/A2/B/C/D 独立业务维度，不机械数总项数）
+    # 六档判定边界（完全基于 A1/A2/B/C/D 独立业务维度，不机械数总项数）：
+    # 可进入 / 低风险条件进入 / 中风险条件进入 / 高风险条件进入 / 暂不建议进入 / 数据不足无法判断
     reasons: list[str] = []
     if (
         total_judgeable == 0
@@ -589,32 +660,17 @@ def _summarize_assessment(rows: list[dict]) -> dict:
         reasons.append(
             f"维度B垄断/自营重度控盘({'；'.join(monopoly_notes[:3])}) 叠加 维度C评价壁垒重度({'；'.join(barrier_notes[:2])})"
         )
-    elif extreme_review_barrier and monopoly_level in ("中度", "重度"):
-        tier = "暂不建议进入"
-        reasons.append(
-            f"评论壁垒极端高企({int(round(review_val))}条≥4×阈值) 叠加 维度B垄断/自营{monopoly_level}控盘({'；'.join(monopoly_notes[:2])})"
-        )
-    elif extreme_monopoly and (barrier_level in ("中度", "重度") or window_level in ("弱窗口", "无窗口")):
-        tier = "暂不建议进入"
-        reasons.append(
-            f"维度B极端控盘/垄断({'；'.join(extreme_monopoly_notes[:2])}) 叠加 维度C评价壁垒={barrier_level}/维度D={window_level}"
-        )
     elif (monopoly_level == "重度" or barrier_level == "重度") and window_level == "无窗口":
         tier = "暂不建议进入"
         reasons.append(f"存在重度壁垒(垄断={monopoly_level}/评价={barrier_level})且维度D缺乏新品切入窗口")
-    elif (
-        window_level == "弱窗口"
-        and (
-            (monopoly_level == "重度" and barrier_level == "中度")
-            or (barrier_level == "重度" and monopoly_level == "中度")
-        )
-    ):
+    elif (extreme_monopoly or extreme_review_barrier) and window_level == "弱窗口":
         tier = "暂不建议进入"
+        ext_txt = "；".join(extreme_monopoly_notes[:2]) if extreme_monopoly else f"评论壁垒极端高企({int(round(review_val))}条≥4×阈值)"
         reasons.append(
-            f"存在重度+中度叠加壁垒(垄断={monopoly_level}/评价={barrier_level})且维度D仅为弱新品窗口(新品销额占比{win_rev_share:.1f}%<15%)"
+            f"存在极端压制({ext_txt})且维度D仅为弱新品窗口(新品销额占比{win_rev_share:.1f}%<15%)"
         )
     elif op_level == "高约束" and (
-        demand_level == "偏弱" or monopoly_level in ("中度", "重度") or barrier_level in ("中度", "重度")
+        demand_level == "偏弱" or monopoly_level == "重度" or barrier_level == "重度"
     ):
         tier = "暂不建议进入"
         reasons.append(
@@ -636,9 +692,10 @@ def _summarize_assessment(rows: list[dict]) -> dict:
     elif (
         extreme_monopoly
         or extreme_review_barrier
-        or monopoly_level == "重度"
-        or barrier_level == "重度"
-        or op_level == "高约束"
+        or (monopoly_level == "重度" and barrier_level == "中度")
+        or (barrier_level == "重度" and monopoly_level == "中度")
+        or ((monopoly_level == "重度" or barrier_level == "重度") and (window_level == "弱窗口" or op_level in ("中度约束", "高约束")))
+        or (op_level == "高约束" and (monopoly_level == "中度" or barrier_level == "中度" or window_level != "有窗口"))
     ):
         tier = "高风险条件进入"
         if extreme_monopoly:
@@ -649,18 +706,51 @@ def _summarize_assessment(rows: list[dict]) -> dict:
             reasons.append(
                 f"维度C评论壁垒极端高企({int(round(review_val))}条≥4×阈值)，虽维度B={monopoly_level}且维度D={window_level}，仍属高风险冷启动，须核查差异化切入与价格带空间"
             )
-        elif op_level == "高约束" and monopoly_level != "重度" and barrier_level != "重度":
+        elif (monopoly_level == "重度" and barrier_level == "中度") or (barrier_level == "重度" and monopoly_level == "中度"):
             reasons.append(
-                f"维度A2经营约束高({'、'.join(op_fail_names)}全部不达标)，虽核心需求{demand_level}且竞争可控，仍属高风险条件进入，须先核算广告成本、毛利空间与备货资金周转"
+                f"存在重度+中度叠加压力(维度B垄断={monopoly_level}/维度C壁垒={barrier_level})，虽维度D={window_level}仍留有一定博弈空间，但属高风险条件进入，须先核查细分价格带与真实新品窗口"
+            )
+        elif op_level == "高约束":
+            reasons.append(
+                f"维度A2经营约束高({'、'.join(op_fail_names)}全不达标)叠加竞争/窗口压力(垄断={monopoly_level}/壁垒={barrier_level}/窗口={window_level})，属高风险条件进入，须先核算广告成本、毛利空间与备货周转"
             )
         else:
             reasons.append(
-                f"存在单维重度压力(维度B垄断={monopoly_level}/维度C壁垒={barrier_level})，虽另一维可控且维度D={window_level}，仍属高风险条件进入，须人工核查渠道/BuyBox/伪新品窗口风险"
+                f"存在单维重度压力(维度B垄断={monopoly_level}/维度C壁垒={barrier_level})且叠加窗口/经营约束(窗口={window_level}/经营={op_level})，属高风险条件进入，须人工核查渠道/BuyBox/伪新品窗口风险"
+            )
+    elif (
+        monopoly_level == "重度"
+        or barrier_level == "重度"
+        or op_level == "高约束"
+        or (monopoly_level == "中度" and barrier_level == "中度")
+        or op_level == "中度约束"
+        or window_level == "无窗口"
+    ):
+        tier = "中风险条件进入"
+        if monopoly_level == "重度" or barrier_level == "重度":
+            reasons.append(
+                f"存在单维重度压力(维度B垄断={monopoly_level}/维度C壁垒={barrier_level})，但另一维可控、经营约束{op_level}且维度D={window_level}，归入中风险条件进入，需围绕核心痛点差异化切入并核实新品窗口"
+            )
+        elif op_level == "高约束":
+            reasons.append(
+                f"维度A2经营约束高({'、'.join(op_fail_names)}全不达标)，但核心需求{demand_level}、竞争可控(垄断={monopoly_level}/壁垒={barrier_level})且维度D={window_level}，归入中风险条件进入，须先核算广告毛利与资金周转"
+            )
+        elif monopoly_level == "中度" and barrier_level == "中度":
+            reasons.append(
+                f"维度B垄断({monopoly_level})与维度C壁垒({barrier_level})双维中度承压，维度D={window_level}，归入中风险条件进入，需结合明确差异化卖点与供应链优势"
+            )
+        elif window_level == "无窗口":
+            reasons.append(
+                f"维度B垄断({monopoly_level})/维度C壁垒({barrier_level})无重度封锁，但维度D缺乏新品窗口，归入中风险条件进入，需验证冷启动推广路径"
+            )
+        else:
+            reasons.append(
+                f"维度A2经营约束为{op_level}({'、'.join(op_fail_names)})，叠加需求={demand_level}/垄断={monopoly_level}/壁垒={barrier_level}，归入中风险条件进入"
             )
     else:
         tier = "低风险条件进入"
         reasons.append(
-            f"维度A1需求{demand_level}({core_d_pass}/{core_d_decided})、A2经营约束{op_level}，维度B垄断({monopoly_level})/维度C壁垒({barrier_level})存在中度或局部压力但无重度/极端封锁，维度D={window_level}"
+            f"维度A1需求{demand_level}({core_d_pass}/{core_d_decided})、A2经营约束{op_level}，维度B垄断({monopoly_level})/维度C壁垒({barrier_level})至多单维中度压力且无重度/极端封锁，维度D={window_level}"
         )
 
     dimensions = {
@@ -751,6 +841,7 @@ def summarize_four_dimensions(rows) -> dict:
             {"维度": "C. 评价与冷启动壁垒", "评级": c_grade, "核心证据": c_ev},
             {"维度": "D. 新品窗口与本土身份", "评级": d["新品窗口"], "核心证据": d_ev},
         ],
+        "六档判定标准": [dict(x) for x in SIX_TIER_CRITERIA],
     }
 
 
@@ -784,25 +875,27 @@ def build_advice_prompt(ctx, rows):
               "不要使用否决、降级等已停用影响等级或机械地以单项不达标下结论。"
               "冲突未解决和数据不足不可视为达标，不得补造数据或利润。"
               "步骤14指标均为采集样本，不能说是完整市场；缺失字段已从对应指标中排除，须说明有效样本覆盖及其对结论的影响。"
-              "用户为本土卖家：本土卖家占比只按卖家所属地判断，不以AMZ配送方式推断国别；本土卖家占比超标意味着本土同行已较多、本土身份不再具备稀缺优势（属辅助竞争提醒，权重低于自营控盘与评价壁垒）。"
+              "用户为本土卖家：本土卖家占比只按卖家所属地判断，不以AMZ配送方式推断国别；本土卖家占比超标属辅助竞争提醒（权重低于自营控盘与评价壁垒），"
+              "须按超标幅度客观表述——略高于阈值（如20%~35%）时仅提示本土同行有一定存在、严禁夸大为‘本土身份不再稀缺/本土已成红海’，仅在显著偏高（≥50%）时才提示本土同行占主导。"
               "Google趋势按各词指数相加口径判定，须注明各词可能独立归一化，合计指数不等于实际搜索量。"
               "季节性以达标核心词的逐月搜索量合计计算两年峰谷比并判断；单词峰谷比只作细分参考，不得据此推翻整体判定。"
               "不得依据显示取整值改写指标判定。金额统一使用明确的ISO币种代码（例如 USD 2.48），金额较大时用 M 或 B，不得换算汇率。"
               "【指标名称严格对齐】输出中引用任何指标时，必须严格使用下方「指标」数组中的完整指标名称（例如使用‘上架超3年链接销额占比’而非‘老品占比’，使用‘头部链接销售额占比’而非‘头部链接占比’，使用‘新卖家占比’而非‘新卖家窗口’），确保正文与报告指标明细表逐字一致。"
-              "【四维度×五档结论判定边界（按独立业务维度而非机械数项数判定，禁止将双维重度封锁类目放宽为‘低风险条件进入’或‘高风险条件进入’）】："
+              "【四维度×六档结论判定边界（按独立业务维度而非机械数项数判定，禁止将双维重度封锁类目放宽为条件进入）】： "
               "四维度=A1需求底盘（仅看核心词搜索量/核心词数量/月需求量估算/类目GMV估算/站内外趋势：健康/偏弱/不成立）与A2经营约束（独立定级CPC竞价/平均客单价/季节波动系数：0项不达标可控、1项轻度约束、2项中度约束、3项高约束）、B垄断与自营控盘（含头部链接销售额占比/头部品牌集中度/卖家集中度与VC卖家占比；VC卖家占比≥50%或≥2.5×阈值，或VC≥40%叠加品牌/卖家集中度超标均属重度控盘；品牌/卖家集中度≥阈值+15pct即重度集中；VC≥70%或品牌/卖家集中度≥85%或头部链接≥80%属极端控盘/垄断）、"
-              "C评价与冷启动壁垒（含大卖占比/评论壁垒/上架超3年链接销额占比/评分；评论壁垒≥2×阈值或大卖占比偏高叠加高评论壁垒即重度壁垒，评论壁垒≥4×阈值属极端壁垒）、D新品窗口（新卖家占比为主信号，若新品卖家数达标但新品销额占比<15%属弱窗口；本土卖家占比为辅助提醒）。"
+              "C评价与冷启动壁垒（含大卖占比/评论壁垒/上架超3年链接销额占比/评分；评论壁垒2×~4×阈值须叠加大卖占比或上架超3年链接销额占比超标才升为重度，仅孤立偏高定为中度；大卖占比偏高叠加高评论壁垒即重度壁垒，评论壁垒≥4×阈值属极端壁垒）、D新品窗口（新卖家占比为主信号，若新品卖家数达标但新品销额占比<15%属弱窗口；本土卖家占比为辅助提醒）。"
               "1) 数据不足无法判断：有效已判定指标不足50%，或任一核心维度缺少有效判定；"
-              "2) 暂不建议进入：满足任一即归入本档——①A1需求底盘不成立；②B垄断/自营控盘与C评价壁垒双双为重度；③评论壁垒极端高企(≥4×阈值)叠加B达中度及以上，或B极端控盘/垄断叠加C达中度及以上(或D为弱/无窗口)；④B或C任一为重度且D无新品窗口，或重度+中度叠加且D仅为弱窗口(新品销额占比<15%)；⑤A2经营约束为高约束(CPC/客单价/季节波动全不达标)且叠加A1偏弱或B/C达中度及以上；"
+              "2) 暂不建议进入：满足任一即归入本档——①A1需求底盘不成立；②B垄断/自营控盘与C评价壁垒双双为重度；③B或C任一为重度且D无新品窗口；④B极端控盘或C极端评论壁垒且D为弱窗口；⑤A2经营约束为高约束(CPC/客单价/季节波动全不达标)且叠加A1偏弱或B/C重度；"
               "3) 可进入：A1健康或仅1项次要需求偏弱且站内趋势达标、A2不超过轻度约束(且A1+A2合计不达标≤1项)、B与C均不超过轻度、且D不缺新品窗口；"
-              "4) 低风险条件进入：常规中间态——A1成立、A2不超过中度约束、B与C均未达到重度或极端（最高为中度压力），需结合差异化/供应链条件进入；"
-              "5) 高风险条件进入：高门槛强警示中间态——A1成立且未触发‘暂不建议进入’，但B或C存在单维重度/极端压力，或A2为高约束（CPC/客单/季节全不达标但核心需求健康且竞争可控）；须明确提示人工复核‘新品窗口是否由第三方新卖家而非头部大牌/自营贡献’、价格带/BuyBox/专利壁垒及毛利与资金周转。"
+              "4) 低风险条件进入：轻度中间态——A1成立、A2不超过轻度约束、B与C至多1维为中度（另一维无明显压力或轻度）、且D不缺新品窗口，需结合常规差异化/供应链条件进入；"
+              "5) 中风险条件进入：中等压力中间态——A1成立、B/C无极端压制且未触发高风险/暂不建议，包括：①B与C双维中度；②A2为中度约束；③B/C仅轻中度但D无窗口；④单维重度（非极端）但另一维可控、经营约束≤轻度且D为有窗口；⑤单纯A2高约束但核心需求健康、竞争可控且D有窗口；"
+              "6) 高风险条件进入：高门槛强警示中间态——A1成立且未触发‘暂不建议进入’，包括：①B或C存在单维极端压制（且D有窗口）；②重度+中度叠加（D有窗口或弱窗口）；③单维重度叠加弱窗口或中/高经营约束；④A2高约束叠加B/C中度或窗口偏弱；须明确提示人工复核‘新品窗口是否由第三方新卖家而非头部大牌/自营贡献’、价格带/BuyBox/专利壁垒及毛利与资金周转。"
               "原则上遵循数据中‘判定边界参考’给出的参考档位；若因指标间存在压倒性抵消确需调整一档，必须在建议中明确给出定量理由。"
               "【输出格式与稳定篇幅硬性要求】："
-              "建议：必须严格以‘可进入：’‘低风险条件进入：’‘高风险条件进入：’‘暂不建议进入：’或‘数据不足无法判断：’之一开头，紧跟一段80-140字完整判断，"
+              "建议：必须严格以‘可进入：’‘低风险条件进入：’‘中风险条件进入：’‘高风险条件进入：’‘暂不建议进入：’或‘数据不足无法判断：’之一开头，紧跟一段80-140字完整判断，"
               "依次包含：①按四维度串联判定原因（A需求底盘/B垄断控盘/C评价壁垒/D新品窗口定级）及分板块达标概览（需求端X/Y达标、竞争端A/B达标）；②决定该档位的2-4个最关键指标及实际值；③明确行动边界"
-              "（可进入→首选切入方向；低风险条件进入→必须同时满足的1-2个常规差异化/供应链前提；高风险条件进入→核心高风险压制点及必须先人工核实的关键前提，如排除大牌/自营造成的伪新品窗口；暂不建议进入→核心阻断因素及仅在何种极高门槛下才值得复评；数据不足→缺失关键项）。"
-              "严禁只输出孤立的结论标签（如仅写‘低风险条件进入’或‘高风险条件进入’），严禁超过180字。"
+              "（可进入→首选切入方向；低风险条件进入→必须同时满足的1-2个常规差异化/供应链前提；中风险条件进入→核心中度/单维压力点及必须具备的差异化卖点/成本控制前提；高风险条件进入→核心高风险压制点及必须先人工核实的关键前提，如排除大牌/自营造成的伪新品窗口；暂不建议进入→核心阻断因素及仅在何种极高门槛下才值得复评；数据不足→缺失关键项）。"
+              "严禁只输出孤立的结论标签（如仅写‘低风险条件进入’‘中风险条件进入’或‘高风险条件进入’），严禁超过180字。"
               "主要依据：严格输出2条，第1条以‘市场需求：’开头、第2条以‘竞争格局：’开头，每条90-160字；先交代本板块达标数，再综合核心达标项与不达标项的证据与矛盾点；"
               "数据中列出的全部‘突出不达标项’必须在对应板块中逐一正面提及，严禁遗漏（尤其是VC/AMZ近似自营占比、品牌/卖家集中度、评论壁垒等）。"
               "主要风险：仅从市场需求与竞争格局两方面按严重度从高到低输出3-5条（确实无风险时可少于3条或空数组），每条45-90字，"

@@ -419,7 +419,7 @@
         },
         "step_numbers": {
           "items": {
-            "maximum": 20,
+            "maximum": 21,
             "minimum": 0,
             "type": "integer"
           },

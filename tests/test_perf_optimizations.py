@@ -89,9 +89,11 @@ def test_http_fetcher_reuses_session_and_stops_immediately_on_404(tmp_path, monk
     assert r1.ok is True
     assert r2.status_class == "not_found"
     assert r3.status_class == "not_found"
+    # 3 distinct URLs, zero retries on 404/soft-404, and only ONE Session created!
     assert len(calls) == 3
     assert len(created) == 1
 
+    # Connection error resets and recreates Session cleanly
     r4 = fetcher.get("https://www.amazon.com/dp/B0BOOM0004")
     assert r4.ok is True
     assert len(created) == 2
@@ -195,8 +197,11 @@ def test_step01_reuses_single_browser_session_and_trips_direct_breaker(tmp_path,
     step.validate_upstream(ctx)
     step.run(ctx)
 
+    # Breaker tripped after window=3 failures -> remaining 3 ASINs skipped direct HTTP!
     assert len(http_calls) == 3
+    # Only ONE browser session opened & closed for all 6 ASINs!
     assert browser_enters == 1 and browser_exits == 1
+    # 6 ASINs navigated exactly once each (including immediate stop on 404 B0S1000004!)
     assert len(navigations) == 6
     rows = [json.loads(ln) for ln in Path(ctx.resolve_artifact(step.artifacts[0])).read_text(encoding="utf-8").splitlines() if ln.strip()]
     by_asin = {r["request_asin"]: r for r in rows}
@@ -212,6 +217,7 @@ def test_step05_saves_incrementally_and_step06_reuses_monthly_series(tmp_path, m
     (Path(ctx.paths.cat_root) / f"{cat}-keywords-candidates.txt").write_text("cat feeder\npet bowl\n", encoding="utf-8")
     (Path(ctx.paths.cat_root) / f"{cat}-keywords.txt").write_text("[核心大词]\ncat feeder\npet bowl\n", encoding="utf-8")
 
+    # Test Step 5 incremental persistence when word #2 crashes mid-run
     step5 = Step05KeywordData()
     step5.validate_upstream(ctx)
     orig_mine = step5._mine_one
@@ -231,12 +237,14 @@ def test_step05_saves_incrementally_and_step06_reuses_monthly_series(tmp_path, m
     assert [r["keyword"] for r in partial] == ["cat feeder"]
     assert partial[0].get("station_monthly_series")
 
+    # Resume Step 5: completes word #2 without re-mining word #1
     monkeypatch.setattr(step5, "_mine_one", orig_mine)
     step5.run(ctx)
     full = json.loads(Path(ctx.resolve_artifact(step5.artifacts[0])).read_text(encoding="utf-8"))
     assert [r["keyword"] for r in full] == ["cat feeder", "pet bowl"]
     assert all(r.get("station_monthly_series") for r in full)
 
+    # Step 6 reuses Step 5's station_monthly_series with ZERO MCP calls and ZERO cooldown!
     ctx_live = _ctx(tmp_path, DRY_RUN=False, TREND_MONTH="2026-10")
     mcp_calls = []
     cooldown_called = []
@@ -260,6 +268,7 @@ def test_step05_saves_incrementally_and_step06_reuses_monthly_series(tmp_path, m
     monthly = json.loads(Path(ctx_live.resolve_artifact(step6.artifacts[0])).read_text(encoding="utf-8"))
     assert list(monthly.keys()) == ["cat feeder", "pet bowl"]
 
+    # Add a 3rd keyword not in Step 5 -> Step 6 fetches ONLY the missing 3rd keyword
     (Path(ctx_live.paths.cat_root) / f"{cat}-keywords.txt").write_text(
         "[核心大词]\ncat feeder\npet bowl\nnew kw\n", encoding="utf-8"
     )

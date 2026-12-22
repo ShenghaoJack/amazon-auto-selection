@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """把行 206（Meikuler 5.2L Food Feeder and Water Dispenser Set，White）的
 产品类型由「其他非自动喂食用品」改为「程序定时干粮喂食器」，
-与同父同款同容量的 Navy 变体（行 209 B0D9DA014F）对齐。
+与同父同款同容量的 Navy 变体（行 209 B0DLNC26NP）对齐。
 
 行 180（SAROSORA 不锈钢食碗）= 实质为非自动喂食用品、且非耗材 → 按决定保持不动。
 """
@@ -18,7 +18,7 @@ P = os.path.join(DESK, FN)
 BAK = P + ".bak-before-typefix2.xlsx"
 MARK = "2026-09-29 人工修正"
 
-ROW, ASIN, NEW = 206, "B097AEE363", "程序定时干粮喂食器"
+ROW, ASIN, NEW = 206, "B07ZJ9DW24", "程序定时干粮喂食器"
 
 shutil.copy2(P, BAK)
 print("① 已备份 ->", os.path.basename(BAK), os.path.getsize(BAK), "bytes")
@@ -49,7 +49,7 @@ for r in range(2, aud.max_row + 1):
     old = str(aud.cell(row=r, column=C2["提取值"]).value or "").strip()
     aud.cell(row=r, column=C2["提取值"]).value = NEW
     st = str(aud.cell(row=r, column=C2["审核状态"]).value or "").strip()
-    note = ("%s：原判「%s」→「%s」（同父同款 Navy 变体 B0D9DA014F 已判「%s」，"
+    note = ("%s：原判「%s」→「%s」（同父同款 Navy 变体 B0DLNC26NP 已判「%s」，"
             "仅颜色不同却标签不一致，属提取抖动）" % (MARK, old, NEW, NEW))
     aud.cell(row=r, column=C2["审核状态"]).value = (st + "；" + note) if st else note
     n += 1
@@ -61,9 +61,9 @@ note_ws = wb["提取说明"]
 r = note_ws.max_row + 2
 note_ws.cell(row=r, column=1).value = MARK + "（补）"
 note_ws.cell(row=r, column=2).value = (
-    "产品类型列：行206 变体 B097AEE363 由「其他非自动喂食用品」改为「程序定时干粮喂食器」，"
-    "与同父同款同容量（5.2L）的 Navy 变体 B0D9DA014F 对齐（两者标题仅差颜色）。"
-    "行180 变体 B08B9FCE1F（SAROSORA 不锈钢双碗/护颈碗，$10.99）实质为非自动喂食用品、"
+    "产品类型列：行206 变体 B07ZJ9DW24 由「其他非自动喂食用品」改为「程序定时干粮喂食器」，"
+    "与同父同款同容量（5.2L）的 Navy 变体 B0DLNC26NP 对齐（两者标题仅差颜色）。"
+    "行180 变体 B0DXV2F5QM（SAROSORA 不锈钢双碗/护颈碗，$10.99）实质为非自动喂食用品、"
     "且属耐用配件而非耗材，故保持原标签不动。")
 wb.save(P)
 print("④ 提取说明 追加第 %d 行；已保存" % r)

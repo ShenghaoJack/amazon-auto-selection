@@ -21,6 +21,13 @@ from tools.attr_stability.v2_pipeline import (
 )
 
 
+def test_innovation_review_requires_a_strict_majority_of_known_bands():
+    assert innovative_after_band_review(True, ["A", "B", "C"], ["A", "B", "C", "D"]) is False
+    assert innovative_after_band_review(True, ["A", "B", "unknown"], ["A", "B", "C", "D"]) is True
+    assert innovative_after_band_review(True, [], []) is True
+    assert innovative_after_band_review(False, ["A"], ["A"]) is False
+
+
 def test_v2_dedupe_parents_keeps_top_revenue():
     df = pd.DataFrame({
         "父ASIN": ["P1", "P1", "P2"],
@@ -86,9 +93,11 @@ def test_v2_merge_pipeline_end_to_end_with_rename_and_hint_polish():
         "可重复使用": {"runs": 2, "bands": {"$10-30"}, "dims": Counter({"核心功能": 2}), "innov": False, "hints": ["干燥剂烘干后可复用"]},
         "云台追踪": {"runs": 1, "bands": set(), "dims": Counter({"技术方案": 1}), "innov": True, "hints": ["360度追踪"]},
     }
-    core, innov, mapping, stats = v2_merge_pipeline(_MockLLM(), agg, cat_name="CatFeeder")
+    agg["产品类型"] = agg["产品细分类型"] = agg["产品形态"]
+    core, innov, mapping, stats = v2_merge_pipeline(_MockLLM(), agg, cat_name="CatFeeder", old_names={"产品类型"})
     core_by = {a["name"]: a for a in core}
-    assert "产品类型" in core_by
+    assert not {"产品类型", "产品形态", "产品细分类型"} & core_by.keys()
+    assert "产品形态" not in mapping
     assert "颜色" in core_by
     assert "摄像头配置" in core_by
     assert "形态：单选；取值：无/1080P单摄/2K单摄/未明确" in core_by["摄像头配置"]["hint"]
@@ -187,7 +196,6 @@ def test_step17_fill_missing_parallel(tmp_path):
         prompt_text="补漏", chunk=12, workers=4, save_raw=False,
     )
     existing = {i: {"xl_row": i, "attributes": {}} for i in range(1, 5)}
-    # Distinct missing sets force single-row fallback path -> must run in parallel!
     missing_map = {1: ["材质"], 2: ["材质", "颜色"], 3: ["材质", "容量"], 4: ["材质", "功率"]}
     out = prod.fill_missing(existing, missing_map, run_tag="a1")
     assert all(out[i]["attributes"].get("材质") == "不锈钢" for i in range(1, 5))
@@ -221,7 +229,6 @@ def test_step17_conflict_adjudication_parallel(tmp_path):
             ]
         }
 
-    # 8 rows -> 2 batches of 4 -> should execute concurrently!
     input_rows = [{"xl_row": i, "标题": f"不锈钢机身 商品{i}", "亮点": "", "五点描述": "", "详细参数": "", "SKU": ""} for i in range(1, 9)]
     prod = CallableProducer(
         fn=fake_fn, rows=input_rows, out_dir=str(tmp_path), prefix="a",
@@ -246,28 +253,37 @@ def test_step17_conflict_adjudication_parallel(tmp_path):
     assert all(cells[f"{i}|attr.材质"]["mode"] == "不锈钢" for i in range(1, 9))
 
 
-def test_step16_run_modes_and_webui_selector():
+def test_step16_modes_follow_data_period_and_next_button_is_step17():
     from pathlib import Path
-    from steps.step16_attribute_annotation import normalize_step16_run_mode
+    from steps.step16_attribute_annotation import step16_mode_for_period
 
-    assert normalize_step16_run_mode(None) == "rolling"
-    assert normalize_step16_run_mode("COLD") == "cold"
-    assert normalize_step16_run_mode("reuse") == "reuse"
-    assert normalize_step16_run_mode("unknown") == "rolling"
+    assert step16_mode_for_period({"CAT": "Cat-US-202612", "TRAFFIC_MONTH": "2026-12", "STEP16_RUN_MODE": "cold"}) == "rolling"
+    assert step16_mode_for_period({"CAT": "Cat-US-20261217-RECENT30", "TRAFFIC_MONTH": "2026-12", "STEP16_RUN_MODE": "rolling"}) == "cold"
+    for value in ("最近30天", "最近 30 天", "recent30", "last30", "近30天"):
+        assert step16_mode_for_period({"CAT": "Cat", "TRAFFIC_MONTH": value}) == "cold"
+    assert step16_mode_for_period({"CAT": "Cat", "COMPETITOR_MONTH": "last30"}) == "cold"
+    assert step16_mode_for_period({"CAT": "Cat", "TRAFFIC_MONTH": "2026-12", "COMPETITOR_MONTH": "最近30天"}) == "rolling"
+    assert step16_mode_for_period({}) == "rolling"
 
     html = Path("webui/index.html").read_text(encoding="utf-8")
-    assert 'id="step16RunMode"' in html
-    assert 'value="rolling"' in html
-    assert 'value="cold"' in html
-    assert 'value="reuse"' in html
+    assert 'id="step16RunMode"' not in html
+    assert 'id="step16ModeInfo"' in html
     assert 'id="btnStep16RunMode"' in html
+    start = html.index("async function runStep17FromAttr()")
+    end = html.index("function updateAttrStatus()", start)
+    action = html[start:end]
+    assert 'step: 17' in action and 'step: 16' not in action
+    assert '__attrDirty' in action and 'status !== "confirmed"' in action
 
 
-
-def test_innovation_review_requires_a_strict_majority_of_known_bands():
-    assert innovative_after_band_review(True, ["A", "B", "C"], ["A", "B", "C", "D"]) is False
-    assert innovative_after_band_review(True, ["A", "B", "unknown"], ["A", "B", "C", "D"]) is True
-    assert innovative_after_band_review(True, [], []) is True
-    assert innovative_after_band_review(False, ["A"], ["A"]) is False
-
-
+def test_cross_category_multi_value_guidance_is_in_extraction_and_annotation_prompts():
+    from tools.attr_stability.feature_groups import MULTI_VALUE_GUIDANCE
+    from tools.attr_stability.v2_pipeline import EXTRACT_STATIC_PREFIX, HINT_POLISH_PROMPT
+    from steps.step17_attr_annotation import compact_annotation_prompt
+    assert "顿号" in MULTI_VALUE_GUIDANCE and "复合材质" in MULTI_VALUE_GUIDANCE
+    assert MULTI_VALUE_GUIDANCE in EXTRACT_STATIC_PREFIX
+    assert MULTI_VALUE_GUIDANCE in HINT_POLISH_PROMPT
+    assert MULTI_VALUE_GUIDANCE in compact_annotation_prompt("自定义模板", "", "")
+    builtin = ("# 步骤17通用属性标注核心规则\\n## 4. 输出格式（**逐字符遵守，不得增删键**）\\n"
+               "省略\\n## 5. 强制自检（提交前逐条走）\\n" + MULTI_VALUE_GUIDANCE)
+    assert MULTI_VALUE_GUIDANCE in compact_annotation_prompt(builtin, "", "")

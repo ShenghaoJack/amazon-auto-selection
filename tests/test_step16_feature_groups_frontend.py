@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 
-def test_group_render_edit_and_delete_cancel():
+def test_step16_flat_attributes_edit_and_delete_independently():
     node = shutil.which('node')
     if not node:
         pytest.skip('Node.js unavailable')

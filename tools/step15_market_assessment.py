@@ -16,9 +16,9 @@ from core.step15_display import format_text
 
 # section, display name, formula, default threshold, threshold expression, reserved legacy slot
 SPECS = [
- ("市场需求", "核心词搜索量", "从步骤8生效核心词中筛选搜索量>阈值且CPC<阈值的词，逐词列出搜索量。", 30000, "> {limit:g} 次/月", ""),
- ("市场需求", "核心词数量", "满足搜索量及CPC条件的生效核心词个数。", 2, "> {limit:g} 个", ""),
- ("市场需求", "CPC竞价", "已筛选核心词的最高CPC；筛选条件本身含CPC阈值。", 3, "< {limit:g} 美元", ""),
+ ("市场需求", "核心词搜索量", "从步骤8生效核心词中筛选站内月搜索量>阈值的全部大词，逐词列出搜索量。", 30000, "> {limit:g} 次/月", ""),
+ ("市场需求", "核心词数量", "步骤8生效核心词中站内月搜索量>阈值的大词个数。", 2, "> {limit:g} 个", ""),
+ ("市场需求", "CPC竞价", "所有搜索量达标大词的各自CPC及算术平均值，按均值与阈值对比判定。", 3, "均值 < {limit:g} 美元", ""),
  ("市场需求", "平均客单价", "步骤14样本变体价格算术平均，不是订单客单价。", 35, "> {limit:g} 美元", ""),
  ("市场需求", "月需求量估算", "步骤14样本变体月销量合计 ÷ 样本变体数。", 500, "≥ {limit:g} 件/变体/月", ""),
  ("市场需求", "类目GMV估算", "步骤14样本变体月销额之和，并非全市场GMV。", 100000, "≥ {limit:g} 美元/月", ""),
@@ -179,7 +179,7 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
     cpc_col = _col(kw, ["CPC"])
     volume_limit = settings[key("市场需求", "核心词搜索量")]["limit"]
     cpc_limit = settings[key("市场需求", "CPC竞价")]["limit"]
-    active, candidates, incomplete, seen = [], [], [], set()
+    active, candidates, missing_vol, seen = [], [], [], set()
     if kw_name is not None:
         for _, row in kw.iterrows():
             word = str(row[kw_name] or "").strip()
@@ -190,9 +190,9 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
             volume = _num(row[vol_col]) if vol_col is not None else _num(rec.get("monthly_search_volume"))
             cpc = _num(row[cpc_col]) if cpc_col is not None else _num(rec.get("cpc"))
             active.append((word, volume, cpc, rec))
-            if volume is None or cpc is None:
-                incomplete.append(word)
-            elif volume > volume_limit and cpc < cpc_limit:
+            if volume is None:
+                missing_vol.append(word)
+            elif volume > volume_limit:
                 candidates.append((word, volume, cpc, rec))
     trend_source = candidates if candidates else active
     words = [x[0] for x in trend_source]
@@ -271,48 +271,53 @@ def assess(split_df, keywords, root, cat, currency, site, settings, trend_month=
         limit = rule.get("limit")
         value, status, evidence = "", "数据不足", formula
         ok = None
-        if name in ("核心词搜索量", "核心词数量", "CPC竞价"):
-            evidence += "；候选范围为步骤8生效核心词；仅搜索量严格大于阈值且CPC严格低于阈值才计入。"
-            if incomplete:
-                evidence += "缺少搜索量或CPC、已排除：" + "、".join(incomplete)
-            evidence += f"；可评估 {len(seen) - len(incomplete)}/{len(seen)} 个核心词。"
+        if name in ("核心词搜索量", "核心词数量"):
+            evidence += "；候选范围为步骤8生效核心词；仅站内月搜索量严格大于阈值的大词计入。"
+            if missing_vol:
+                evidence += "缺少搜索量、已排除：" + "、".join(missing_vol)
+            vol_evaluable = len(seen) - len(missing_vol)
+            evidence += f"；可评估 {vol_evaluable}/{len(seen)} 个核心词。"
             if candidates:
                 if name == "核心词搜索量":
                     value = "；".join(f"{w}: {v:g}" for w, v, _, _ in candidates)
                     ok = True
-                elif name == "核心词数量":
+                else:
                     value = len(candidates)
                     ok = len(candidates) > limit
-                else:
-                    value = "；".join(f"{w}: ${c:g}" for w, _, c, _ in candidates) + f"；最高 ${max(x[2] for x in candidates):g}"
-                    evidence += " 已按CPC阈值预筛选，该项达标不代表未入选词CPC达标。"
-                    ok = True
             elif active:
                 if name == "核心词搜索量":
                     with_vol = [(w, v) for w, v, _, _ in active if v is not None]
                     if with_vol:
                         value = "；".join(f"{w}: {v:g}" for w, v in with_vol)
-                        ok = any(v > volume_limit for _, v in with_vol)
-                        evidence += "；无同时满足搜索量与CPC阈值的词，已展示步骤8生效核心词实际搜索量并按搜索量阈值判定。"
-                    elif kw_name is not None and len(seen) > len(incomplete):
-                        value = "无符合筛选条件的核心词"
                         ok = False
-                elif name == "核心词数量":
-                    if kw_name is not None and len(seen) > len(incomplete):
-                        value = 0
+                        evidence += "；无搜索量达标的大词，已展示步骤8生效核心词实际搜索量。"
+                    elif kw_name is not None and vol_evaluable > 0:
+                        value = "无符合筛选条件的核心词"
                         ok = False
                 else:
-                    with_cpc = [(w, c) for w, _, c, _ in active if c is not None]
-                    if with_cpc:
-                        value = "；".join(f"{w}: ${c:g}" for w, c in with_cpc) + f"；最高 ${max(c for _, c in with_cpc):g}"
-                        ok = max(c for _, c in with_cpc) < cpc_limit
-                        evidence += "；无同时满足搜索量与CPC阈值的词，已按步骤8生效核心词实际CPC判定。"
-                    elif kw_name is not None and len(seen) > len(incomplete):
-                        value = "无符合筛选条件的核心词"
-                        ok = None
-            elif kw_name is not None and len(seen) > len(incomplete):
+                    if kw_name is not None and vol_evaluable > 0:
+                        value = 0
+                        ok = False
+            elif kw_name is not None and vol_evaluable > 0:
                 value = 0 if name == "核心词数量" else "无符合筛选条件的核心词"
-                ok = False if name != "CPC竞价" else None
+                ok = False
+        elif name == "CPC竞价":
+            cpc_source = candidates if candidates else active
+            scope_label = "搜索量达标大词" if candidates else "步骤8生效核心词"
+            with_cpc = [(w, c) for w, _, c, _ in cpc_source if c is not None]
+            miss_cpc = [w for w, _, c, _ in cpc_source if c is None]
+            evidence += f"；统计范围为{scope_label}（共 {len(cpc_source)} 个，有效CPC {len(with_cpc)}/{len(cpc_source)} 个）。"
+            if miss_cpc:
+                evidence += "缺少CPC、已排除：" + "、".join(miss_cpc) + "。"
+            if with_cpc:
+                avg_cpc = round(sum(c for _, c in with_cpc) / len(with_cpc), 2)
+                value = "；".join(f"{w}: ${c:g}" for w, c in with_cpc) + f"；均值 ${avg_cpc:g}"
+                ok = avg_cpc < cpc_limit
+                if not candidates:
+                    evidence += "无搜索量达标大词，已回退按步骤8生效核心词CPC均值判定。"
+            elif kw_name is not None and len(seen) > 0:
+                value = "无有效CPC数据"
+                ok = None
             if currency != "USD":
                 ok = None
                 evidence += "；CPC为站点币种，未换算美元，无法应用美元阈值。"

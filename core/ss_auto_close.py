@@ -221,4 +221,4 @@ def request_close(cdp_url, log=None):
             _write(_directory(resource) / 'pending.json', {'requested': True})
             _try_pending(resource, log)
     except Exception as exc:
-        if log: log('步骤13后未关闭窗口：无法安全登记或核验 (%s)' % type(exc).__name__)
+        if log: log('卖家精灵窗口未关闭：无法安全登记或核验 (%s)' % type(exc).__name__)

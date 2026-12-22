@@ -60,11 +60,13 @@ QUANTITY_UNITS: dict[str, dict[str, float]] = {
     "length": {
         "cm": 1.0, "厘米": 1.0, "公分": 1.0,
         "mm": 0.1, "毫米": 0.1,
+        "μm": 0.0001, "µm": 0.0001, "um": 0.0001, "micron": 0.0001, "microns": 0.0001, "微米": 0.0001,
+        "mil": 0.00254, "mils": 0.00254, "密耳": 0.00254,
         "m": 100.0, "米": 100.0,
         "km": 100000.0, "千米": 100000.0, "公里": 100000.0,
         "inch": 2.54, "inches": 2.54, "in": 2.54, "英寸": 2.54, '"': 2.54,
         "ft": 30.48, "feet": 30.48, "foot": 30.48, "英尺": 30.48, "'": 30.48,
-        "yd": 91.44, "码": 91.44,
+        "yd": 91.44, "yard": 91.44, "yards": 91.44, "码": 91.44,
     },
     # 面积（基准 m²）。平方、立方与长度是独立物理量，不能互换。
     "area": {
@@ -94,6 +96,8 @@ QUANTITY_UNITS: dict[str, dict[str, float]] = {
         "qt": 946.353, "quart": 946.353, "quarts": 946.353,
         "pt": 473.176, "pint": 473.176, "pints": 473.176,
         "cup": 236.588, "cups": 236.588, "杯": 236.588,
+        "tsp": 4.92892, "teaspoon": 4.92892, "teaspoons": 4.92892, "茶匙": 4.92892,
+        "tbsp": 14.7868, "tablespoon": 14.7868, "tablespoons": 14.7868, "汤匙": 14.7868,
         "fl oz": 29.5735, "floz": 29.5735, "fl. oz": 29.5735, "fl.oz": 29.5735,
         "fluid ounce": 29.5735, "fluid ounces": 29.5735, "液量盎司": 29.5735,
     },
@@ -109,8 +113,10 @@ QUANTITY_UNITS: dict[str, dict[str, float]] = {
     # 功率（基准 W）
     "power": {
         "w": 1.0, "瓦": 1.0, "瓦特": 1.0, "watt": 1.0, "watts": 1.0,
+        "mw": 0.001, "毫瓦": 0.001,
         "kw": 1000.0, "千瓦": 1000.0,
         "hp": 745.7, "马力": 745.7,
+        "btu/h": 0.29307107, "btu/hr": 0.29307107,
     },
     # 电量（基准 mAh）
     "charge": {
@@ -134,40 +140,131 @@ QUANTITY_UNITS: dict[str, dict[str, float]] = {
         "rpm": 1.0, "r/min": 1.0, "转/分": 1.0, "转每分钟": 1.0,
         "rps": 60.0, "转/秒": 60.0,
     },
-    # 风量（基准 m³/h）—— 旧表**完全没有**这一类
+    # 体积流量 / 风量 / 除湿量（基准 m³/h；风量与液体流量同量纲）
     "airflow": {
         "cfm": 1.69901, "立方英尺/分": 1.69901,
         "m3/h": 1.0, "m³/h": 1.0, "立方米/小时": 1.0, "cmh": 1.0,
         "m3/min": 60.0, "m³/min": 60.0,
+        "m3/s": 3600.0, "m³/s": 3600.0,
         "l/s": 3.6, "升/秒": 3.6,
+        "l/min": 0.06, "lpm": 0.06, "升/分": 0.06, "升/分钟": 0.06,
+        "l/h": 0.001, "lph": 0.001, "升/小时": 0.001,
+        "ml/min": 0.00006, "毫升/分": 0.00006,
+        "ml/h": 0.000001, "毫升/小时": 0.000001,
+        "l/day": 0.001 / 24.0, "l/d": 0.001 / 24.0, "升/天": 0.001 / 24.0,
+        "pints/day": 0.473176 / 24000.0, "pint/day": 0.473176 / 24000.0,
+        "pt/day": 0.473176 / 24000.0, "品脱/天": 0.473176 / 24000.0,
+        "gph": 0.00378541, "gal/h": 0.00378541,
+        "gpm": 0.2271246, "gal/min": 0.2271246,
     },
     # 噪音（基准 dB；不可跨类换算）
     "noise": {"db": 1.0, "分贝": 1.0, "dba": 1.0},
     # 时间（基准 s）
     "time": {
+        "ms": 0.001, "毫秒": 0.001,
         "s": 1.0, "秒": 1.0, "sec": 1.0, "secs": 1.0,
         "min": 60.0, "mins": 60.0, "分钟": 60.0,
-        "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "小时": 3600.0,
+        "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0, "小时": 3600.0,
+        "day": 86400.0, "days": 86400.0, "天": 86400.0,
+        "week": 604800.0, "weeks": 604800.0, "周": 604800.0,
+        "month": 2592000.0, "months": 2592000.0, "月": 2592000.0, "个月": 2592000.0,
+        "year": 31536000.0, "years": 31536000.0, "年": 31536000.0,
     },
     # 压力（基准 kPa）
     "pressure": {
         "kpa": 1.0, "千帕": 1.0,
         "pa": 0.001, "帕": 0.001,
+        "mpa": 1000.0, "兆帕": 1000.0,
         "psi": 6.894757,
         "bar": 100.0, "mbar": 0.1,
+        "mmhg": 0.133322, "atm": 101.325,
     },
     # 频率（基准 Hz）
-    "frequency": {"hz": 1.0, "赫兹": 1.0, "khz": 1000.0, "千赫": 1000.0},
+    "frequency": {
+        "hz": 1.0, "赫兹": 1.0,
+        "khz": 1000.0, "千赫": 1000.0,
+        "mhz": 1000000.0, "兆赫": 1000000.0,
+        "ghz": 1000000000.0,
+    },
     # 电压（基准 V）
     "voltage": {"v": 1.0, "伏": 1.0, "伏特": 1.0, "mv": 0.001},
     # 电流（基准 A）
     "current": {"a": 1.0, "安": 1.0, "安培": 1.0, "ma": 0.001},
+    # 温度（基准 °C；°F↔°C 在 convert() 走仿射换算，不使用纯乘法系数）
+    "temperature": {
+        "°c": 1.0, "℃": 1.0, "摄氏度": 1.0,
+        "°f": 1.0, "℉": 1.0, "华氏度": 1.0,
+    },
+    # 角度（基准 °）
+    "angle": {
+        "°": 1.0, "deg": 1.0, "degree": 1.0, "degrees": 1.0, "度": 1.0,
+    },
+    # 能量 / 热量（基准 Wh）
+    "energy": {
+        "wh": 1.0, "瓦时": 1.0,
+        "kwh": 1000.0, "千瓦时": 1000.0,
+        "j": 1.0 / 3600.0, "焦耳": 1.0 / 3600.0,
+        "kj": 1.0 / 3.6, "千焦": 1.0 / 3.6,
+        "btu": 0.29307107,
+        "kcal": 1.162222, "千卡": 1.162222, "大卡": 1.162222,
+    },
+    # 扭矩（基准 N·m）
+    "torque": {
+        "n·m": 1.0, "n.m": 1.0, "nm": 1.0, "牛米": 1.0,
+        "ft-lbs": 1.355818, "ft-lb": 1.355818, "ft·lb": 1.355818, "ft·lbs": 1.355818,
+        "in-lbs": 0.1129848, "in-lb": 0.1129848, "in·lb": 0.1129848, "in·lbs": 0.1129848,
+        "kgf·cm": 0.0980665, "kg·cm": 0.0980665,
+    },
+    # 力 / 推拉力（基准 N）
+    "force": {
+        "n": 1.0, "牛": 1.0, "牛顿": 1.0,
+        "kn": 1000.0, "千牛": 1000.0,
+        "lbf": 4.448222,
+        "kgf": 9.80665,
+    },
+    # 光通量（基准 lm）
+    "luminous_flux": {
+        "lm": 1.0, "lumen": 1.0, "lumens": 1.0, "流明": 1.0,
+        "ansi lm": 1.0, "ansi lumens": 1.0, "ansi流明": 1.0,
+    },
+    # 照度（基准 lux）
+    "illuminance": {
+        "lux": 1.0, "lx": 1.0, "勒克斯": 1.0,
+    },
+    # 面密度 / 织物纸张克重（基准 gsm）
+    "areal_density": {
+        "gsm": 1.0, "g/m²": 1.0, "g/m2": 1.0, "克/平方米": 1.0,
+        "oz/yd²": 33.905747, "oz/yd2": 33.905747,
+    },
+    # 存储容量（基准 GB）
+    "storage": {
+        "kb": 1.0 / (1024.0 * 1024.0),
+        "mb": 1.0 / 1024.0,
+        "gb": 1.0,
+        "tb": 1024.0,
+    },
+    # 传输速率（基准 Mbps）
+    "data_rate": {
+        "kbps": 0.001,
+        "mbps": 1.0,
+        "gbps": 1000.0,
+        "kb/s": 0.008,
+        "mb/s": 8.0,
+        "gb/s": 8000.0,
+    },
+    # 像素（基准 MP）
+    "pixel": {
+        "mp": 1.0, "megapixel": 1.0, "megapixels": 1.0,
+        "万像素": 0.01,
+    },
     # 计数（基准 件）—— **量词**也是单位。实测 `配件数量` 的值是 `4个`/`5个`/`3件`，
     # 不认量词就会被判成"非数值"（Dog Dryer 报 101 格，占该类目非数值的 64%）。
     # 注意：**不含 `档`** —— `3档` 是枚举（风速档位），不是计数。
     "count": {
         "件": 1.0, "个": 1.0, "只": 1.0, "枚": 1.0, "条": 1.0, "片": 1.0,
         "支": 1.0, "组": 1.0, "台": 1.0, "套": 1.0, "包": 1.0, "盒": 1.0,
+        "颗": 1.0, "粒": 1.0, "根": 1.0, "张": 1.0, "双": 1.0, "对": 1.0,
+        "袋": 1.0, "瓶": 1.0, "罐": 1.0, "卷": 1.0, "节": 1.0,
         "pcs": 1.0, "pc": 1.0, "piece": 1.0, "pieces": 1.0, "pack": 1.0,
         "packs": 1.0, "set": 1.0, "sets": 1.0, "count": 1.0, "ct": 1.0,
     },
@@ -178,6 +275,9 @@ QUANTITY_BASE: dict[str, str] = {
     "speed": "m/s", "airflow": "m3/h", "noise": "dB", "time": "s",
     "pressure": "kPa", "frequency": "Hz", "voltage": "V", "current": "A",
     "rotational": "rpm", "count": "件",
+    "temperature": "°C", "angle": "°", "energy": "Wh", "torque": "N·m", "force": "N",
+    "luminous_flux": "lm", "illuminance": "lux", "areal_density": "gsm",
+    "storage": "GB", "data_rate": "Mbps", "pixel": "MP",
 }
 
 # 歧义单位：不带上下文无法判定物理量（不猜）
@@ -326,14 +426,30 @@ def _parse_measure_normalized(s: str, prefer: str | None):
     return None
 
 
+_CELSIUS_UNITS = frozenset({"°c", "℃", "摄氏度"})
+_FAHRENHEIT_UNITS = frozenset({"°f", "℉", "华氏度"})
+
+
 def convert(value: float, from_unit: str, to_unit: str) -> float | None:
     """同物理量内换算；跨物理量或不认识的单位 → None（**绝不猜**）。"""
     fq = quantity_of_unit(from_unit)
     tq = quantity_of_unit(to_unit)
     if not fq or not tq or fq != tq or fq == "ambiguous":
         return None
-    fu = QUANTITY_UNITS[fq].get(str(from_unit).strip().lower())
-    tu = QUANTITY_UNITS[tq].get(str(to_unit).strip().lower())
+    f_low = str(from_unit).strip().lower()
+    t_low = str(to_unit).strip().lower()
+    if fq == "temperature":
+        if f_low in _CELSIUS_UNITS and t_low in _CELSIUS_UNITS:
+            return float(value)
+        if f_low in _FAHRENHEIT_UNITS and t_low in _FAHRENHEIT_UNITS:
+            return float(value)
+        if f_low in _FAHRENHEIT_UNITS and t_low in _CELSIUS_UNITS:
+            return (float(value) - 32.0) * 5.0 / 9.0
+        if f_low in _CELSIUS_UNITS and t_low in _FAHRENHEIT_UNITS:
+            return float(value) * 9.0 / 5.0 + 32.0
+        return None
+    fu = QUANTITY_UNITS[fq].get(f_low)
+    tu = QUANTITY_UNITS[tq].get(t_low)
     if fu is None or tu is None:
         return None
     return value * fu / tu

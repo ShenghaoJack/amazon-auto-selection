@@ -122,9 +122,7 @@ class Step07Screen(BaseStep):
 
         thresholds = self._thresholds(ctx)
         requirement = str(
-            ctx.config.get(
-                "SCREEN_REQUIREMENT", "月搜索量>=3万, 站内同比>=-20%, Google同比>=-20%, CPC<3"
-            )
+            ctx.config.get("SCREEN_REQUIREMENT", "月搜索量>=3万")
         )
         script_source, script_kind = self._generate_script(ctx, cat, requirement, thresholds)
         atomic_write_text(script_path, script_source + _BOILERPLATE)
@@ -188,15 +186,15 @@ class Step07Screen(BaseStep):
         prompt = f"""你是亚马逊关键词筛选脚本生成助手。
 
 类目: {display_cat(cat)}
-筛选标准: {requirement}
+筛选标准: 站内月搜索量 >= {thresholds['volume']:g}（仅按站内月搜索量判定，不对站内同比/Google同比/CPC做拦截）
 
 请生成一个可直接执行的 Python 函数 screen(row) -> (verdict, reason):
 - row 是关键词数据字典, 字段: keyword, monthly_search_volume, mom_yoy, google_yoy,
   purchase_volume, purchase_rate, mom_change, growth_3m, cpc, cpc_min, cpc_max,
   weekly_search_volume, search_rank, google_monthly_index, status
-- 判定规则: monthly_search_volume/mom_yoy/google_yoy/cpc 任一缺失或 None -> 数据不足;
-  monthly_search_volume < {thresholds['volume']:g} 或 mom_yoy < {thresholds['mom_min']:g}
-  或 google_yoy < {thresholds['google_min']:g} 或 cpc >= {thresholds['cpc_max']:g} -> 不达标;
+- 判定规则（仅按站内月搜索量判定，不对站内同比/Google同比/CPC做拦截）：
+  monthly_search_volume 缺失或 None -> 数据不足;
+  monthly_search_volume < {thresholds['volume']:g} -> 不达标;
   否则 -> 达标
 - verdict 只允许取值 "达标"/"不达标"/"数据不足", reason 为简短中文原因
 - 函数体内禁止文件读写, 只做数值判定
@@ -284,35 +282,24 @@ class Step07Screen(BaseStep):
 
 
 def general_screen(row: dict, thresholds: dict):
-    """通用模板判定逻辑(阈值从配置读), 供回退重算与单元测试。"""
+    """通用模板判定逻辑(仅判断站内月搜索量是否达标, 不对CPC/同比做拦截)。"""
     volume = _num(row.get("monthly_search_volume"))
-    mom = _num(row.get("mom_yoy"))
-    google = _num(row.get("google_yoy"))
-    cpc = _num(row.get("cpc"))
-    if volume is None or mom is None or google is None or cpc is None:
-        return ("数据不足", "缺数据")
-    if (
-        volume < thresholds["volume"]
-        or mom < thresholds["mom_min"]
-        or google < thresholds["google_min"]
-        or cpc >= thresholds["cpc_max"]
-    ):
-        return ("不达标", "未达筛选标准")
-    return ("达标", "全部通过")
+    if volume is None:
+        return ("数据不足", "缺月搜索量")
+    if volume < thresholds["volume"]:
+        return ("不达标", "月搜索量未达标")
+    return ("达标", "搜索量达标")
 
 
 def _general_template(thresholds: dict) -> str:
-    """通用模板源码(阈值内嵌, 可直接执行)。"""
+    """通用模板源码(阈值内嵌, 可直接执行, 仅判断月搜索量是否达标)。"""
     return f'''def screen(row):
     volume = row.get("monthly_search_volume")
-    mom = row.get("mom_yoy")
-    google = row.get("google_yoy")
-    cpc = row.get("cpc")
-    if volume is None or mom is None or google is None or cpc is None:
-        return ("数据不足", "缺数据")
-    if volume < {thresholds["volume"]:g} or mom < {thresholds["mom_min"]:g} or google < {thresholds["google_min"]:g} or cpc >= {thresholds["cpc_max"]:g}:
-        return ("不达标", "未达筛选标准")
-    return ("达标", "全部通过")
+    if volume is None:
+        return ("数据不足", "缺月搜索量")
+    if volume < {thresholds["volume"]:g}:
+        return ("不达标", "月搜索量未达标")
+    return ("达标", "搜索量达标")
 '''
 
 

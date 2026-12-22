@@ -170,30 +170,36 @@ class GapPlan:
                    self.n_gaps / max(self.n_rows, 1)))
 
 
+_GAP_EMPTY = {'未明确', '未知', '待确认', '', 'None'}
+
+
+def _is_nonempty_gap_val(v: Any) -> bool:
+    if isinstance(v, list):
+        return len(v) > 0
+    return v is not None and str(v).strip() not in _GAP_EMPTY
+
+
+def _cell_has_final_value(d: Mapping[str, Any]) -> bool:
+    """判断单元格是否已有最终表决结论（优先看 mode；无 mode 键时兼容回退 values）。"""
+    if not isinstance(d, Mapping):
+        return False
+    if "mode" in d:
+        return _is_nonempty_gap_val(d.get("mode"))
+    return any(_is_nonempty_gap_val(g.get("value") if isinstance(g, Mapping) else g)
+               for g in (d.get("values") or []))
+
+
 def find_gaps(
     cells: Mapping[str, Mapping[str, Any]],
     attrs: Optional[Sequence[str]] = None,
     *,
     include_low_yield: bool = True,
 ) -> GapPlan:
-    """从（并集）结果里找出**全部运行都判未明确**的 (行, 属性)。
+    """从（并集）结果里找出**最终表决仍为未明确/留空**的 (行, 属性)。
 
-    `cells` 用 `union_cells()` 的产物；只用 `标准` 列。
-    `include_low_yield=False` 时跳过「有真值率极低」的属性（如被规则判为不可证的），
-    那类属性追问通常也补不出来 —— 但仍建议至少追问一次，
-    以便把「证据确实不存在」和「模型没抓住」区分开（前者可标记为已尽力）。
+    `cells` 用 `union_cells()` 的产物；优先依据最终表决 `mode` 判断（`不适用`
+    及已得出具体值的格不追问；单遍猜值但多数表决为 `未明确`/留空的格会进入追问）。
     """
-    # ★ 2026-10-14 修: 原来 `不适用` 也算"缺值" → 文本侧**明确判定"本属性不适用"的格**
-    #   会被再问一次图片, 而视觉答案直接**覆盖**原值。冷启动真跑实测: 637 个视觉填充格里
-    #   **55 格**属于"两遍都判不适用"却被覆盖(例: `吸力` 两遍"不适用" → 被写成 `246MPH` / `62m/s`)。
-    #   `不适用` 是**结论**(不是缺值), 与 `未明确` 语义相反, 必须排除在追问范围外。
-    EMPTY = {'未明确', '未知', '待确认', '', 'None'}
-
-    def real(v):
-        if isinstance(v, list):
-            return len(v) > 0
-        return v is not None and str(v).strip() not in EMPTY
-
     per_row: dict[Any, list[str]] = {}
     n_gaps = 0
     for key, d in cells.items():
@@ -205,8 +211,8 @@ def find_gaps(
         attr = path[len("attr."):]
         if attrs and attr not in attrs:
             continue
-        if any(real(g["value"]) for g in d["values"]):
-            continue                      # 至少一份给出了值 → 不是"全未明确"
+        if _cell_has_final_value(d):
+            continue                      # 已有最终结论(含 不适用) → 不需要追问
         per_row.setdefault(rid, []).append(attr)
         n_gaps += 1
     plan = GapPlan(n_gaps=n_gaps, n_rows=len(per_row))
@@ -500,21 +506,10 @@ def merge_candidates(
     # ---- 归一成 [(行号, 追问dict, 来源dict), …]
     flat: list[tuple[Any, Mapping[str, Any], Mapping[str, Any]]] = []
 
-    _ASK_EMPTY = {'未明确', '未知', '待确认', '', 'None'}
-
     def _already_real(rid: Any, attr: str) -> bool:
-        """该 (行, 属性) 在文本侧是否已有真值 → 有则视觉不得覆盖(含 `不适用`)。"""
+        """该 (行, 属性) 在文本侧是否已有最终表决结论 → 有则视觉不得覆盖(含 `不适用`)。"""
         d = cells.get("%s|attr.%s" % (rid, attr))
-        if not isinstance(d, Mapping):
-            return False
-        for g in (d.get("values") or []):
-            v = g.get("value") if isinstance(g, Mapping) else g
-            if isinstance(v, list):
-                if v:
-                    return True
-            elif v is not None and str(v).strip() and str(v).strip() not in _ASK_EMPTY:
-                return True
-        return False
+        return _cell_has_final_value(d)
 
     def _walk(node, cur_rid=None):
         if isinstance(node, (list, tuple)):

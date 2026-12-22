@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""回归测试: 404 终态判定、新版无头浏览器指纹启动、步骤10 直连熔断与单会话原地恢复。"""
+"""回归测试: 404 终态判定、新版无头浏览器指纹启动、步骤10 直连熔断与单会话原地恢复、以及4处边界修复。"""
 from __future__ import annotations
 
 import json
@@ -7,15 +7,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import openpyxl
 import pytest
 
 from core import browser as browser_mod
+from core import ss_lock
 from core.amazon_variation import parse_variations
 from core.config import Config
 from core.io_utils import read_jsonl
 from core.paths import Paths
+from steps._export_guard import workbook_state
 from steps.base import StepContext
+from steps.step00_bestsellers import ListQualityError, ListSnapshot, Step00Bestsellers
 from steps.step10_variants import Step10Variants
+from tools.kwgen_hybrid.engine import error_category
 
 
 def _valid_product_html(asin: str = "B0TEST1234", market: str = "amazon.com") -> str:
@@ -141,7 +146,6 @@ def test_browser_automation_new_headless_launch_and_fallback(tmp_path):
     assert kw["timezone_id"] == "Europe/London"
     assert kw["viewport"] == {"width": 1366, "height": 768}
 
-    # Test fallback to bundled Chromium when channel="chrome" fails
     fake_chromium.launch_persistent_context.reset_mock()
     fake_chromium.launch_persistent_context.side_effect = [RuntimeError("no chrome"), fake_ctx]
     with (
@@ -194,7 +198,6 @@ def test_direct_sliding_window_breaker_trips_and_skips_direct_retry(tmp_path):
 
     def fake_fetch_one(_ctx, _http, asin, attempts=1):
         direct_called.append(asin)
-        # First 1 ok, next 4 fail -> 1/5 = 20% < 40% -> trips at #5!
         if len(direct_called) == 1:
             return {"request_asin": asin, "ok": True, "status": "ok", "source": "direct_http"}
         return step._failed_record(asin, "failed", step.now())
@@ -209,16 +212,13 @@ def test_direct_sliding_window_breaker_trips_and_skips_direct_retry(tmp_path):
     ):
         recs = step._fetch_all(ctx, asins, results_path)
 
-    # Stopped direct fetch right at window=5 instead of grinding all 12 or retrying round 2
     assert len(direct_called) == 5
-    # All remaining 11 ASINs (4 failed + 7 skipped by breaker) went directly to headless fallback
     assert len(browser_called) == 1
     assert len(browser_called[0]) == 11
     assert sum(1 for r in recs if r.get("ok")) == 12
 
 
 def test_direct_breaker_ignores_terminal_404_and_respects_fallback_off(tmp_path):
-    # Terminal 404s should NOT trip the breaker
     ctx = _make_ctx(tmp_path, {"DIRECT_BREAKER_WINDOW": 3, "DIRECT_BREAKER_MIN_RATE": 0.5})
     step = Step10Variants()
     asins = [f"B0DEAD{i:04d}" for i in range(6)]
@@ -234,7 +234,6 @@ def test_direct_breaker_ignores_terminal_404_and_respects_fallback_off(tmp_path)
     assert len(calls) == 6
     assert step._last_round_tripped is False
 
-    # FALLBACK=off disables the breaker even when all fail
     ctx_off = _make_ctx(tmp_path, {
         "FALLBACK": "off",
         "DIRECT_BREAKER_WINDOW": 3,
@@ -263,18 +262,14 @@ def test_browser_fallback_inplace_recovery_and_incremental_flush(tmp_path):
     step = Step10Variants()
     results_path = str(tmp_path / "br.jsonl")
     asins = ["B0CAP00001", "B0SIG00002", "B0PNF00003"]
-    # Seed old failed rows as _fetch_all would
     Path(results_path).write_text(
         "".join(json.dumps(step._failed_record(a, "failed", step.now())) + "\n" for a in asins),
         encoding="utf-8",
     )
 
     responses = {
-        # 1st try captcha, 2nd try ok
         "B0CAP00001": [_captcha_html(), _valid_product_html("B0CAP00001")],
-        # 3x signin (triggers checkpoint wait), 4th try ok
         "B0SIG00002": [_signin_html(), _signin_html(), _signin_html(), _valid_product_html("B0SIG00002")],
-        # 404 Page Not Found -> immediate terminal skipped_page_not_found (no retry!)
         "B0PNF00003": [_page_not_found_html()],
     }
     hit_counts = {a: 0 for a in asins}
@@ -362,7 +357,81 @@ def test_browser_fallback_stops_early_after_five_unrecovered_signins(tmp_path):
         recs = step._browser_fallback(ctx, asins)
 
     assert len(recs) == 8
-    # Only the first 5 ASINs were actually navigated; the remaining 3 were circuit-broken
     assert len(set(visited)) == 5
     assert all(not r["ok"] and r.get("blocked_kind") == "signin" for r in recs)
 
+
+# ---- 4. Codex 4 处边界修复回归测试 ----
+
+def test_step00_scrape_list_retries_transient_quality_error(tmp_path):
+    step0 = Step00Bestsellers()
+    calls = []
+
+    def fake_read(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ListQualityError("transient incomplete render")
+        snap = ListSnapshot(
+            "<html></html>", 50, True, set(range(1, 51)),
+            [f"B0{i:08d}" for i in range(50)], "", True, "", 5,
+        )
+        return snap, snap.asins
+
+    ctx = _make_ctx(tmp_path, {"DRY_RUN": True})
+    browser = MagicMock()
+    page = MagicMock()
+    page.title.return_value = "Amazon Best Sellers"
+    page.content.return_value = "<html><title>Amazon Best Sellers</title></html>"
+    browser.new_page.return_value = page
+
+    with patch.object(step0, "_read_list_page", side_effect=fake_read):
+        res = step0._scrape_list(ctx, browser, "https://www.amazon.com/gp/bestsellers/pet-supplies/123", attempts=3)
+
+    assert len(calls) == 2
+    assert len(res) == 50
+
+
+def test_step00_rank_gap_and_placeholder_tolerance():
+    snap_gap = ListSnapshot("", 49, True, set(range(1, 51)) - {27}, [f"B0{i:08d}" for i in range(49)], "", True, "", 5)
+    assert snap_gap.issues(1, False) == ["名次缺失或与页码不符"]
+    assert snap_gap.issues(1, False, max_rank_gap=1) == []
+
+    snap_placeholder = ListSnapshot("", 50, True, set(range(1, 51)), [f"B0{i:08d}" for i in range(49)], "", True, "", 5)
+    assert snap_placeholder.issues(1, False) == ["名次缺少对应 ASIN"]
+    assert snap_placeholder.issues(1, False, max_missing_asin=1) == []
+
+
+def test_pick_port_acquires_lock_even_without_username(tmp_path, monkeypatch):
+    reg = tmp_path / "ports.json"
+    monkeypatch.setattr(ss_lock, "_ports_file", lambda: reg)
+    monkeypatch.setattr(ss_lock, "port_in_use", lambda p: False)
+    acquired_paths = []
+    real_acquire = ss_lock._acquire_path
+
+    def spy_acquire(path, *a, **k):
+        acquired_paths.append(Path(path))
+        return real_acquire(path, *a, **k)
+
+    monkeypatch.setattr(ss_lock, "_acquire_path", spy_acquire)
+    port = ss_lock.pick_port("")
+    assert ss_lock.CDP_PORT_MIN <= port <= ss_lock.CDP_PORT_MAX
+    assert acquired_paths == [reg.with_suffix(".lock")]
+
+
+def test_error_category_word_boundary_status_codes():
+    assert error_category(TimeoutError("connect timed out on port 4291")) == "timeout"
+    assert error_category(TimeoutError("request id=40123 timed out")) == "timeout"
+    assert error_category(RuntimeError("HTTP 429 Too Many Requests")) == "rate_limit"
+    assert error_category(RuntimeError("status 401 unauthorized")) == "authentication"
+    assert error_category(RuntimeError("403 forbidden")) == "authentication"
+
+
+def test_workbook_state_ignores_placeholder_in_extra_parent_column(tmp_path):
+    p = tmp_path / "parent_placeholder.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["父ASIN", "parent_asin"])
+    ws.append(["B000000001", "-"])
+    wb.save(p)
+    assert workbook_state(p, expected_asins=["B000000001"]) == "nonempty"
+    assert workbook_state(p, expected_asins=["B000000002"]) == "mismatch"

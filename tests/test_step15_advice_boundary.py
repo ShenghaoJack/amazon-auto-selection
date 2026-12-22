@@ -130,17 +130,24 @@ def test_four_dimension_boundaries_cover_all_tiers_and_vc50_redline():
     assert deh["判定边界参考"]["参考档位"] == "暂不建议进入"
     assert any("51.3%" in s for s in deh["突出不达标项"])
 
-    # 中间态（B中度 + C中度 + 有新品窗口）-> 低风险条件进入
+    # 中间态（B中度 + C中度 + 有新品窗口）-> 中风险条件进入
     mid = _summarize_assessment(_conditional_middle_rows())
     assert mid["四维度评估"]["B_垄断与自营控盘"]["评级"] == "中度"
     assert mid["四维度评估"]["C_评价与冷启动壁垒"]["评级"] == "中度"
-    assert mid["判定边界参考"]["参考档位"] == "低风险条件进入"
+    assert mid["判定边界参考"]["参考档位"] == "中风险条件进入"
 
-    # 单维重度（VC 55%）但评价无压力 + 有新品窗口 -> 高风险条件进入
+    # 单维重度非极端（VC 55%）但评价无压力 + 有新品窗口 -> 下调为中风险条件进入
     single = _summarize_assessment(_single_heavy_with_window_rows())
     assert single["四维度评估"]["B_垄断与自营控盘"]["评级"] == "重度"
     assert single["四维度评估"]["C_评价与冷启动壁垒"]["评级"] == "无明显压力"
-    assert single["判定边界参考"]["参考档位"] == "高风险条件进入"
+    assert single["判定边界参考"]["参考档位"] == "中风险条件进入"
+
+    # 单维重度非极端 + 弱窗口 -> 仍留高风险条件进入
+    single_weak = _single_heavy_with_window_rows()
+    for r in single_weak:
+        if r["指标"] == "新卖家占比":
+            r["实际值"] = "35 个卖家；新品销额占比 10.2%"
+    assert _summarize_assessment(single_weak)["判定边界参考"]["参考档位"] == "高风险条件进入"
 
     # 健康类目（含本土卖家 36.5% 辅助提醒 + 卖家集中度 62% 轻度超标）-> 可进入
     ok = _summarize_assessment(_healthy_rows())
@@ -174,13 +181,20 @@ def test_four_dimension_boundaries_cover_all_tiers_and_vc50_redline():
     assert hd["判定边界参考"]["参考档位"] == "暂不建议进入"
     assert any("评论壁垒极端高企(27026条≥20000)" in s for s in hd["突出不达标项"])
 
-    # 维度 B 极端控盘（VC 72%）结合维度 C：叠加 C 中度(7200) -> 暂不建议进入；若 C 无压力且有窗口 -> 高风险条件进入
+    # 维度 B 极端控盘（VC 72%）结合维度 C：叠加 C 中度(7200)但 D 有新品窗口 -> 放宽为高风险条件进入；
+    # 若 D 为弱窗口 -> 仍为暂不建议进入；若 C 无压力且有窗口 -> 高风险条件进入
     ext_b_mid_c = _conditional_middle_rows()
     for r in ext_b_mid_c:
         if r["指标"] == "VC卖家占比":
             r["实际值"] = 72.0
     res_bm = _summarize_assessment(ext_b_mid_c)
-    assert res_bm["判定边界参考"]["参考档位"] == "暂不建议进入"
+    assert res_bm["判定边界参考"]["参考档位"] == "高风险条件进入"
+
+    ext_b_weak = [dict(r) for r in ext_b_mid_c]
+    for r in ext_b_weak:
+        if r["指标"] == "新卖家占比":
+            r["实际值"] = "30 个卖家；新品销额占比 11.0%"
+    assert _summarize_assessment(ext_b_weak)["判定边界参考"]["参考档位"] == "暂不建议进入"
 
     ext_b_no_c = _single_heavy_with_window_rows()
     for r in ext_b_no_c:
@@ -249,16 +263,22 @@ def test_pdf_renders_four_dimension_breakdown_table():
     assert "D. 新品窗口与本土身份" in html
     assert "<td>极端</td>" in html
     assert "规则判定参考：暂不建议进入" in html
+    assert "附录｜类目进入六档判定标准" in html
+    assert "中风险条件进入" in html
+    assert "暂不建议进入（当前）" in html
+    assert len(four_dim["六档判定标准"]) == 6
 
     from pathlib import Path
     webui_html = Path("webui/index.html").read_text(encoding="utf-8")
     assert 'data["四维度拆解"]' in webui_html
     assert "四维度判定拆解" in webui_html
     assert "规则判定参考：" in webui_html
+    assert 'fd["六档判定标准"]' in webui_html
+    assert "附录｜类目进入六档判定标准" in webui_html
 
 
 def test_operating_constraints_graded_separately_from_core_demand():
-    # 核心需求 6/6 全健康 + 竞争可控，仅 3 项经营约束（CPC/客单/季节）全不达标 -> A1健康 + A2高约束 -> 高风险条件进入（不误判为需求不成立）
+    # 核心需求 6/6 全健康 + 竞争可控 + 有新品窗口，仅 3 项经营约束（CPC/客单/季节）全不达标 -> A1健康 + A2高约束 -> 下调为中风险条件进入
     op3 = _healthy_rows()
     for r in op3:
         if r["指标"] in ("CPC竞价", "平均客单价", "季节波动系数"):
@@ -266,9 +286,9 @@ def test_operating_constraints_graded_separately_from_core_demand():
     res3 = _summarize_assessment(op3)
     assert res3["四维度评估"]["A_需求底盘"]["评级"] == "健康"
     assert res3["四维度评估"]["A2_经营约束"]["评级"] == "高约束"
-    assert res3["判定边界参考"]["参考档位"] == "高风险条件进入"
+    assert res3["判定边界参考"]["参考档位"] == "中风险条件进入"
 
-    # 仅 2 项经营约束不达标 + 核心需求健康 + 竞争可控 -> A2中度约束 -> 低风险条件进入
+    # 仅 2 项经营约束不达标 + 核心需求健康 + 竞争可控 -> A2中度约束 -> 中风险条件进入
     op2 = _healthy_rows()
     for r in op2:
         if r["指标"] in ("CPC竞价", "平均客单价"):
@@ -276,13 +296,59 @@ def test_operating_constraints_graded_separately_from_core_demand():
     res2 = _summarize_assessment(op2)
     assert res2["四维度评估"]["A_需求底盘"]["评级"] == "健康"
     assert res2["四维度评估"]["A2_经营约束"]["评级"] == "中度约束"
-    assert res2["判定边界参考"]["参考档位"] == "低风险条件进入"
+    assert res2["判定边界参考"]["参考档位"] == "中风险条件进入"
 
-    # 3 项经营约束全不达标 + 叠加竞争中度 -> 暂不建议进入
+    # 3 项经营约束全不达标 + 叠加竞争中度（且有新品窗口） -> 放宽为高风险条件进入
     op3_mid = _conditional_middle_rows()
     for r in op3_mid:
         if r["指标"] in ("CPC竞价", "平均客单价", "季节波动系数"):
             r["判定"] = "不达标"
     res3_mid = _summarize_assessment(op3_mid)
     assert res3_mid["四维度评估"]["A2_经营约束"]["评级"] == "高约束"
-    assert res3_mid["判定边界参考"]["参考档位"] == "暂不建议进入"
+    assert res3_mid["判定边界参考"]["参考档位"] == "高风险条件进入"
+
+
+def test_isolated_review_barrier_2x_to_4x_downgraded_to_medium_when_big_and_old_pass():
+    """切菜板场景：垄断无压力 + 大卖/老品均达标 + 新品窗口26.3%，仅孤立评论壁垒14769(2x~4x)应判中度→低风险条件进入。"""
+    cb = _healthy_rows()
+    for r in cb:
+        if r["指标"] == "月需求量估算":
+            r["实际值"], r["判定"] = 313.0, "不达标"
+        elif r["指标"] == "卖家集中度":
+            r["实际值"], r["判定"] = 28.4, "达标"
+        elif r["指标"] == "大卖占比":
+            r["实际值"], r["判定"] = 46.2, "达标"
+        elif r["指标"] == "老品占比":
+            r["实际值"], r["判定"] = 26.2, "达标"
+        elif r["指标"] == "新卖家占比":
+            r["实际值"], r["判定"] = "389 个卖家；新品销额占比 26.3%", "达标"
+        elif r["指标"] == "本土卖家占比":
+            r["实际值"], r["判定"] = 30.0, "不达标"
+        elif r["指标"] == "评论壁垒":
+            r["实际值"], r["判定"] = 14769, "不达标"
+    res = _summarize_assessment(cb)
+    assert res["四维度评估"]["B_垄断与自营控盘"]["评级"] == "无明显压力"
+    assert res["四维度评估"]["C_评价与冷启动壁垒"]["评级"] == "中度"
+    assert res["判定边界参考"]["参考档位"] == "低风险条件进入"
+    # 本土卖家 30.0% 仅略超 20% 阈值，表述应克制，不得写“不再具备稀缺优势”
+    local_tip = res["四维度评估"]["D_新品窗口与本土身份"]["本土身份提醒"]
+    assert "略高于20%阈值" in local_tip and "不再具备稀缺优势" not in local_tip
+
+    # 若同等评论壁垒 14769 叠加大卖占比超标，C升为重度（非极端），但B无压力且D有窗口26.3% -> 下调为中风险条件进入
+    cb_big = [dict(r) for r in cb]
+    for r in cb_big:
+        if r["指标"] == "大卖占比":
+            r["实际值"], r["判定"] = 55.0, "不达标"
+    res_big = _summarize_assessment(cb_big)
+    assert res_big["四维度评估"]["C_评价与冷启动壁垒"]["评级"] == "重度"
+    assert res_big["判定边界参考"]["参考档位"] == "中风险条件进入"
+
+    # 若评论壁垒达到极端 >=4x(20000)，即便大卖/老品达标仍维持极端 -> 高风险条件进入
+    cb_ext = [dict(r) for r in cb]
+    for r in cb_ext:
+        if r["指标"] == "评论壁垒":
+            r["实际值"], r["判定"] = 22000, "不达标"
+    res_ext = _summarize_assessment(cb_ext)
+    assert res_ext["四维度评估"]["C_评价与冷启动壁垒"]["评级"] == "重度"
+    assert res_ext["判定边界参考"]["参考档位"] == "高风险条件进入"
+

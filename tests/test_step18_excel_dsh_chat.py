@@ -1,0 +1,602 @@
+"""Tests for Step 18 Excel-like grid + DeepSeek Harness CLI (`dsh`) conversational standardization."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from tools.attr_stability.spec_io import commit_attr_spec, make_annotation_contract
+from tools.attr_stability.step18_workspace import Workspace
+from webui.step18_api import get_grid_payload, job_status, start_dsh_chat
+from webui.step18_dsh_chat import (
+    apply_cell_edit,
+    asin_url,
+    build_grid_payload,
+    extract_json_object,
+    infer_market,
+    parse_dsh_ndjson,
+    reset_dsh_chat,
+    run_dsh_chat_turn,
+)
+
+
+def _make_workspace(tmp_path: Path) -> Workspace:
+    cat = "Cat Fountains-US-20261216-RECENT30"
+    root = tmp_path / cat
+    step17 = root / "17_属性标注"
+    step17.mkdir(parents=True)
+
+    draft_spec = {
+        "cat": cat,
+        "status": "confirmed",
+        "attributes": [
+            {"name": "材质", "dim": "物理属性", "shape": "single_enum", "hint": "形态：单选；不锈钢/塑料/陶瓷"},
+            {"name": "水箱容量", "dim": "结构与规格", "shape": "number", "hint": "形态：数值；单位：L"},
+            {"name": "是否带过滤", "dim": "核心功能", "shape": "bool", "hint": "形态：是否；是/否/未明确"},
+        ],
+    }
+    committed = commit_attr_spec(str(root), draft_spec)
+    rules_path = root / "cat_fountains.rules.json"
+    rules = {
+        "attributes": [
+            {"name": "材质", "rule": "enum", "params": {"values": ["不锈钢", "塑料", "陶瓷"], "aliases": {}}},
+            {"name": "水箱容量", "rule": "numeric", "params": {"unit": "L"}},
+            {"name": "是否带过滤", "rule": "bool", "params": {"values": ["是", "否", "未明确"]}},
+        ]
+    }
+    rules_path.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
+
+    input_rows = [
+        {"xl_row": 1, "变体ASIN": "B0001AAA01", "父ASIN": "B0001PAR01", "标题": "Stainless Cat Fountain 2.5L", "月销量": 500},
+        {"xl_row": 2, "变体ASIN": "B0001AAA02", "父ASIN": "B0001PAR01", "标题": "304 Stainless Fountain 2500ml", "月销量": 300},
+        {"xl_row": 3, "变体ASIN": "B0001AAA03", "父ASIN": "B0001PAR02", "标题": "ABS Plastic Fountain 3 L", "月销量": 200},
+    ]
+    (step17 / "input.json").write_text(json.dumps({"rows": input_rows}, ensure_ascii=False), encoding="utf-8")
+
+    contract = make_annotation_contract(
+        committed["spec"], input_rows, source_path=root / "14_流量拆分/unused.xlsx", input_mode="snapshot"
+    )
+    contract["completed"] = True
+    deliverable = [
+        {
+            "xl_row": 1,
+            "attributes": {
+                "材质": "304不锈钢", "材质_来源": "标题", "材质_依据": "Stainless",
+                "水箱容量": "2.5 L", "水箱容量_来源": "标题", "水箱容量_依据": "2.5L",
+                "是否带过滤": "是", "是否带过滤_来源": "标题", "是否带过滤_依据": "filter",
+            },
+        },
+        {
+            "xl_row": 2,
+            "attributes": {
+                "材质": "不锈钢", "材质_来源": "标题", "材质_依据": "304 Stainless",
+                "水箱容量": "2500ml", "水箱容量_来源": "标题", "水箱容量_依据": "2500ml",
+                "是否带过滤": "是", "是否带过滤_来源": "标题", "是否带过滤_依据": "filter",
+            },
+        },
+        {
+            "xl_row": 3,
+            "attributes": {
+                "材质": "ABS塑料", "材质_来源": "标题", "材质_依据": "ABS Plastic",
+                "水箱容量": "3 L", "水箱容量_来源": "标题", "水箱容量_依据": "3 L",
+                "是否带过滤": "", "是否带过滤_来源": "", "是否带过滤_依据": "",
+            },
+        },
+    ]
+    (step17 / "稳定性结果.json").write_text(
+        json.dumps({"annotation_contract": contract, "deliverable": deliverable}, ensure_ascii=False), encoding="utf-8"
+    )
+    return Workspace(root, spec_path=Path(committed["path"]), rules_path=rules_path)
+
+
+def test_parse_dsh_ndjson_and_extract_json():
+    ndjson = "\n".join([
+        '{"type":"session","sessionId":"session-abc-123","cwd":"D:\\\\auto-workflow-python"}',
+        "[llm-deepseek-api-key] model listing loaded 2 model(s)",
+        '{"type":"status","phase":"step_end","turn":1,"step":1,"usage":{"inputTokens":100,"outputTokens":40,"totalTokens":140}}',
+        '{"type":"final","sessionId":"session-abc-123","reason":{"kind":"completed"},"text":"```json\\n{\\"reply\\": \\"ok\\", \\"value_maps\\": {\\"材质\\": {\\"304不锈钢\\": \\"不锈钢\\"}}}\\n```"}',
+    ])
+    parsed = parse_dsh_ndjson(ndjson)
+    assert parsed["session_id"] == "session-abc-123"
+    assert parsed["usage"]["totalTokens"] == 140
+    obj = extract_json_object(parsed["text"])
+    assert obj == {"reply": "ok", "value_maps": {"材质": {"304不锈钢": "不锈钢"}}}
+
+
+def test_infer_market_and_asin_url():
+    assert infer_market("Cat Fountains-UK-20261216") == "UK"
+    assert asin_url("B0001AAA01", "UK") == "https://www.amazon.co.uk/dp/B0001AAA01"
+    assert asin_url("B0001AAA01", "US") == "https://www.amazon.com/dp/B0001AAA01"
+
+
+def test_grid_payload_strict_columns_and_suggestions(tmp_path: Path):
+    ws = _make_workspace(tmp_path)
+    payload = build_grid_payload(ws)
+
+    assert payload["ok"] is True
+    assert payload["columns"] == ["材质", "水箱容量", "是否带过滤"]
+    assert payload["row_count"] == 3
+
+    # Each row exposes ONLY row_id, asin, parent_asin, url, values (no title/sales/basis)
+    first = payload["rows"][0]
+    assert set(first.keys()) == {"row_id", "asin", "parent_asin", "url", "values"}
+    assert first["asin"] == "B0001AAA01"
+    assert first["parent_asin"] == "B0001PAR01"
+    assert first["url"] == "https://www.amazon.com/dp/B0001AAA01"
+    assert first["values"]["材质"] == "304不锈钢"
+
+    # Suggestions exist for every attribute with copy_prompt and unique_values
+    for col in payload["columns"]:
+        sug = payload["suggestions"][col]
+        assert sug["attribute"] == col
+        assert sug["copy_prompt"]
+        assert sug["unique_values"]
+    assert payload["suggestions"]["是否带过滤"]["needs_fix"] is True  # blank cell detected
+
+
+def test_multi_attribute_dsh_chat_proposal_unique_diff_and_apply(tmp_path: Path):
+    ws = _make_workspace(tmp_path)
+    base_state = ws.open()
+    base_version = base_state["version"]
+
+    def fake_runner(prompt, *, session_id=None, cwd=None, config_values=None):
+        assert "材质" in prompt and "水箱容量" in prompt and "是否带过滤" in prompt
+        return {
+            "session_id": "session-multi-001",
+            "usage": {"totalTokens": 320},
+            "text": json.dumps(
+                {
+                    "reply": "已同时统一材质、水箱容量和是否带过滤三个属性。",
+                    "value_maps": {
+                        "材质": {"304不锈钢": "不锈钢", "ABS塑料": "塑料"},
+                        "水箱容量": {"2.5 L": "2.5L", "2500ml": "2.5L", "3 L": "3L"},
+                        "是否带过滤": {"": "未明确"},
+                    },
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    result = run_dsh_chat_turn(
+        ws,
+        "一次性标准化所有属性：材质归并，水箱容量统一L，空值改为未明确",
+        expected_version=base_version,
+        runner=fake_runner,
+    )
+
+    assert result["session_id"] == "session-multi-001"
+    assert result["proposal"] is not None
+    assert result["changed_cells"] == 6  # 2 材质 + 3 水箱容量 + 1 是否带过滤
+
+    # Verify before/after unique value diffs for all 3 attributes
+    diff_by_attr = {d["attribute"]: d for d in result["unique_value_diff"]}
+    assert set(diff_by_attr.keys()) == {"材质", "水箱容量", "是否带过滤"}
+    assert diff_by_attr["材质"]["before_distinct"] == 3
+    assert diff_by_attr["材质"]["after_distinct"] == 2
+    assert {u["value"]: u["count"] for u in diff_by_attr["材质"]["after_unique"]} == {"不锈钢": 2, "塑料": 1}
+    assert {u["value"]: u["count"] for u in diff_by_attr["水箱容量"]["after_unique"]} == {"2.5L": 2, "3L": 1}
+    assert {u["value"]: u["count"] for u in diff_by_attr["是否带过滤"]["after_unique"]} == {"是": 2, "未明确": 1}
+
+    # Workspace is NOT mutated before apply
+    assert ws.open()["version"] == base_version
+
+    # Apply proposal through standard Workspace.apply()
+    applied = ws.apply(result["proposal"]["id"], base_version)
+    assert applied["version"] != base_version
+
+    after_grid = get_grid_payload(ws)
+    assert after_grid["rows"][0]["values"]["材质"] == "不锈钢"
+    assert after_grid["rows"][1]["values"]["水箱容量"] == "2.5L"
+    assert after_grid["rows"][2]["values"]["是否带过滤"] == "未明确"
+    assert after_grid["chat"]["session_id"] == "session-multi-001"
+    assert len(after_grid["chat"]["messages"]) == 2
+
+    # Reset chat clears session & messages without touching table data
+    reset_dsh_chat(ws)
+    grid_after_reset = get_grid_payload(ws)
+    assert grid_after_reset["chat"]["session_id"] == ""
+    assert grid_after_reset["chat"]["messages"] == []
+    assert grid_after_reset["rows"][0]["values"]["材质"] == "不锈钢"
+
+
+def test_inline_cell_edit_and_background_chat_job(tmp_path: Path):
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+    rid = state["rows"][0]["id"]
+
+    # Inline single-cell edit creates new undoable version
+    edited = apply_cell_edit(ws, rid, "材质", "陶瓷", state["version"])
+    assert edited["changed"] is True
+    assert edited["version"] != state["version"]
+    assert edited["unique_value_diff"][0]["attribute"] == "材质"
+
+    # Background job wrapper works end-to-end
+    def fake_runner(prompt, *, session_id=None, cwd=None, config_values=None):
+        return {
+            "session_id": "session-bg-1",
+            "usage": {"totalTokens": 120},
+            "text": json.dumps({"reply": "已修改", "value_maps": {"材质": {"ABS塑料": "塑料"}}}, ensure_ascii=False),
+        }
+
+    job_resp = start_dsh_chat(
+        ws,
+        {"expected_version": edited["version"], "message": "把ABS塑料改成塑料"},
+        {},
+        runner=fake_runner,
+    )
+    assert job_resp["ok"] is True
+    jid = job_resp["job_id"]
+    for _ in range(50):
+        st = job_status(ws, jid)
+        if st["status"] in ("done", "failed", "cancelled"):
+            break
+        time.sleep(0.05)
+    assert st["status"] == "done"
+    assert st["result"]["changed_cells"] == 1
+    assert st["result"]["unique_value_diff"][0]["attribute"] == "材质"
+
+
+def test_dsh_prompt_and_evidence_snapshot_include_rounds_text_and_images(tmp_path: Path):
+    ws = _make_workspace(tmp_path)
+    step17 = ws.root / "17_属性标注"
+
+    # Enrich input.json with bullets, specs, main image and gallery images (A+ should be excluded)
+    inp = json.loads((step17 / "input.json").read_text(encoding="utf-8"))
+    inp["rows"][0].update({
+        "五点描述": "304 Stainless Steel Bowl, 2.5L capacity, ultra quiet pump",
+        "详细参数": "Material: 304 Stainless Steel | Capacity: 2.5L",
+        "主图": "https://m.media-amazon.com/images/I/main1.jpg",
+        "图片链接": "https://m.media-amazon.com/images/I/main1.jpg, https://m.media-amazon.com/images/I/sub2.jpg",
+        "A+图片链接": "https://m.media-amazon.com/images/S/aplus1.jpg;https://m.media-amazon.com/images/S/aplus2.jpg",
+    })
+    (step17 / "input.json").write_text(json.dumps(inp, ensure_ascii=False), encoding="utf-8")
+
+    # Enrich 稳定性结果.json with round 1 & round 2 cells (with disagreement on row 1 材质)
+    res = json.loads((step17 / "稳定性结果.json").read_text(encoding="utf-8"))
+    res["used_runs"] = ["a1", "a2"]
+    res["cells"] = {
+        "1|attr.材质": {
+            "mode": "",
+            "agree": False,
+            "values": [
+                {"value": "304不锈钢", "by": ["a1"]},
+                {"value": "不锈钢", "by": ["a2"]},
+            ],
+        },
+    }
+    # Recompute input hash in annotation_contract so workspace.open() stays valid
+    from tools.attr_stability.spec_io import make_annotation_contract
+    spec = json.loads(ws.spec_path.read_text(encoding="utf-8"))
+    contract = make_annotation_contract(
+        spec, inp["rows"], source_path=ws.root / "14_流量拆分/unused.xlsx", input_mode="snapshot"
+    )
+    contract["completed"] = True
+    res["annotation_contract"] = contract
+    (step17 / "稳定性结果.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+
+    # Add round 3 conflict adjudication file
+    a3_dir = step17 / "runs" / "a3_conflicts" / "batch_hash"
+    a3_dir.mkdir(parents=True)
+    (a3_dir / "000000.json").write_text(
+        json.dumps(
+            {
+                "answers": {
+                    "1": {
+                        "材质": {
+                            "value": "不锈钢",
+                            "source": "五点描述",
+                            "basis": "第3次仲裁确认：304 Stainless Steel Bowl",
+                        }
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Add vision supplement file
+    (step17 / "视觉补充.json").write_text(
+        json.dumps(
+            {
+                "cat": ws.cat,
+                "filled": {"1|材质": "不锈钢"},
+                "sources": {"1|材质": "图片视觉：主图可见金属拉丝不锈钢机身"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    state = ws.open()
+    captured = {}
+
+    def fake_runner(prompt, *, session_id=None, cwd=None, config_values=None):
+        captured["prompt"] = prompt
+        return {
+            "session_id": "session-ev-1",
+            "usage": {"totalTokens": 200},
+            "text": json.dumps(
+                {
+                    "reply": "已结合第1/2/3次标注及图文证据将 B0001AAA01 材质统一为不锈钢。",
+                    "cell_edits": [
+                        {"asin": "B0001AAA01", "attribute": "材质", "value": "不锈钢", "reason": "第2/3次标注与图片一致"}
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    out = run_dsh_chat_turn(
+        ws,
+        "核查 B0001AAA01 的材质，结合步骤17三次标注和图文证据统一",
+        expected_version=state["version"],
+        runner=fake_runner,
+    )
+    assert out["changed_cells"] == 1
+
+    # Verify prompt contains all attributes metadata (shape/suggestion), inline r1/r2/r3, text, image, vision & evidence_file
+    prompt_txt = captured["prompt"]
+    assert "dsh_context_evidence.json" in prompt_txt
+    assert "single_enum" in prompt_txt
+    assert "304 Stainless Steel Bowl" in prompt_txt
+    assert "https://m.media-amazon.com/images/I/main1.jpg" in prompt_txt
+    assert "图片视觉：主图可见金属拉丝不锈钢机身" in prompt_txt
+    assert '"r1": "304不锈钢"' in prompt_txt
+    assert '"r2": "不锈钢"' in prompt_txt
+    assert '"r3": "不锈钢"' in prompt_txt
+
+    # Verify on-disk read-only evidence snapshot has full structured fields
+    ev_path = ws.store / "dsh_context_evidence.json"
+    assert ev_path.is_file()
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    row1 = ev["rows"][0]
+    assert row1["text"]["五点描述"].startswith("304 Stainless Steel Bowl")
+    assert row1["images"]["main_image"] == "https://m.media-amazon.com/images/I/main1.jpg"
+    assert row1["images"]["image_urls"] == [
+        "https://m.media-amazon.com/images/I/main1.jpg",
+        "https://m.media-amazon.com/images/I/sub2.jpg",
+    ]
+    assert "aplus_image_urls" not in row1["images"]
+    mat = row1["attributes"]["材质"]
+    assert mat["round1"] == "304不锈钢"
+    assert mat["round2"] == "不锈钢"
+    assert mat["round3"] == "不锈钢"
+    assert mat["agree"] is False
+    assert mat["vision_value"] == "不锈钢"
+    assert "金属拉丝" in mat["vision_basis"]
+
+
+def test_dsh_chat_multimodal_rejudge_uses_title_bullets_and_all_split_image_urls(tmp_path: Path):
+    ws = _make_workspace(tmp_path)
+    step17 = ws.root / "17_属性标注"
+
+    inp = json.loads((step17 / "input.json").read_text(encoding="utf-8"))
+    inp["rows"][0].update({
+        "五点描述": "Food grade 304 stainless steel bowl with 2.5L tank",
+        "详细参数": "Material: 304 Stainless Steel",
+        "图片链接": "https://m.media-amazon.com/images/I/img1.jpg, https://m.media-amazon.com/images/I/img2.jpg, https://m.media-amazon.com/images/I/img3.jpg",
+    })
+    (step17 / "input.json").write_text(json.dumps(inp, ensure_ascii=False), encoding="utf-8")
+
+    res = json.loads((step17 / "稳定性结果.json").read_text(encoding="utf-8"))
+    res["used_runs"] = ["a1", "a2"]
+    res["cells"] = {
+        "1|attr.材质": {
+            "mode": "",
+            "agree": False,
+            "values": [
+                {"value": "304不锈钢", "by": ["a1"]},
+                {"value": "不锈钢", "by": ["a2"]},
+            ],
+        },
+    }
+    from tools.attr_stability.spec_io import make_annotation_contract
+    spec = json.loads(ws.spec_path.read_text(encoding="utf-8"))
+    contract = make_annotation_contract(
+        spec, inp["rows"], source_path=ws.root / "14_流量拆分/unused.xlsx", input_mode="snapshot"
+    )
+    contract["completed"] = True
+    res["annotation_contract"] = contract
+    (step17 / "稳定性结果.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+
+    state = ws.open()
+    vision_calls = []
+
+    class FakeVisionClient:
+        def vision(self, prompt, image_urls, **kwargs):
+            vision_calls.append({"prompt": prompt, "urls": list(image_urls), "kwargs": kwargs})
+            return {
+                "attributes": {
+                    "材质": {
+                        "value": "不锈钢",
+                        "source": "标题+五点+图片",
+                        "basis": "五点描述写明304 stainless steel，主图及附图2可见不锈钢机身",
+                    }
+                }
+            }
+
+    def fake_dsh(prompt, *, session_id=None, cwd=None, config_values=None):
+        return {
+            "session_id": "session-mm-1",
+            "usage": {"totalTokens": 180},
+            "text": json.dumps(
+                {
+                    "reply": "已对材质存在第1/2次分歧的商品触发标题+五点+图片链接多模态重判。",
+                    "rejudge_requests": [
+                        {
+                            "attributes": ["材质"],
+                            "scope": "disagreements",
+                            "requirement": "结合标题、五点描述和全部图片链接重新判定材质并解决分歧",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    out = run_dsh_chat_turn(
+        ws,
+        "逐行核查材质有分歧的商品，结合标题、五点描述和图片重新判定",
+        expected_version=state["version"],
+        runner=fake_dsh,
+        vision_client=FakeVisionClient(),
+    )
+
+    assert len(vision_calls) == 1
+    call = vision_calls[0]
+    assert call["urls"] == [
+        "https://m.media-amazon.com/images/I/img1.jpg",
+        "https://m.media-amazon.com/images/I/img2.jpg",
+        "https://m.media-amazon.com/images/I/img3.jpg",
+    ]
+    assert call["kwargs"].get("max_images") is None
+    assert "Stainless Cat Fountain 2.5L" in call["prompt"]
+    assert "Food grade 304 stainless steel bowl" in call["prompt"]
+    assert "第1次=304不锈钢 / 第2次=不锈钢" in call["prompt"]
+
+    assert out["changed_cells"] == 1
+    assert out["cell_preview"][0]["before"] == "304不锈钢"
+    assert out["cell_preview"][0]["after"] == "不锈钢"
+    assert out["unique_value_diff"][0]["attribute"] == "材质"
+    assert out["unique_value_diff"][0]["before_distinct"] == 3
+    assert out["unique_value_diff"][0]["after_distinct"] == 2
+
+    applied = ws.apply(out["proposal"]["id"], state["version"])
+    row1_cell = applied["rows"][0]["attributes"]["材质"]
+    assert row1_cell["value"] == "不锈钢"
+    assert row1_cell["source"] == "标题+五点+图片"
+    assert "主图及附图2" in row1_cell["basis"]
+
+
+def test_pending_proposal_survives_refresh_and_clears_on_apply_or_discard(tmp_path: Path):
+    from webui.step18_dsh_chat import discard_dsh_pending
+
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+
+    def fake_dsh(prompt, *, session_id=None, cwd=None, config_values=None):
+        return {
+            "session_id": "session-persist-1",
+            "usage": {"totalTokens": 100},
+            "text": json.dumps(
+                {"reply": "已统一材质", "value_maps": {"材质": {"304不锈钢": "不锈钢"}}},
+                ensure_ascii=False,
+            ),
+        }
+
+    out = run_dsh_chat_turn(ws, "把304不锈钢改成不锈钢", expected_version=state["version"], runner=fake_dsh)
+    pid = out["proposal"]["id"]
+
+    # Simulate page refresh: build_grid_payload restores pending_proposal
+    refreshed = build_grid_payload(ws)
+    assert refreshed["chat"]["pending_proposal"] is not None
+    assert refreshed["chat"]["pending_proposal"]["id"] == pid
+    assert refreshed["chat"]["pending_proposal"]["changed_cells"] == 1
+    assert refreshed["chat"]["messages"][-1]["applied"] is False
+
+    # Discard clears pending_proposal without losing messages
+    discard_dsh_pending(ws)
+    after_discard = build_grid_payload(ws)
+    assert after_discard["chat"]["pending_proposal"] is None
+    assert len(after_discard["chat"]["messages"]) == 2
+
+    # Second turn + apply clears pending_proposal and marks applied=True
+    out2 = run_dsh_chat_turn(ws, "再改一次", expected_version=state["version"], runner=fake_dsh)
+    pid2 = out2["proposal"]["id"]
+    ws.apply(pid2, state["version"])
+    after_apply = build_grid_payload(ws)
+    assert after_apply["chat"]["pending_proposal"] is None
+    assert after_apply["chat"]["messages"][-1]["applied"] is True
+
+
+def test_concurrent_dsh_chat_blocked_and_reset_prevents_resurrection(tmp_path: Path):
+    import threading
+
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_runner(prompt, *, session_id=None, cwd=None, config_values=None):
+        entered.set()
+        release.wait(timeout=5)
+        return {
+            "session_id": "session-old-999",
+            "usage": {"totalTokens": 90},
+            "text": json.dumps(
+                {"reply": "慢任务完成", "value_maps": {"材质": {"304不锈钢": "不锈钢"}}},
+                ensure_ascii=False,
+            ),
+        }
+
+    r1 = start_dsh_chat(ws, {"expected_version": state["version"], "message": "慢任务"}, {}, runner=slow_runner)
+    assert entered.wait(timeout=3)
+    # O3: 新任务运行期间 grid 不应返回旧 pending_proposal
+    assert build_grid_payload(ws)["chat"]["pending_proposal"] is None
+
+    # Concurrent second dsh-chat on same workspace must be rejected
+    with pytest.raises(ValueError, match="已有 DeepSeek CLI 对话任务正在处理"):
+        start_dsh_chat(ws, {"expected_version": state["version"], "message": "并发任务"}, {}, runner=slow_runner)
+
+    # Reset while slow task is running must prevent old session/messages from resurrecting AND avoid orphan proposal (O2)
+    proposals_dir = ws.store / "proposals"
+    proposals_before = len(list(proposals_dir.glob("P*.json"))) if proposals_dir.is_dir() else 0
+    reset_res = reset_dsh_chat(ws)
+    assert reset_res["generation"] == 1
+    release.set()
+
+    jid = r1["job_id"]
+    for _ in range(60):
+        st = job_status(ws, jid)
+        if st["status"] in ("done", "failed", "cancelled"):
+            break
+        time.sleep(0.05)
+
+    assert st["status"] == "cancelled"
+    proposals_after = len(list(proposals_dir.glob("P*.json"))) if proposals_dir.is_dir() else 0
+    assert proposals_after == proposals_before
+    grid_after = build_grid_payload(ws)
+    assert grid_after["chat"]["session_id"] == ""
+    assert grid_after["chat"]["messages"] == []
+    assert grid_after["chat"]["pending_proposal"] is None
+
+
+def test_step18_dynamic_text_limits_and_highlights_in_prompts():
+    """步骤 18 上下文与步骤 16 同步：动态最大长度 + 200，完整包含标题/亮点/五点/详细参数不截断。"""
+    from webui.step18_dsh_chat import _build_multimodal_rejudge_prompt, _compute_dynamic_text_limits
+
+    long_bullets = "B" * 2600 + "湿粮最长保鲜48小时"
+    ev_rows = [
+        {
+            "row_id": "2",
+            "asin": "B0TEST0001",
+            "text": {
+                "标题": "T" * 190,
+                "亮点": "核心亮点-半导体制冷",
+                "五点描述": long_bullets,
+                "详细参数": "S" * 950 + "|厚度:12mm",
+            },
+            "images": {"image_urls": ["https://img.example/1.jpg"]},
+            "attributes": {"保鲜时长": {"value": "未明确", "round1": "未明确", "round2": "48小时"}},
+        }
+    ]
+    limits = _compute_dynamic_text_limits(ev_rows, pad=200)
+    assert limits["title"] == 390
+    assert limits["highlights"] == len("核心亮点-半导体制冷") + 200
+    assert limits["bullets"] == len(long_bullets) + 200
+    assert limits["specs"] == len("S" * 950 + "|厚度:12mm") + 200
+
+    prompt = _build_multimodal_rejudge_prompt(
+        ev_rows[0],
+        [{"name": "保鲜时长", "shape": "数值", "unit": "小时", "hint": "按原文"}],
+        "核查保鲜时长",
+        1,
+        text_limits=limits,
+    )
+    assert "亮点：核心亮点-半导体制冷" in prompt
+    assert "湿粮最长保鲜48小时" in prompt
+    assert "厚度:12mm" in prompt

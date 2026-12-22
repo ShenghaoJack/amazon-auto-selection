@@ -67,3 +67,102 @@ def test_cross_bullet_quotes_require_every_part_to_match():
     assert parse_judgments([item], 1, step10_records=[product])[0][0] is True
     item["exclusion_quote"] = "2 Pack | "
     assert parse_judgments([item], 1, step10_records=[product])[0][0] is True
+
+
+def test_judge_batch_prefilters_hard_accessories_and_passes_rule_hint_to_llm():
+    rows = [
+        # 必须 0 Token 前置直拦的纯替换件/独立配件
+        {"request_asin": "ACC_BOWL", "title": "PAPIFEED 2 Pack Cat Bowls, Stainless Steel Dry Food Bowl for Cats, Suitable for PAPIFEED Automatic Cat Feeder"},
+        {"request_asin": "ACC_ICE", "title": "2 Pcs Replacement Ice Packs for Automatic Cat Feeder"},
+        {"request_asin": "ACC_DIV", "title": "Cat Feeder Divider Compatible with PetLibro Dual Bowl Feeder"},
+        {"request_asin": "ACC_ADP", "title": "Power Adaptor Compatible with PetSafe Healthy Pet Simply Feed"},
+        {"request_asin": "ACC_REP", "title": "IMIPAW Automatic Cat Feeders Replacement Food Bowl (Silver)"},
+        # 绝不能被前置硬规则误杀的主机（自带干燥剂袋 / 附赠替换件 / Suitable for 食物或宠物），应送大模型判定
+        {"request_asin": "HOST_BAG", "title": "PETLIBRO Automatic Cat Feeders, Cat Food Dispenser with Desiccant Bag"},
+        {"request_asin": "HOST_FOOD", "title": "Sure Petcare -SureFlap - SureFeed - Microchip Pet Feeder - Selective-Automatic Pet Feeder Makes Meal Times Stress-Free, Suitable for Both Wet and Dry Food"},
+        {"request_asin": "HOST_PET", "title": "Automatic Cat Feeder and Water Dispenser Set, Top Fill Water&Food Gravity Feeder with Bowl, Suitable for Small&Medium Cat and Dog"},
+        {"request_asin": "HOST_GIFT1", "title": "oneisall Automatic Cat Feeder & 2 Replacement Stainless Steel Bowls"},
+        {"request_asin": "HOST_GIFT2", "title": "Automatic Cat Feeder and Water Plus Extra 6 Pcs Replacement Desiccant Bag"},
+    ]
+    fp = {
+        "category": "Automatic Cat Feeders",
+        "step10_scope": True,
+        "accessories": ["desiccant bag"],
+        "hard_exclude": [],
+        "consumables": ["desiccant"],
+    }
+    prompts_seen: list[str] = []
+
+    class Model:
+        def chat_json(self, prompt, **kwargs):
+            prompts_seen.append(prompt)
+            for acc_marker in ("Suitable for PAPIFEED", "Replacement Ice Packs", "Feeder Divider", "Power Adaptor", "Replacement Food Bowl"):
+                assert acc_marker not in prompt
+            if "with Desiccant Bag" in prompt:
+                assert "规则初筛提示: 命中配件词: desiccant bag" in prompt
+            # 解析实际送审条数（批处理=5，逐条=1）
+            cnt = prompt.count("\n   卖点:")
+            return {"judgments": [
+                {"index": i, "unit_scope": "target", "keep": True, "reason": "主体为自动喂食器主机"}
+                for i in range(cnt)
+            ]}
+
+    logs: list[str] = []
+    kept, dropped = judge_batch(Model(), fp, rows, batch_size=10, log=logs.append)
+    assert [r["request_asin"] for r in kept] == ["HOST_BAG", "HOST_FOOD", "HOST_PET", "HOST_GIFT1", "HOST_GIFT2"]
+    assert [r["request_asin"] for r in dropped] == ["ACC_BOWL", "ACC_ICE", "ACC_DIV", "ACC_ADP", "ACC_REP"]
+    assert all("前置硬规则剔除" in r["reason"] for r in dropped)
+    assert any("前置硬规则直拦通用配件/替换件 5/10 条" in l for l in logs)
+    assert len(prompts_seen) == 1
+
+    # 逐条模式 (batch_size=1) 同样只送 5 台主机进大模型
+    prompts_seen.clear()
+    kept1, dropped1 = judge_batch(Model(), fp, rows, batch_size=1)
+    assert [r["request_asin"] for r in kept1] == ["HOST_BAG", "HOST_FOOD", "HOST_PET", "HOST_GIFT1", "HOST_GIFT2"]
+    assert [r["request_asin"] for r in dropped1] == ["ACC_BOWL", "ACC_ICE", "ACC_DIV", "ACC_ADP", "ACC_REP"]
+    assert len(prompts_seen) == 5
+
+
+def test_cross_category_bundle_combo_rule_and_exclusion():
+    rows = [
+        {
+            "request_asin": "COMBO_1",
+            "title": "Cat Water Fountain and Automatic Cat Feeder Combo, Set of 2",
+            "bullets": ["Includes 1 automatic feeder and 1 water fountain bundle"],
+            "category_path": "Pet Supplies > Cats > Fountains",
+        },
+        {
+            "request_asin": "HOST_WITH_FILTER",
+            "title": "Stainless Steel Cat Water Fountain with 6 Replacement Filters",
+            "bullets": ["Quiet pump fountain with extra filters included"],
+            "category_path": "Pet Supplies > Cats > Fountains",
+        },
+    ]
+    fp = {"category": "Cat Fountains", "step10_scope": True}
+    prompt = build_judgment_prompt(fp, rows)
+    assert "跨类目组合款（Bundle/Combo）必须剔除" in prompt
+    assert "unit_scope=other" in prompt
+
+    class Model:
+        def chat_json(self, prompt_text, **kwargs):
+            return {
+                "judgments": [
+                    {
+                        "index": 0,
+                        "unit_scope": "other",
+                        "keep": False,
+                        "reason": "跨类目组合款（饮水机+自动喂食器 Combo）",
+                        "exclusion_quote": "Cat Water Fountain and Automatic Cat Feeder Combo",
+                    },
+                    {
+                        "index": 1,
+                        "unit_scope": "target",
+                        "keep": True,
+                        "reason": "目标类目主机附赠少量滤芯耗材",
+                    },
+                ]
+            }
+
+    kept, dropped = judge_batch(Model(), fp, rows)
+    assert [r["request_asin"] for r in kept] == ["HOST_WITH_FILTER"]
+    assert [r["request_asin"] for r in dropped] == ["COMBO_1"]

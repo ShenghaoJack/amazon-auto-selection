@@ -16,7 +16,7 @@ P = os.path.join(DESK, FN)
 BAK = P + ".bak-before-3mp-to-2k.xlsx"
 MARK = "2026-09-30 人工修正"
 SEG_RES = re.compile(r"摄像头分辨率=[^；]*")
-TARGETS = ["B032DE4977", "B03DE062D5", "B0CE7339B1"]
+TARGETS = ["B0FRM8DFHK", "B0H7RY9ZJD", "B0GCMVQ852"]
 
 shutil.copy2(P, BAK)
 print("已备份 ->", os.path.basename(BAK))
@@ -97,8 +97,8 @@ n = wb["提取说明"]
 rr = n.max_row + 2
 n.cell(row=rr, column=1).value = MARK + "（3MP→2K）"
 n.cell(row=rr, column=2).value = (
-    "按口径把「摄像头分辨率（原标称）」中 3 行的 `3MP` 归并为 `2K`（行270 B032DE4977、"
-    "行271 B03DE062D5、行416 B0CE7339B1）。归并理由：厂商标称里 3MP 与 2K 常指同一档"
+    "按口径把「摄像头分辨率（原标称）」中 3 行的 `3MP` 归并为 `2K`（行270 B0FRM8DFHK、"
+    "行271 B0H7RY9ZJD、行416 B0GCMVQ852）。归并理由：厂商标称里 3MP 与 2K 常指同一档"
     "（行254 图片自证 `3MP 2048x1536`；行258/259 标题写 2K、卖点写 2MP）。"
     "该口径已写入「字段口径」；证据列（图片核心卖点/图片理解结论）保留原始视觉输出并加修正标记。"
     "不新增归一化等效像素列。")

@@ -31,7 +31,8 @@ from typing import Any, Iterable, Mapping, Sequence
 
 __all__ = ["load_cross_checks", "EMPTY_VALUES", "check_row", "check_rows", "rule_applicable",
            "check_parts_dependency",
-           "conflicts_report"]
+           "conflicts_report", "reconcile_cross_checks_with_attrs",
+           "find_invalid_cross_check_refs", "archived_invalid_cross_checks"]
 
 # 这些值表示「没有信息」，不参与判冲突（否则会把"没填"误判成"填错"）
 EMPTY_VALUES = frozenset({
@@ -39,8 +40,11 @@ EMPTY_VALUES = frozenset({
 })
 
 
+_SIDE_OPS = ("含", "不得含", "等于", "不得等于", "含原子", "不得含原子", "数值大于", "数值等于")
+
+
 def load_cross_checks(rules_obj: Mapping[str, Any] | None) -> dict[str, list[dict]]:
-    """从 rules.json（已解析成 dict）里取声明；形状不对的条目丢弃。"""
+    """从 rules.json 或 spec（已解析成 dict）里取 cross_checks 声明；形状不对的条目丢弃。"""
     if not isinstance(rules_obj, Mapping):
         return {}
     raw = rules_obj.get("cross_checks")
@@ -59,9 +63,9 @@ def load_cross_checks(rules_obj: Mapping[str, Any] | None) -> dict[str, list[dic
                 continue
             if not (left.get("属性") and right.get("属性")):
                 continue
-            if not any(left.get(k) for k in ("含", "不得含")):
+            if not any(k in left and left.get(k) is not None for k in _SIDE_OPS):
                 continue
-            if not any(right.get(k) for k in ("含", "不得含")):
+            if not any(k in right and right.get(k) is not None for k in _SIDE_OPS):
                 continue
             keep.append(dict(it))
         if keep:
@@ -70,26 +74,76 @@ def load_cross_checks(rules_obj: Mapping[str, Any] | None) -> dict[str, list[dic
 
 
 def _tokens(value: Any) -> list[str]:
-    """把单元格值拆成可比较的词：[值本身, 以及 `+` 分隔的各分量]。"""
+    """把单元格值拆成可比较的词：[值本身, 以及 `、` / `+` 分隔的各原子分量]。"""
     s = str(value or "").strip()
     if not s or s in EMPTY_VALUES:
         return []
-    parts = [p.strip() for p in s.split("+") if p.strip()]
     out = [s]
-    out += [p for p in parts if p not in out]
+    for sep in ("、", "+"):
+        if sep in s:
+            for p in s.split(sep):
+                pt = p.strip()
+                if pt and pt not in out:
+                    out.append(pt)
     return out
+
+
+def _atoms(value: Any) -> list[str]:
+    """仅返回按多选顿号 `、`（及 `+`）拆分后的原子集合。"""
+    s = str(value or "").strip()
+    if not s or s in EMPTY_VALUES:
+        return []
+    parts = [p.strip() for p in s.replace("+", "、").split("、") if p.strip()]
+    return parts or [s]
+
+
+def _extract_leading_number(value: Any) -> float | None:
+    import re as _re
+    s = str(value or "").strip().replace(",", "")
+    if not s or s in EMPTY_VALUES:
+        return None
+    m = _re.match(r"^[+-]?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except ValueError:
+        return None
 
 
 def _side_ok(cond: Mapping[str, Any], value: Any) -> bool:
     toks = _tokens(value)
     if not toks:
         return False                        # 空/哨兵 → 不参与判定
+    full = toks[0]
+    atoms = _atoms(value)
+
     words = [str(w) for w in (cond.get("含") or [])]
     if words and not any(any(w in t for t in toks) for w in words):
         return False
     bans = [str(w) for w in (cond.get("不得含") or [])]
     if bans and any(any(w in t for t in toks) for w in bans):
         return False
+    eqs = [str(w) for w in (cond.get("等于") or [])]
+    if eqs and full not in eqs:
+        return False
+    neqs = [str(w) for w in (cond.get("不得等于") or [])]
+    if neqs and full in neqs:
+        return False
+    in_atoms = [str(w) for w in (cond.get("含原子") or [])]
+    if in_atoms and not any(w in atoms for w in in_atoms):
+        return False
+    not_in_atoms = [str(w) for w in (cond.get("不得含原子") or [])]
+    if not_in_atoms and any(w in atoms for w in not_in_atoms):
+        return False
+    if cond.get("数值大于") is not None:
+        num = _extract_leading_number(value)
+        if num is None or not (num > float(cond["数值大于"])):
+            return False
+    if cond.get("数值等于") is not None:
+        num = _extract_leading_number(value)
+        if num is None or num != float(cond["数值等于"]):
+            return False
     return True
 
 
@@ -248,3 +302,180 @@ def conflicts_report(hits: Sequence[Mapping[str, Any]]) -> dict:
         "按规则": by_rule,
         "明细": list(hits or []),
     }
+
+
+def _is_cross_checks_locked(raw_xc: Mapping[str, Any] | None) -> bool:
+    return isinstance(raw_xc, Mapping) and (
+        raw_xc.get("_锁定") is True or str(raw_xc.get("_来源") or "").strip() == "人工"
+    )
+
+
+def find_invalid_cross_check_refs(
+    rules_obj: Mapping[str, Any] | None,
+    valid_names: Sequence[str] | set[str],
+) -> list[dict[str, Any]]:
+    """检查活跃 `cross_checks` 中引用了不存在属性的规则（不修改原对象）。"""
+    valid = {str(n or "").strip() for n in (valid_names or []) if str(n or "").strip()}
+    decl = load_cross_checks(rules_obj)
+    invalid: list[dict[str, Any]] = []
+    for kind, items in decl.items():
+        for it in items:
+            la = str((it.get("左") or {}).get("属性") or "").strip()
+            ra = str((it.get("右") or {}).get("属性") or "").strip()
+            missing = [a for a in (la, ra) if a not in valid]
+            if missing or la == ra:
+                invalid.append({
+                    "类型": kind,
+                    "说明": str(it.get("说明") or ""),
+                    "左属性": la,
+                    "右属性": ra,
+                    "缺失属性": missing,
+                })
+    return invalid
+
+
+def archived_invalid_cross_checks(rules_obj: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """读取 `cross_checks._已失效规则` 归档列表，供验收报告与面板展示。"""
+    if not isinstance(rules_obj, Mapping):
+        return []
+    raw = rules_obj.get("cross_checks")
+    if not isinstance(raw, Mapping):
+        return []
+    archived = raw.get("_已失效规则")
+    return [dict(x) for x in archived if isinstance(x, Mapping)] if isinstance(archived, list) else []
+
+
+def reconcile_cross_checks_with_attrs(
+    raw_xc: Mapping[str, Any] | None,
+    attrs: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, int]]:
+    """将 `cross_checks` 与当前属性集对齐：
+    - 人工锁定（`_锁定=True` 或 `_来源='人工'`）：不删改原规则，只统计悬空引用数供告警；
+    - 非锁定：两侧都在当前属性集中则保留；缺失侧若在当前属性 `aliases` 中唯一命中则自动迁移；
+      无法映射的规则移出活跃执行集并归档到 `_已失效规则`（保留原文、来源与原因）。
+    """
+    import copy
+    if not isinstance(raw_xc, Mapping):
+        return None, {"kept": 0, "migrated": 0, "dropped": 0, "locked_invalid": 0}
+
+    valid_names: set[str] = set()
+    alias_claims: dict[str, set[str]] = {}
+    for a in attrs or []:
+        if not isinstance(a, Mapping):
+            continue
+        name = str(a.get("name") or "").strip()
+        if not name:
+            continue
+        valid_names.add(name)
+        for al in (a.get("aliases") or []):
+            s = str(al or "").strip()
+            if s and s != name:
+                alias_claims.setdefault(s, set()).add(name)
+    alias_to_canonical = {
+        al: next(iter(owners))
+        for al, owners in alias_claims.items()
+        if len(owners) == 1 and al not in valid_names
+    }
+
+    if _is_cross_checks_locked(raw_xc):
+        decl = load_cross_checks({"cross_checks": raw_xc})
+        total_active = sum(len(v) for v in decl.values())
+        locked_inv = len(find_invalid_cross_check_refs({"cross_checks": raw_xc}, valid_names))
+        return copy.deepcopy(dict(raw_xc)), {
+            "kept": total_active,
+            "migrated": 0,
+            "dropped": 0,
+            "locked_invalid": locked_inv,
+        }
+
+    out: dict[str, Any] = {
+        str(k): copy.deepcopy(v)
+        for k, v in raw_xc.items()
+        if str(k).startswith("_")
+    }
+    archived: list[dict[str, Any]] = [
+        dict(x) for x in (out.get("_已失效规则") or []) if isinstance(x, Mapping)
+    ]
+    seen_archived = {
+        (
+            str(x.get("类型") or ""),
+            str((x.get("原规则") or {}).get("说明") or ""),
+            str(((x.get("原规则") or {}).get("左") or {}).get("属性") or ""),
+            str(((x.get("原规则") or {}).get("右") or {}).get("属性") or ""),
+        )
+        for x in archived
+    }
+    migrated_log: list[dict[str, Any]] = [
+        dict(x) for x in (out.get("_迁移记录") or []) if isinstance(x, Mapping)
+    ]
+
+    kept = 0
+    migrated = 0
+    dropped = 0
+    src_label = str(raw_xc.get("_来源") or "")
+
+    for kind, items in raw_xc.items():
+        if str(kind).startswith("_") or not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+            continue
+        kept_items: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, Mapping):
+                continue
+            left, right = it.get("左"), it.get("右")
+            if not (isinstance(left, Mapping) and isinstance(right, Mapping)):
+                continue
+            la = str(left.get("属性") or "").strip()
+            ra = str(right.get("属性") or "").strip()
+            if not (la and ra):
+                continue
+            la_new = la if la in valid_names else alias_to_canonical.get(la, "")
+            ra_new = ra if ra in valid_names else alias_to_canonical.get(ra, "")
+            if la_new and ra_new and la_new != ra_new:
+                new_it = copy.deepcopy(dict(it))
+                if la_new != la or ra_new != ra:
+                    new_it["左"]["属性"] = la_new
+                    new_it["右"]["属性"] = ra_new
+                    migrated += 1
+                    migrated_log.append({
+                        "类型": str(kind),
+                        "说明": str(it.get("说明") or ""),
+                        "原左": la,
+                        "新左": la_new,
+                        "原右": ra,
+                        "新右": ra_new,
+                    })
+                kept_items.append(new_it)
+                kept += 1
+            else:
+                dropped += 1
+                missing = [a for a, resolved in ((la, la_new), (ra, ra_new)) if not resolved]
+                reason = (
+                    f"属性已不存在且无唯一别名映射: {', '.join(missing)}"
+                    if missing else f"别名映射后两侧指向同一属性: {la_new}"
+                )
+                sig = (str(kind), str(it.get("说明") or ""), la, ra)
+                if sig not in seen_archived:
+                    seen_archived.add(sig)
+                    archived.append({
+                        "类型": str(kind),
+                        "说明": str(it.get("说明") or ""),
+                        "来源": src_label,
+                        "原因": reason,
+                        "原规则": copy.deepcopy(dict(it)),
+                    })
+        if kept_items:
+            out[str(kind)] = kept_items
+
+    if archived:
+        out["_已失效规则"] = archived[-100:]
+    else:
+        out.pop("_已失效规则", None)
+    if migrated_log:
+        out["_迁移记录"] = migrated_log[-100:]
+    else:
+        out.pop("_迁移记录", None)
+
+    has_active = any(not str(k).startswith("_") and bool(v) for k, v in out.items())
+    if not has_active and not archived:
+        return None, {"kept": 0, "migrated": migrated, "dropped": dropped, "locked_invalid": 0}
+    return out, {"kept": kept, "migrated": migrated, "dropped": dropped, "locked_invalid": 0}

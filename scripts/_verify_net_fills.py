@@ -12,10 +12,10 @@ FN = "Automatic Cat Feeders-最终销量拆分结果-产品属性提炼版-单�
 P = os.path.join(DESK, FN)
 TEXT_COLS = ["商品标题", "产品卖点", "详细参数", "图片OCR摘要", "图片核心卖点",
              "图片理解结论", "SKU", "属性证据摘要"]
-FILLED = ["B01A69D32D", "B042EFA0E8", "B047043728", "B063EB0692", "B09568FC9B",
-          "B0B85DF8AE", "B004818BF1", "B0729F1C71", "B040B1370F", "B0D70D1C70",
-          "B01CA5FED0", "B0E582D628", "B03075AF72", "B0B5053791", "B09F967784",
-          "B04629EC4C", "B06930F7EF", "B061EDA3DA", "B0E7E972E3", "B0C72A3E15"]
+FILLED = ["B0DCJX824R", "B0H36L66M3", "B0G4MBJN3F", "B0DRCZJ314", "B0H1FKNPH9",
+          "B0FT7KFT6P", "B0FJR33KG8", "B0GXB6XY7W", "B0DQ4V35F6", "B0GJRY41RV",
+          "B0GDFFTQT3", "B0GVN4JNC6", "B0GWD1WCW7", "B0GWD1FB7X", "B0H29MPNBP",
+          "B0FX3VTK9T", "B0DCG888KS", "B0DCFVZ9BF", "B0G6FTLHHY", "B0FXBDHXNR"]
 PAT = re.compile(r".{0,45}(wi[\s-]?fi|wlan|\bapp\b|smart\s*app|app[\s-]?control|"
                  r"app-controlled|2\.4\s*g|5\s*g|dual[\s-]?band|双频).{0,45}", re.I)
 

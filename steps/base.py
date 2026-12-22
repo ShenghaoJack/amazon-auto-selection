@@ -1,4 +1,4 @@
-"""步骤基类与上下文 (所有 21 个步骤的统一契约)。
+"""步骤基类与上下文 (所有 22 个步骤的统一契约)。
 
 每个步骤模块必须:
 1. 继承 BaseStep, 定义 number/title/description
@@ -203,6 +203,7 @@ class StepContext:
         downloads_path: str | None = None,
         profile_dir: str | None = None,
         use_cdp: bool | None = None,
+        account: str = "",
         block_media: bool = False,
     ) -> BrowserAutomation:
         """站点: amazon -> AMZ_PROFILE, sellersprite -> SS_PROFILE。
@@ -235,12 +236,15 @@ class StepContext:
                 cdp_url = None
             # 2026-11-13: 配置里已不再保留 SS_CDP_URL —— 由系统自动分配空闲 CDP 端口
             #   Web 端启动时已注入；这里兜住 CLI(main.py run) 等其它入口。
-            if not cdp_url and use_cdp is not False:
+            if not cdp_url and use_cdp is not False and not self.dry_run:
+                user = os.environ.get("PIPELINE_WORKBENCH_USER", "").strip()
                 try:
                     from core.ss_lock import pick_port
-                    cdp_url = 'http://127.0.0.1:%d' % pick_port('')
+                    cdp_url = 'http://127.0.0.1:%d' % (pick_port(user, profile_dir=profile) if user else pick_port(''))
                     self.config.set('SS_CDP_URL', cdp_url)
                 except Exception as exc:
+                    if user:
+                        raise StepFailedError(f"工作台浏览器端口分配失败: {exc}") from exc
                     self.log.warning("卖家精灵 CDP 自动分配失败，回退有头浏览器: %s: %s",
                                      type(exc).__name__, exc)
                     cdp_url = None
@@ -266,7 +270,7 @@ class StepContext:
             res = resource_key(cdp_url or "", profile)
             return SsBrowserLease(browser, wait_seconds=wait, label=label,
                                   log=self.log.info, warn=self.log.warning,
-                                  resource=res, account=primary_account(self.config))
+                                  resource=res, account=account or primary_account(self.config))
         slot = self.amz_slot()
         profile = profile_dir or ((slot or {}).get("profile_dir") or self.paths.profile_amz())
         return BrowserAutomation(

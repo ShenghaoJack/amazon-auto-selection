@@ -108,7 +108,7 @@ def _render_season_google_svg(chart):
 
 
 def render_html(cat, data):
-    from tools.step15_indicator_assessment import BUSINESS_MEANINGS, summarize_four_dimensions
+    from tools.step15_indicator_assessment import BUSINESS_MEANINGS, SIX_TIER_CRITERIA, summarize_four_dimensions
     rows = data.get("指标") or []
     advice = data.get("建议") or []
     unit = next((str(r.get("单位") or "").split("/")[0] for r in rows if r.get("指标") == "类目GMV估算"), "")
@@ -208,6 +208,26 @@ def render_html(cat, data):
                 description += "<br>计算口径：" + _text(formula)
             parts.append(f"<tr><td>{_text(name)}</td><td>{description}</td></tr>")
         parts.append("</tbody></table>")
+    four_dim_app = data.get("四维度拆解") or (summarize_four_dimensions(rows) if rows else {})
+    matched_tier = str((four_dim_app or {}).get("参考档位") or "").strip()
+    criteria = (four_dim_app or {}).get("六档判定标准") or SIX_TIER_CRITERIA
+    parts.append("<h2>附录｜类目进入六档判定标准</h2>")
+    parts.append("<p class='note'>按优先级从上到下依次匹配；基于 A1 需求底盘、A2 经营约束、B 垄断与自营控盘、C 评价与冷启动壁垒、D 新品窗口五项独立定级判定。</p>")
+    parts.append("<table><colgroup><col style='width:8%'><col style='width:18%'><col style='width:46%'><col style='width:28%'></colgroup>"
+                 "<thead><tr><th>优先级</th><th>结论档位</th><th>触发条件</th><th>建议行动边界</th></tr></thead><tbody>")
+    for item in criteria:
+        tier_name = str(item.get("档位") or "")
+        row_style = " style='background:#eef6ff;font-weight:600'" if matched_tier and tier_name == matched_tier else ""
+        tier_label = f"{tier_name}（当前）" if matched_tier and tier_name == matched_tier else tier_name
+        parts.append(
+            f"<tr{row_style}>"
+            f"<td>{_text(item.get('优先级', ''))}</td>"
+            f"<td>{_text(tier_label)}</td>"
+            f"<td>{_text(item.get('触发条件', ''))}</td>"
+            f"<td>{_text(item.get('行动边界', ''))}</td>"
+            "</tr>"
+        )
+    parts.append("</tbody></table>")
     return "".join(parts) + "</html>"
 
 

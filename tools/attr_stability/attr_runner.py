@@ -236,6 +236,7 @@ class CallableProducer(Producer):
         compact_attributes: Optional[Sequence[str]] = None,
         compact_prompt_text: Optional[str] = None,
         adjudication_hints: Optional[Mapping[str, str]] = None,
+        attr_groups: Optional[Sequence[Mapping[str, Any]]] = None,
     ):
         import threading
         self.fn = fn
@@ -260,10 +261,34 @@ class CallableProducer(Producer):
             raise ValueError("压缩属性名不能重复")
         self.compact_attributes = names
         self._compact_codes = {"p%d" % (i + 1): name for i, name in enumerate(names)}
+        # 按维度拆批（可选，仅在 len(attr_groups) > 1 时启用，降低单次 Prompt 属性数、提升注意力）
+        # ★ 2026-12-17: 各组编号改为**跨组全局唯一**（p1..p15、p16..p25 …）。原实现每组都从 p1 重新编号，
+        #   模型常按全量属性继续编号或串组，触发「压缩标注出现未知编号」→ 回退普通格式重跑该批（多花一次调用）。
+        self.attr_groups: list[dict[str, Any]] = []
+        if attr_groups and len(attr_groups) > 1:
+            next_code = 1
+            for idx, g in enumerate(attr_groups, 1):
+                g_attrs = [str(n).strip() for n in (g.get("attributes") or []) if str(n).strip()]
+                if not g_attrs:
+                    continue
+                codes = {}
+                for name in g_attrs:
+                    codes["p%d" % next_code] = name
+                    next_code += 1
+                self.attr_groups.append({
+                    "label": str(g.get("label") or f"组{idx}"),
+                    "attributes": g_attrs,
+                    "prompt_text": str(g.get("prompt_text") or self.prompt_text),
+                    "compact_prompt_text": g.get("compact_prompt_text"),
+                    "codes": codes,
+                })
+            if len(self.attr_groups) <= 1:
+                self.attr_groups = []
 
     # ------------------------------------------------------------ 提示词
     def build_prompt(self, chunk_rows: Sequence[Mapping[str, Any]],
-                     retry_brief: Optional[str], *, compact: bool = True) -> str:
+                     retry_brief: Optional[str], *, compact: bool = True,
+                     group: Optional[Mapping[str, Any]] = None) -> str:
         if self.input_fields is not None:
             rows_out = [
                 {f: r.get(f, "") for f in self.input_fields}
@@ -271,9 +296,12 @@ class CallableProducer(Producer):
             ]
         else:
             rows_out = list(chunk_rows)
-        base_prompt = self.compact_prompt_text if compact and self._compact_codes and self.compact_prompt_text is not None else self.prompt_text
+        codes = group["codes"] if group is not None else self._compact_codes
+        c_prompt = group["compact_prompt_text"] if group is not None else self.compact_prompt_text
+        f_prompt = group["prompt_text"] if group is not None else self.prompt_text
+        base_prompt = c_prompt if compact and codes and c_prompt is not None else f_prompt
         parts = [base_prompt.rstrip(), ""]
-        if compact and self._compact_codes:
+        if compact and codes:
             parts += [
                 "## 本次输出格式覆盖说明（仅改变编码，判断规则和证据要求不变）",
                 "本次 attributes 不使用属性名、_来源、_依据三个平铺键。"
@@ -281,9 +309,9 @@ class CallableProducer(Producer):
                 "其值必须是严格三元素数组 [属性值, 来源, 依据]，顺序不可变。"
                 "保留真实依据和来源，未明确也必须给依据；不要省略或猜测。"
                 "xl_row、category_check及其他行级字段仍按原要求输出。",
-                "属性编号映射：" + json.dumps(self._compact_codes, ensure_ascii=False, separators=(",", ":")),
+                "属性编号映射：" + json.dumps(codes, ensure_ascii=False, separators=(",", ":")),
                 '格式示例：{"rows":[{"xl_row":2,"category_check":{"判定":"属于本类目","信号":[]},'
-                '"attributes":{"p1":["未明确","","原文未提及该属性"]}}]}。'
+                '"attributes":{"' + next(iter(codes)) + '":["未明确","","原文未提及该属性"]}}]}。'
                 "示例仅展示一个属性，实际必须覆盖映射中的全部编号。", "",
             ]
         parts += ["## 输入（本次要标注的行）", "",
@@ -294,9 +322,12 @@ class CallableProducer(Producer):
             parts += ["## 上一轮未通过结构闸门，本次必须修正", "", retry_brief, ""]
         return "\n".join(parts)
 
-    def _decode_compact_rows(self, rows):
+    def _decode_compact_rows(self, rows, codes: Optional[Mapping[str, str]] = None,
+                             attr_names: Optional[Sequence[str]] = None):
         """解码三元组；无效编号或结构触发回退，缺失属性仍由既有闸门检查。"""
-        if not self._compact_codes:
+        active_codes = codes if codes is not None else self._compact_codes
+        active_attrs = attr_names if attr_names is not None else self.compact_attributes
+        if not active_codes:
             return rows
         decoded = []
         for row in rows:
@@ -306,10 +337,10 @@ class CallableProducer(Producer):
             flat = {}
             for key, value in attrs.items():
                 code = str(key)
-                if code in self._compact_codes:
+                if code in active_codes:
                     if not isinstance(value, list) or len(value) != 3:
                         raise ValueError("压缩标注的属性必须包含值、来源和依据")
-                    name = self._compact_codes[code]
+                    name = active_codes[code]
                     for dest, item in zip((name, name + "_来源", name + "_依据"), value):
                         if dest in flat:
                             raise ValueError("压缩标注出现重复属性")
@@ -317,7 +348,7 @@ class CallableProducer(Producer):
                 else:
                     if re.match(r"^p\d+(?:_|$)", code):
                         raise ValueError("压缩标注出现未知编号")
-                    if code in self.compact_attributes and isinstance(value, list):
+                    if code in active_attrs and isinstance(value, list):
                         raise ValueError("压缩标注使用了属性名而非编号")
                     if code in flat:
                         raise ValueError("压缩标注出现重复属性")
@@ -667,32 +698,35 @@ class CallableProducer(Producer):
         with sem:
             return self.fn(prompt)
 
-    def _produce_chunk(self, chunk, run_tag: str,
-                       retry_brief: Optional[str]) -> dict[int, Mapping[str, Any]]:
-        """产出一个 chunk; 输出被截断时**自动拆成两半递归重试**(直到单行或成功)。"""
+    def _produce_chunk_single(self, chunk, run_tag: str,
+                              retry_brief: Optional[str],
+                              group: Optional[Mapping[str, Any]] = None) -> dict[int, Mapping[str, Any]]:
+        """产出单个属性组（或全量属性）的一批行；输出截断时自动拆半递归重试。"""
         if not chunk:
             return {}
-        prompt = self.build_prompt(chunk, retry_brief)
+        prompt = self.build_prompt(chunk, retry_brief, group=group)
         try:
             got = self._call_fn(prompt)
         except Exception as exc:  # noqa: BLE001 — 截断才拆批, 其余原样抛出
             if self._is_truncation(exc) and len(chunk) > 1:
                 mid = len(chunk) // 2
                 out: dict[int, Mapping[str, Any]] = {}
-                out.update(self._produce_chunk(chunk[:mid], run_tag, retry_brief))
-                out.update(self._produce_chunk(chunk[mid:], run_tag, retry_brief))
+                out.update(self._produce_chunk_single(chunk[:mid], run_tag, retry_brief, group=group))
+                out.update(self._produce_chunk_single(chunk[mid:], run_tag, retry_brief, group=group))
                 return out
             raise
         got_rows = got if isinstance(got, list) else (got or {}).get("rows", [])
         if not isinstance(got_rows, list):
             raise ValueError("生产者返回结构异常：%s" % type(got).__name__)
-        if self._compact_codes:
+        active_codes = group["codes"] if group is not None else self._compact_codes
+        active_attrs = group["attributes"] if group is not None else self.compact_attributes
+        if active_codes:
             try:
-                got_rows = self._decode_compact_rows(got_rows)
+                got_rows = self._decode_compact_rows(got_rows, codes=active_codes, attr_names=active_attrs)
             except ValueError as exc:
                 if self.log:
                     self.log("   %s 压缩输出格式无效，回退普通格式重试: %s" % (run_tag, exc))
-                fallback = self._call_fn(self.build_prompt(chunk, retry_brief, compact=False))
+                fallback = self._call_fn(self.build_prompt(chunk, retry_brief, compact=False, group=group))
                 got_rows = fallback if isinstance(fallback, list) else (fallback or {}).get("rows", [])
                 if not isinstance(got_rows, list):
                     raise ValueError("普通格式回退返回结构异常")
@@ -711,6 +745,25 @@ class CallableProducer(Producer):
                 raise ValueError("生产者返回重复行号: %s" % rid)
             out[rid] = {**row, "xl_row": rid}
         return out
+
+    def _produce_chunk(self, chunk, run_tag: str,
+                       retry_brief: Optional[str]) -> dict[int, Mapping[str, Any]]:
+        """产出一个 chunk; 启用按维度属性拆批时逐组标注并按 xl_row 合并。"""
+        if not chunk:
+            return {}
+        if not self.attr_groups:
+            return self._produce_chunk_single(chunk, run_tag, retry_brief, group=None)
+        merged: dict[int, dict[str, Any]] = {}
+        for group in self.attr_groups:
+            part = self._produce_chunk_single(chunk, run_tag, retry_brief, group=group)
+            for rid, row in part.items():
+                if rid not in merged:
+                    merged[rid] = {**dict(row), "attributes": dict(row.get("attributes") or {})}
+                else:
+                    merged[rid]["attributes"].update(row.get("attributes") or {})
+                    if not merged[rid].get("category_check") and row.get("category_check"):
+                        merged[rid]["category_check"] = row["category_check"]
+        return merged
 
     def _produce_chunks(self, chunk_list, run_tag: str,
                         retry_brief: Optional[str],
@@ -788,6 +841,8 @@ class CallableProducer(Producer):
                               "context": self.cache_context}
         if self.compact_attributes:
             payload_data["compact_attributes_v1"] = self.compact_attributes
+        if self.attr_groups:
+            payload_data["attr_groups_v1"] = [[g["label"], g["attributes"]] for g in self.attr_groups]
             payload_data["compact_prompt_text"] = self.compact_prompt_text
         payload = json.dumps(payload_data, sort_keys=True, ensure_ascii=False, default=str)
         if brief:
