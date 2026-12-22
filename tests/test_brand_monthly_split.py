@@ -723,7 +723,7 @@ def test_live_adapters_step10_cache_and_mcp_monthly_fetch(tmp_path):
     # 2. 网页按月导出（不走 MCP 兜底）+ 二次调用命中本地月度缓存
     from tools.brand_monthly_split import live_adapters as _la
     browser_calls = []
-    def _fake_browser_exports(_ctx, pending_months, _out_dir, *, log=None, fresh=False):
+    def _fake_browser_exports(_ctx, pending_months, _out_dir, *, log=None, fresh=False, on_month_done=None):
         browser_calls.append({m: list(v) for m, v in pending_months.items()})
         return {
             m: [

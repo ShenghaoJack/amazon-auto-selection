@@ -132,6 +132,36 @@ def test_history_batch_size_defaults_to_1000_matching_step12(tmp_path, ctx, sell
     assert [len(c.args[4]) for c in seller._submit_group_real.call_args_list] == [1000, 1]
 
 
+def test_history_persists_completed_months_before_raising_so_resume_skips_them(tmp_path, ctx, seller):
+    from core.errors import StepFailedError
+    m1, m2 = "2026-02", "2026-03"
+    calls = []
+
+    def submit_m1_ok_m2_fail(_ctx, *a, **k):
+        m = _ctx.config.get("COMPETITOR_MONTH")
+        calls.append(m)
+        if m == m2:
+            raise RuntimeError("我的导出 0 行")
+        return "task"
+
+    seller._submit_group_real.side_effect = submit_m1_ok_m2_fail
+    with pytest.raises(StepFailedError, match=m2):
+        live.fetch_live_monthly_ss_records(ctx, ["C1"], [m1, m2], tmp_path, fresh=True)
+    # 即使 m2 失败，已完成月份 m1 必须已落盘月度缓存
+    assert (tmp_path / "14_4_monthly_ss" / f"{m1}.json").is_file()
+    assert (tmp_path / "14_4_monthly_ss" / f"{m1}.queried.json").is_file()
+    assert not (tmp_path / "14_4_monthly_ss" / f"{m2}.json").is_file()
+
+    # 恢复后 resume(fresh=False)：只补导 m2，不再重复导出 m1
+    import shutil
+    shutil.rmtree(tmp_path / "14_4_raw_exports", ignore_errors=True)
+    calls.clear()
+    seller._submit_group_real.side_effect = lambda _ctx, *a, **k: (calls.append(_ctx.config.get("COMPETITOR_MONTH")) or "task")
+    rows = live.fetch_live_monthly_ss_records(ctx, ["C1"], [m1, m2], tmp_path, fresh=False)
+    assert calls == [m2]
+    assert {r["month"] for r in rows} == {m1, m2}
+
+
 def test_traffic_ignores_step11_month_json_and_completed_groups(tmp_path, ctx, monkeypatch):
     out = tmp_path / "expand"
     cache = out / "14_5_monthly_traffic" / f"{MONTH}.json"

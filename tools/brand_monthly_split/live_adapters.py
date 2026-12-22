@@ -867,7 +867,8 @@ def _download_and_extract_with_retry(
 
 def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                            *, log: Callable[[str], None] | None = None,
-                           batch_size: int | None = None, fresh: bool = False) -> dict[str, list[dict]]:
+                           batch_size: int | None = None, fresh: bool = False,
+                           on_month_done: Callable[[str, list[dict]], None] | None = None) -> dict[str, list[dict]]:
     """网页导出: 用「查竞品」按 ASIN 批量导出各月（对齐步骤12 每批上限1000 + 主/备多账号切换）。"""
     from datetime import datetime
     from core.errors import StepFailedError
@@ -923,6 +924,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                     ctx.config.set("COMPETITOR_MONTH", month)
                     month_tasks: list[dict] = []
                     remaining_chunks: list[str] = []
+                    month_failed = False
                     for bi, start in enumerate(range(0, len(asins), batch_size), 1):
                         chunk = asins[start:start + batch_size]
                         if quota_hit:
@@ -950,6 +952,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                         except Exception as exc:  # noqa: BLE001 - 记录失败月份，全部月份尝试完后统一抛错不静默丢数
                             if "[MONTH_FALLBACK_CONFIRM]" in str(exc):
                                 raise
+                            month_failed = True
                             msg = f"{month}: 网页提交失败({type(exc).__name__}: {exc})"
                             errors.append(msg)
                             if log:
@@ -965,6 +968,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                             for t in month_tasks:
                                 xlsx = _find_task_xlsx(export_dir, t["task_name"])
                                 if xlsx is None:
+                                    month_failed = True
                                     msg = f"{month}: 未找到任务 {t['task_name']} 的导出文件"
                                     errors.append(msg)
                                     if log:
@@ -981,6 +985,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                                 if log:
                                     log(f"历史月 {month} 网页导出解析新增 {added} 条(该月累计 {len(out.get(month, []))} 条)")
                         except Exception as exc:  # noqa: BLE001 - 记录失败月份，避免静默缺数据
+                            month_failed = True
                             msg = f"{month}: 下载/解析失败({type(exc).__name__}: {exc})"
                             errors.append(msg)
                             if log:
@@ -988,6 +993,8 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
 
                     if quota_hit and remaining_chunks:
                         next_pending.append((month, remaining_chunks))
+                    elif not month_failed and not remaining_chunks and on_month_done is not None:
+                        on_month_done(month, list(out.get(month, [])))
 
                 pending_months = next_pending
         if pending_months:
@@ -1079,10 +1086,24 @@ def fetch_live_monthly_ss_records(
         need[month] = remaining
         queried_by_month[month] = {norm_asin(r.get("asin")) for r in rows if norm_asin(r.get("asin"))}
 
-    # 阶段2: 网页导出(一次会话跑完所有缺数据的月份；不再走 MCP 兜底)
+    # 阶段2: 网页导出(一次会话跑完所有缺数据的月份；每完成1个月立即落盘月度缓存，防中途失败丢进度)
+    def _persist_month(month: str, recs: list[dict]) -> None:
+        existing_asins = {norm_asin(r.get("asin")) for r in per_month.get(month, []) if norm_asin(r.get("asin"))}
+        for r in recs:
+            a = norm_asin(r.get("asin"))
+            if a and a not in existing_asins:
+                existing_asins.add(a)
+                per_month.setdefault(month, []).append(r)
+        write_json_atomic(cache_dir / f"{month}.json", per_month.setdefault(month, []))
+        merged_q = sorted(queried_by_month.get(month, set()) | set(clean_asins))
+        queried_by_month[month] = set(merged_q)
+        write_json_atomic(cache_dir / f"{month}.queried.json", {"month": month, "queried_asins": merged_q})
+
     pending_months = {m: v for m, v in need.items() if v}
     if browser_first and pending_months and not getattr(ctx, "dry_run", False):
-        got = _browser_month_exports(ctx, pending_months, out_dir, log=log, fresh=fresh)
+        got = _browser_month_exports(
+            ctx, pending_months, out_dir, log=log, fresh=fresh, on_month_done=_persist_month
+        )
         for month, recs in got.items():
             if not recs:
                 continue

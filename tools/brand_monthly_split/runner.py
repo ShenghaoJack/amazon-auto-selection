@@ -55,8 +55,15 @@ def collect_after_review(ctx, *, reuse_completed=False, log=None) -> Path:
         done = [x for x in SUBTASK_IDS if branch._ready(x)]
         log("品牌扩搜 14.1–14.6 续跑判定: 已完成/可用=%s，将从 %s 开始" % (",".join(done) or "无", start or "全部复用"))
     if start:
+        prev_status = str((branch.data.get("subtasks") or {}).get(start, {}).get("status") or "")
+        same_branch_resume = bool(
+            branch.previous.get("input_sha256") == branch.digest
+            and prev_status in ("FAILED", "RUNNING", "INTERRUPTED")
+        )
         branch.begin(start)
-        result = run_isolated_pipeline(branch.cfg, from_subtask=start, live=True, live_ctx=ctx, resume=False)
+        result = run_isolated_pipeline(
+            branch.cfg, from_subtask=start, live=True, live_ctx=ctx, resume=same_branch_resume
+        )
         path = Path(result["14.6"]["files"]["monthly_workbook"])
     else:
         path = monthly_path(branch.cfg.cat_root)
