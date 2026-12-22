@@ -868,7 +868,7 @@ def _download_and_extract_with_retry(
 def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                            *, log: Callable[[str], None] | None = None,
                            batch_size: int | None = None, fresh: bool = False,
-                           on_month_done: Callable[[str, list[dict]], None] | None = None) -> dict[str, list[dict]]:
+                           on_month_done: Callable[[str, list[dict], list[str]], None] | None = None) -> dict[str, list[dict]]:
     """网页导出: 用「查竞品」按 ASIN 批量导出各月（对齐步骤12 每批上限1000 + 主/备多账号切换）。"""
     from datetime import datetime
     from core.errors import StepFailedError
@@ -940,6 +940,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                                 "task_name": task,
                                 "submitted_at": datetime.now().isoformat(timespec="seconds"),
                                 "month": month,
+                                "asins": list(chunk),
                             })
                             if log:
                                 log(f"网页导出已提交 {month} 批次 {bi}（{len(chunk)} ASIN）→ {task}")
@@ -959,6 +960,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                                 log(f"历史月 {msg}，跳过该月剩余批次")
                             break
 
+                    completed_asins: list[str] = []
                     if month_tasks:
                         try:
                             _download_and_extract_with_retry(
@@ -982,6 +984,7 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                                         seen.add(rec["asin"])
                                         out.setdefault(month, []).append(rec)
                                         added += 1
+                                completed_asins.extend(t.get("asins") or [])
                                 if log:
                                     log(f"历史月 {month} 网页导出解析新增 {added} 条(该月累计 {len(out.get(month, []))} 条)")
                         except Exception as exc:  # noqa: BLE001 - 记录失败月份，避免静默缺数据
@@ -991,10 +994,10 @@ def _browser_month_exports(ctx, need_by_month: dict[str, list[str]], out_dir,
                             if log:
                                 log(f"历史月 {msg}")
 
+                    if completed_asins and on_month_done is not None:
+                        on_month_done(month, list(out.get(month, [])), completed_asins)
                     if quota_hit and remaining_chunks:
                         next_pending.append((month, remaining_chunks))
-                    elif not month_failed and not remaining_chunks and on_month_done is not None:
-                        on_month_done(month, list(out.get(month, [])))
 
                 pending_months = next_pending
         if pending_months:
@@ -1054,9 +1057,10 @@ def fetch_live_monthly_ss_records(
         m_cache = cache_dir / f"{month}.json"
         q_cache = cache_dir / f"{month}.queried.json"
         cached = None if fresh else read_json(m_cache, default=None)
-        if isinstance(cached, list) and cached:
-            q_meta = read_json(q_cache, default=None)
-            if isinstance(q_meta, dict) and isinstance(q_meta.get("queried_asins"), list):
+        q_meta = None if fresh else read_json(q_cache, default=None)
+        has_queried = isinstance(q_meta, dict) and isinstance(q_meta.get("queried_asins"), list) and bool(q_meta["queried_asins"])
+        if isinstance(cached, list) and (cached or has_queried):
+            if has_queried:
                 q_set = {norm_asin(a) for a in q_meta["queried_asins"] if norm_asin(a)}
             else:
                 q_set = {norm_asin(r.get("asin")) for r in cached if isinstance(r, dict) and norm_asin(r.get("asin"))}
@@ -1086,8 +1090,8 @@ def fetch_live_monthly_ss_records(
         need[month] = remaining
         queried_by_month[month] = {norm_asin(r.get("asin")) for r in rows if norm_asin(r.get("asin"))}
 
-    # 阶段2: 网页导出(一次会话跑完所有缺数据的月份；每完成1个月立即落盘月度缓存，防中途失败丢进度)
-    def _persist_month(month: str, recs: list[dict]) -> None:
+    # 阶段2: 网页导出(一次会话跑完所有缺数据的月份；每完成1批/1个月立即落盘已查 ASIN 与数据，防中途失败丢进度)
+    def _persist_month(month: str, recs: list[dict], queried_chunk: list[str]) -> None:
         existing_asins = {norm_asin(r.get("asin")) for r in per_month.get(month, []) if norm_asin(r.get("asin"))}
         for r in recs:
             a = norm_asin(r.get("asin"))
@@ -1095,7 +1099,8 @@ def fetch_live_monthly_ss_records(
                 existing_asins.add(a)
                 per_month.setdefault(month, []).append(r)
         write_json_atomic(cache_dir / f"{month}.json", per_month.setdefault(month, []))
-        merged_q = sorted(queried_by_month.get(month, set()) | set(clean_asins))
+        chunk_clean = {norm_asin(a) for a in queried_chunk if norm_asin(a)}
+        merged_q = sorted(queried_by_month.get(month, set()) | chunk_clean)
         queried_by_month[month] = set(merged_q)
         write_json_atomic(cache_dir / f"{month}.queried.json", {"month": month, "queried_asins": merged_q})
 

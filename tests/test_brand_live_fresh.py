@@ -162,6 +162,46 @@ def test_history_persists_completed_months_before_raising_so_resume_skips_them(t
     assert {r["month"] for r in rows} == {m1, m2}
 
 
+def test_history_partial_batch_persists_batch1_and_zero_record_month_hits_cache(tmp_path, ctx, seller):
+    import shutil
+    from core.errors import StepFailedError
+
+    # 1) 单月多批（1001 ASIN = 1000 + 1）：第1批成功、第2批失败 → 续跑只补第2批（1个ASIN），不重导第1批
+    asins = [f"B0{i:08d}" for i in range(1001)]
+    submitted_lens = []
+    def fail_on_second_batch(_ctx, _b, _p, _site, chunk, is_first_group=False):
+        submitted_lens.append(len(chunk))
+        if len(submitted_lens) == 2:
+            raise RuntimeError("第2批提交失败")
+        return "task"
+    seller._submit_group_real.side_effect = fail_on_second_batch
+    with pytest.raises(StepFailedError, match=MONTH):
+        live.fetch_live_monthly_ss_records(ctx, asins, [MONTH], tmp_path / "p1", fresh=True)
+    assert submitted_lens == [1000, 1]
+    q_meta = json.loads((tmp_path / "p1" / "14_4_monthly_ss" / f"{MONTH}.queried.json").read_text(encoding="utf-8"))
+    assert len(q_meta["queried_asins"]) == 1000
+
+    shutil.rmtree(tmp_path / "p1" / "14_4_raw_exports", ignore_errors=True)
+    submitted_lens.clear()
+    seller._submit_group_real.side_effect = lambda _ctx, _b, _p, _site, chunk, is_first_group=False: (
+        submitted_lens.append(len(chunk)) or "task"
+    )
+    live.fetch_live_monthly_ss_records(ctx, asins, [MONTH], tmp_path / "p1", fresh=False)
+    assert submitted_lens == [1]
+
+    # 2) 某月成功但 0 条记录（[] + .queried.json）：续跑应直接命中缓存，不再重复导出
+    zero_dir = tmp_path / "p_zero"
+    cache_dir = zero_dir / "14_4_monthly_ss"
+    cache_dir.mkdir(parents=True)
+    (cache_dir / f"{MONTH}.json").write_text("[]", encoding="utf-8")
+    (cache_dir / f"{MONTH}.queried.json").write_text(
+        json.dumps({"month": MONTH, "queried_asins": ["B000000001"]}), encoding="utf-8"
+    )
+    submitted_lens.clear()
+    rows = live.fetch_live_monthly_ss_records(ctx, ["B000000001"], [MONTH], zero_dir, fresh=False)
+    assert rows == [] and submitted_lens == []
+
+
 def test_traffic_ignores_step11_month_json_and_completed_groups(tmp_path, ctx, monkeypatch):
     out = tmp_path / "expand"
     cache = out / "14_5_monthly_traffic" / f"{MONTH}.json"
