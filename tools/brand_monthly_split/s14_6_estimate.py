@@ -1127,6 +1127,7 @@ def run_plan_e_estimation(
         "month_summaries": month_summaries,
         "audit_row_count": len(all_audit_rows),
         "manual_row_count": len(all_manual_rows),
+        "audit_workbook": saved_aud.name,
     }
     p_sum = out_path / "estimate_summary.json"
     write_json_atomic(p_sum, summary_doc)

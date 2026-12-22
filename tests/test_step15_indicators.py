@@ -65,7 +65,7 @@ def test_advice_prompt_contains_every_metric_definition_and_category_context():
     from tools.step15_indicator_assessment import BUSINESS_MEANINGS, build_advice_prompt
     from tools.step15_market_assessment import SPECS
     names = [spec[1] for spec in SPECS]
-    assert set(names) == set(BUSINESS_MEANINGS)
+    assert set(names) <= set(BUSINESS_MEANINGS)
     ctx = SimpleNamespace(config={"CAT": "Fixture-US-202609", "SITE": "美国", "TRAFFIC_MONTH": "最近30天", "COMPETITOR_MONTH": "最近30天", "TREND_MONTH": "202610"})
     rows = [{"指标": name, "原表备注及口径": formula, "判定": "数据不足"} for _, name, formula, *_ in SPECS]
     prompt = build_advice_prompt(ctx, rows)

@@ -890,7 +890,7 @@ def build_advice_prompt(ctx, rows):
               "4) 低风险条件进入：轻度中间态——A1成立、A2不超过轻度约束、B与C至多1维为中度（另一维无明显压力或轻度）、且D不缺新品窗口，需结合常规差异化/供应链条件进入；"
               "5) 中风险条件进入：中等压力中间态——A1成立、B/C无极端压制且未触发高风险/暂不建议，包括：①B与C双维中度；②A2为中度约束；③B/C仅轻中度但D无窗口；④单维重度（非极端）但另一维可控、经营约束≤轻度且D为有窗口；⑤单纯A2高约束但核心需求健康、竞争可控且D有窗口；"
               "6) 高风险条件进入：高门槛强警示中间态——A1成立且未触发‘暂不建议进入’，包括：①B或C存在单维极端压制（且D有窗口）；②重度+中度叠加（D有窗口或弱窗口）；③单维重度叠加弱窗口或中/高经营约束；④A2高约束叠加B/C中度或窗口偏弱；须明确提示人工复核‘新品窗口是否由第三方新卖家而非头部大牌/自营贡献’、价格带/BuyBox/专利壁垒及毛利与资金周转。"
-              "原则上遵循数据中‘判定边界参考’给出的参考档位；若因指标间存在压倒性抵消确需调整一档，必须在建议中明确给出定量理由。"
+              "【强制锁定结论档位】‘建议’开头的结论标签必须严格等于数据中‘判定边界参考.参考档位’给出的档位（禁止自行升级、降级或改写档位），正文围绕该档位的触发依据、关键指标与行动边界展开。"
               "【输出格式与稳定篇幅硬性要求】："
               "建议：必须严格以‘可进入：’‘低风险条件进入：’‘中风险条件进入：’‘高风险条件进入：’‘暂不建议进入：’或‘数据不足无法判断：’之一开头，紧跟一段80-140字完整判断，"
               "依次包含：①按四维度串联判定原因（A需求底盘/B垄断控盘/C评价壁垒/D新品窗口定级）及分板块达标概览（需求端X/Y达标、竞争端A/B达标）；②决定该档位的2-4个最关键指标及实际值；③明确行动边界"
@@ -919,6 +919,7 @@ def advice(ctx, rows):
     decision = rule_decision(rows)
     if ctx.dry_run:
         return [{"项目": "指标概况", "内容": decision}, {"项目": "AI建议", "内容": "dry-run 未调用模型"}]
+    expected_tier = str(_summarize_assessment(rows).get("判定边界参考", {}).get("参考档位") or "").strip()
     prompt = build_advice_prompt(ctx, rows)
     for attempt in range(2):
         try:
@@ -930,6 +931,15 @@ def advice(ctx, rows):
             if bare_check in _ADVICE_TIERS:
                 prompt += "\n请重新回答：‘建议’字段严禁只输出结论标签，必须按‘结论标签：80-140字完整判断（分板块达标概览+核心指标证据+明确行动边界）’格式输出。"
                 raise ValueError("AI 建议仅含结论标签，缺少理由说明")
+            matched_tier = next((t for t in _ADVICE_TIERS if advice_text.startswith(t)), "")
+            if expected_tier in _ADVICE_TIERS and matched_tier and matched_tier != expected_tier:
+                if attempt == 0:
+                    prompt += (
+                        f"\n请重新回答：规则判定档位已锁定为「{expected_tier}」，严禁自行改为「{matched_tier}」；"
+                        f"请严格以「{expected_tier}：」开头重新输出完整判断。"
+                    )
+                    raise ValueError(f"AI 建议档位({matched_tier})与规则档位({expected_tier})不一致")
+                advice_text = expected_tier + advice_text[len(matched_tier):]
             if not isinstance(result.get("主要风险"), list) or not all(isinstance(x, str) for x in result["主要风险"]):
                 raise ValueError("AI 返回缺少主要风险列表或格式错误")
             content = json.dumps({key: result.get(key) for key in ("建议", "主要依据", "主要风险", "待验证")}, ensure_ascii=False)

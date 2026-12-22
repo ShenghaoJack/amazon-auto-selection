@@ -74,15 +74,21 @@ def _resolve_audit_path(source: Path) -> Path:
         p = Path(configured)
         if p.is_file():
             return p
+    sum_path = source.with_name("estimate_summary.json")
+    if sum_path.is_file():
+        sum_aud = str(_read_json(sum_path).get("audit_workbook") or "").strip()
+        if sum_aud:
+            cand = source.with_name(Path(sum_aud).name)
+            if cand.is_file():
+                return cand
     default = source.with_name("月度拆分审计记录.xlsx")
-    if default.is_file():
+    candidates = [p for p in source.parent.glob("月度拆分审计记录*.xlsx") if not p.name.startswith("~$")]
+    if not candidates:
         return default
-    candidates = sorted(
-        source.parent.glob("月度拆分审计记录*.xlsx"),
-        key=lambda x: x.stat().st_mtime,
-        reverse=True,
-    )
-    return candidates[0] if candidates else default
+    if sum_path.is_file():
+        anchor = sum_path.stat().st_mtime
+        return min(candidates, key=lambda x: abs(x.stat().st_mtime - anchor))
+    return max(candidates, key=lambda x: x.stat().st_mtime)
 
 
 def _audit(path):

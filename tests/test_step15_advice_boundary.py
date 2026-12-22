@@ -352,3 +352,58 @@ def test_isolated_review_barrier_2x_to_4x_downgraded_to_medium_when_big_and_old_
     assert res_ext["四维度评估"]["C_评价与冷启动壁垒"]["评级"] == "重度"
     assert res_ext["判定边界参考"]["参考档位"] == "高风险条件进入"
 
+
+def test_advice_locks_tier_to_rule_and_retries_on_mismatch():
+    """回归：AI 擅自改档时必须重试纠正，若二次仍不符则强制对齐规则档位，杜绝与附录表冲突。"""
+    rows = [
+        _row("市场需求", "核心词搜索量", "cat feeder: 100000", "达标", "> 30000 次/月"),
+        _row("市场需求", "核心词数量", 4, "达标", "> 2 个"),
+        _row("市场需求", "CPC竞价", "最高 $1.50", "达标", "< 3 美元"),
+        _row("市场需求", "平均客单价", 71.6, "达标", "> 35 美元"),
+        _row("市场需求", "月需求量估算", 800, "达标", "≥ 500 件/变体/月"),
+        _row("市场需求", "类目GMV估算", 17000000.0, "达标", "≥ 100000 美元/月"),
+        _row("市场需求", "趋势方向（站内）", "上升", "达标", "上升"),
+        _row("市场需求", "趋势方向（Google）", "上升", "达标", "上升"),
+        _row("市场需求", "季节波动系数", 1.2, "达标", "< 2"),
+        _row("竞争格局", "头部链接销售额占比", 20.0, "达标", "< 40%"),
+        _row("竞争格局", "头部品牌集中度", 45.0, "达标", "< 55%"),
+        _row("竞争格局", "卖家集中度", 45.0, "达标", "< 55%"),
+        _row("竞争格局", "VC卖家占比", 24.3, "不达标", "< 20%"),
+        _row("竞争格局", "大卖占比", 54.3, "不达标", "< 50%"),
+        _row("竞争格局", "评论壁垒", 10676, "不达标", "< 5000"),
+        _row("竞争格局", "老品占比", 35.0, "达标", "< 60%"),
+        _row("竞争格局", "评分", 4.3, "达标", "≥ 4.0"),
+        _row("竞争格局", "新卖家占比", 20.0, "达标", "≥ 10%"),
+        _row("竞争格局", "新品销额占比", 34.9, "达标", "≥ 15%"),
+    ]
+    assert _summarize_assessment(rows)["判定边界参考"]["参考档位"] == "中风险条件进入"
+
+    class Log:
+        def warning(self, *args): pass
+
+    # 1) 首次擅自升级为高风险 → 自动重试并带锁定提示，二次输出正确档位
+    seen_prompts = []
+    replies = iter([
+        {"建议": "高风险条件进入：评论壁垒高，需核查。", "主要依据": ["市场需求：达标", "竞争格局：承压"], "主要风险": ["评论壁垒高"], "待验证": ["核查新品"]},
+        {"建议": "中风险条件进入：单维重度但另一维可控且有窗口。", "主要依据": ["市场需求：达标", "竞争格局：承压"], "主要风险": ["评论壁垒高"], "待验证": ["核查新品"]},
+    ])
+    def _call(prompt, **kwargs):
+        seen_prompts.append(prompt)
+        return next(replies)
+    ctx = SimpleNamespace(dry_run=False, config={}, log=Log(), llm=lambda: SimpleNamespace(chat_json=_call))
+    out = advice(ctx, rows)
+    assert len(seen_prompts) == 2
+    assert "规则判定档位已锁定为「中风险条件进入」" in seen_prompts[1]
+    assert out[1]["内容"].startswith("中风险条件进入：")
+
+    # 2) 两次均擅自改档 → 兜底强制锁定为规则档位
+    ctx2 = SimpleNamespace(
+        dry_run=False, config={}, log=Log(),
+        llm=lambda: SimpleNamespace(chat_json=lambda *a, **k: {
+            "建议": "高风险条件进入：单维重度压力。",
+            "主要依据": ["市场需求：达标", "竞争格局：承压"], "主要风险": [], "待验证": [],
+        }),
+    )
+    out2 = advice(ctx2, rows)
+    assert out2[1]["内容"].startswith("中风险条件进入：")
+

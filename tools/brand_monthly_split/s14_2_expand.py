@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -157,6 +158,9 @@ def _read_source_rows(path: Path) -> list[dict]:
     raise ValueError(f"不支持的扩搜导入格式: {path}")
 
 
+_ASIN_RE = re.compile(r"^[A-Z0-9]{10}$")
+
+
 def ingest_expand_exports(
     sources: list[dict | str | Path],
     out_dir,
@@ -185,7 +189,7 @@ def ingest_expand_exports(
 
         for idx, row in enumerate(rows, start=1):
             asin = norm_asin(_pick(row, _FIELD_ALIASES["asin"]))
-            if not asin:
+            if not asin or not _ASIN_RE.fullmatch(asin):
                 continue
             rno = row.get("_source_row_no", idx)
             keyword = str(_pick(row, _FIELD_ALIASES["keyword"]) or meta.get("keyword") or "").strip()

@@ -236,7 +236,7 @@ def test_expansion_between_report_decision_and_attribute_input(tmp_path, monkeyp
     monthly.parent.mkdir(parents=True, exist_ok=True)
     monthly.write_bytes(b"old")
 
-    def collect(ctx, *, reuse_completed):
+    def collect(ctx, *, reuse_completed, log=None):
         assert reuse_completed
         assert runner.state.status_of(16) == "PENDING"
         assert not review.pending(root)
@@ -266,7 +266,7 @@ def test_expansion_between_report_decision_and_attribute_input(tmp_path, monkeyp
     assert start() == 3 and not events
     review.confirm(root, revision)
     assert start() == (0 if single else 3)
-    assert events == ["hold", 16] + ([] if dry_run else ["14.1-14.6", "union"]) + ["attributes"]
+    assert events == ([] if dry_run else ["hold"]) + [16] + ([] if dry_run else ["14.1-14.6", "union"]) + ["attributes"]
     assert runner.state.status_of(16) == "DONE"
     # 16 完成后的属性集确认停点，普通续跑不得重复扩搜。
     before = events[:]
