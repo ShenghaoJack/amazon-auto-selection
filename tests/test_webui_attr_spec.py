@@ -362,3 +362,28 @@ def test_attr_spec_requires_cat(server, ws_tmp):
         h._api_attr_spec({"file": ["config.yaml"]})
     with pytest.raises(ValueError):
         h._api_attr_spec_save({"config_file": "config.yaml", "attributes": [{"name": "x"}]})
+
+
+def test_save_preserves_is_new_for_manually_added_attribute(server, ws_tmp):
+    """回归：手动新增或高价候选一键加入的属性保存后仍保留 is_new=True。"""
+    _mk(ws_tmp)
+    _write_spec(ws_tmp, [
+        {"name": "材质", "hint": "形态：单选；取值：塑料 / 不锈钢 / 未明确", "source": "llm", "modified": False, "runs": 3},
+    ])
+    h = _handler(server)
+    rev = h._api_attr_spec(_file_q())["revision"]
+    h._api_attr_spec_save({
+        "config_file": f"data/{CAT}/config.yaml",
+        "expected_revision": rev,
+        "attributes": [
+            {"name": "材质", "hint": "形态：单选；取值：塑料 / 不锈钢 / 未明确", "is_new": False},
+            {"name": "无线续航", "hint": "形态：数值；单一单位：天；电池续航", "is_new": True},
+        ],
+    })
+    disk = json.loads(_spec_path(ws_tmp).read_text(encoding="utf-8"))
+    by_name = {a["name"]: a for a in disk["attributes"]}
+    assert by_name["无线续航"].get("is_new") is True
+    assert not by_name["材质"].get("is_new")
+    reloaded = {a["name"]: a for a in h._api_attr_spec(_file_q())["attributes"]}
+    assert reloaded["无线续航"]["is_new"] is True
+    assert reloaded["材质"]["is_new"] is False

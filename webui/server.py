@@ -3711,6 +3711,114 @@ class Handler(BaseHTTPRequestHandler):
         st = json_path.stat()
         std_path = integrated_download_path(cat, droot, "brand_standardized")
         split_path = integrated_download_path(cat, droot, "brand_split")
+        brand_analysis = data.get("brand_analysis") or {}
+        # 兼容旧 innovation.json：动态补齐同细分老品→新品上架时间区间、以及总览 12 个月总销额(占比)
+        evos_all = brand_analysis.get("evolution") if isinstance(brand_analysis, dict) else None
+        prods = data.get("products")
+        prods_list = list(prods.values()) if isinstance(prods, dict) else (prods if isinstance(prods, list) else [])
+        if isinstance(evos_all, list) and evos_all and prods_list and any(
+            isinstance(e, dict) and ("old_listed_range" not in e or "new_listed_range" not in e)
+            for e in evos_all
+        ):
+            by_key: dict[tuple[str, str, str], list[str]] = {}
+            for p in prods_list:
+                if not isinstance(p, dict):
+                    continue
+                b, s, a, ld = str(p.get("brand") or "").strip(), str(p.get("subtype") or "").strip(), str(p.get("age") or "").strip(), str(p.get("listed") or "").strip()[:10]
+                if b and s and a in ("老品", "新品") and ld:
+                    by_key.setdefault((b, s, a), []).append(ld)
+            def _span(vals: list[str] | None) -> str:
+                if not vals:
+                    return ""
+                sv = sorted(vals)
+                return sv[0][:7] if sv[0][:7] == sv[-1][:7] else f"{sv[0][:7]} ~ {sv[-1][:7]}"
+            for e in evos_all:
+                if not isinstance(e, dict):
+                    continue
+                bk, sk = str(e.get("brand") or "").strip(), str(e.get("subtype") or "").strip()
+                if "old_listed_range" not in e:
+                    e["old_listed_range"] = _span(by_key.get((bk, sk, "老品")))
+                if "new_listed_range" not in e:
+                    e["new_listed_range"] = _span(by_key.get((bk, sk, "新品")))
+        counts_list = data.get("counts") or []
+        monthly_list = data.get("monthly") or []
+        _need_backfill_keys = ("revenue_total", "revenue_share", "new_revenue_share",
+                               "listed_avg_date", "listed_avg_days", "rating_avg")
+        if isinstance(counts_list, list) and counts_list and prods_list and any(
+            isinstance(c, dict) and any(k not in c for k in _need_backfill_keys)
+            for c in counts_list
+        ):
+            from datetime import date as _date
+            rev_by_asin: dict[str, float] = {}
+            latest_rating: dict[str, tuple[str, float]] = {}
+            for row in monthly_list:
+                if not isinstance(row, dict):
+                    continue
+                asin = str(row.get("asin") or "").strip()
+                if not asin:
+                    continue
+                rev = row.get("revenue")
+                if rev is None and row.get("sales") is not None and row.get("price") is not None:
+                    rev = float(row["sales"]) * float(row["price"])
+                if rev is not None:
+                    rev_by_asin[asin] = rev_by_asin.get(asin, 0.0) + float(rev)
+                rt = row.get("rating")
+                mo = str(row.get("month") or "")
+                if isinstance(rt, (int, float)) and rt > 0:
+                    prev_rt = latest_rating.get(asin)
+                    if prev_rt is None or mo >= prev_rt[0]:
+                        latest_rating[asin] = (mo, float(rt))
+            by_sub_prods: dict[str, list[dict]] = {}
+            for p in prods_list:
+                if not isinstance(p, dict):
+                    continue
+                sub = str(p.get("subtype") or "").strip()
+                if sub:
+                    by_sub_prods.setdefault(sub, []).append(p)
+            total_cat_rev = sum(
+                rev_by_asin.get(str(p.get("asin") or "").strip(), 0.0)
+                for xs in by_sub_prods.values() for p in xs
+            )
+            for c in counts_list:
+                if not isinstance(c, dict):
+                    continue
+                sub_prods = by_sub_prods.get(str(c.get("subtype") or "").strip(), [])
+                sub_rev = sum(rev_by_asin.get(str(p.get("asin") or "").strip(), 0.0) for p in sub_prods)
+                new_rev = sum(
+                    rev_by_asin.get(str(p.get("asin") or "").strip(), 0.0)
+                    for p in sub_prods if str(p.get("age") or "").strip() == "新品"
+                )
+                if "revenue_total" not in c:
+                    c["revenue_total"] = round(sub_rev, 2)
+                if "revenue_share" not in c:
+                    c["revenue_share"] = round(sub_rev / total_cat_rev, 4) if total_cat_rev > 0 else 0.0
+                if "new_revenue_share" not in c:
+                    c["new_revenue_share"] = round(new_rev / sub_rev, 4) if sub_rev > 0 else 0.0
+                if "listed_avg_days" not in c:
+                    days_vals = [int(p["days"]) for p in sub_prods
+                                 if isinstance(p.get("days"), (int, float)) and p["days"] >= 0]
+                    c["listed_avg_days"] = round(sum(days_vals) / len(days_vals)) if days_vals else None
+                if "listed_avg_date" not in c:
+                    listed_vals = []
+                    for p in sub_prods:
+                        try:
+                            listed_vals.append(_date.fromisoformat(str(p.get("listed") or "")[:10]))
+                        except ValueError:
+                            pass
+                    c["listed_avg_date"] = (
+                        _date.fromordinal(round(sum(d.toordinal() for d in listed_vals) / len(listed_vals))).isoformat()
+                        if listed_vals else None
+                    )
+                if "rating_avg" not in c:
+                    rt_vals = []
+                    for p in sub_prods:
+                        r = p.get("rating")
+                        if not (isinstance(r, (int, float)) and r > 0):
+                            lr = latest_rating.get(str(p.get("asin") or "").strip())
+                            r = lr[1] if lr else None
+                        if isinstance(r, (int, float)) and r > 0:
+                            rt_vals.append(float(r))
+                    c["rating_avg"] = round(sum(rt_vals) / len(rt_vals), 2) if rt_vals else None
         out = {
             "ok": True,
             "ready": True,
@@ -3731,7 +3839,7 @@ class Handler(BaseHTTPRequestHandler):
             "deltas": data.get("deltas") or [],
             "families": data.get("families") or [],
             "cohorts": data.get("cohorts") or [],
-            "brand_analysis": data.get("brand_analysis") or {},
+            "brand_analysis": brand_analysis,
         }
         if str(q.get("include_monthly", ["0"])[0]) in ("1", "true", "yes"):
             out["monthly"] = data.get("monthly") or []
@@ -5460,6 +5568,8 @@ class Handler(BaseHTTPRequestHandler):
                     if _pn != name and name in {str(al).strip() for al in (_pa.get("aliases") or []) if str(al).strip()}:
                         raise ValueError(f"属性「{name}」已是现有属性「{_pn}」的同义别名，请勿重复建列")
                 entry = {"name": name, "hint": hint, "source": "manual", "runs": 1, "modified": True}
+                if it.get("is_new") is True:
+                    entry["is_new"] = True
             update_dimension(entry, it)
             # ★ 2026-12-21 P2/P3: 编辑 hint 或新增属性时同步重建 hint_schema 与 hint_short，失败阻断保存
             hint_changed = (prev is None) or (str(prev.get("hint") or "").strip() != hint)

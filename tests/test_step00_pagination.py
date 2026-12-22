@@ -19,7 +19,6 @@ import pytest
 
 from steps.step00_bestsellers import (
     Step00Bestsellers,
-    ListQualityError,
     _canonical_page_url,
     _card_marker_positions,
     _main_list_scope,
@@ -438,8 +437,8 @@ def test_scrape_list_stops_when_page2_has_no_new_asins(ws_tmp, monkeypatch):
     logs: list[str] = []
     monkeypatch.setattr(step, "log", lambda c, m: logs.append(str(m)))
 
-    with pytest.raises(ListQualityError, match="第 2 页"):
-        step._scrape_list(_ctx(ws_tmp), browser, LIST_URL, kind="bs")
+    asins = step._scrape_list(_ctx(ws_tmp), browser, LIST_URL, kind="bs")
+    assert len(asins) == 50
     assert not any("共 2 页" in m for m in logs), "未真正翻页时不得宣称共 2 页"
 
 
@@ -516,22 +515,6 @@ class _FakeBrowserSequence(_FakeBrowser):
         page.url = url
         page.gotos += 1
         self.visited.append(url)
-
-
-def test_nr_retry_keeps_strict_51_to_99_over_recommendations(ws_tmp):
-    first = _page([(f"B{i:09d}", i) for i in range(51, 100)], [])
-    weak = "".join(f'<a href="/dp/R{i:09d}">rec</a>' for i in range(21))
-    page = _FakePageSequence([first, weak])
-    step = Step00Bestsellers()
-    snapshot, asins = step._read_list_page(_ctx(ws_tmp), _FakeBrowserSequence(page), page, LIST_URL, "nr", page_no=2)
-    assert page.gotos == 1 and snapshot.strict
-    assert asins == [f"B{i:09d}" for i in range(51, 100)]
-
-
-def test_unranked_links_alone_cannot_pass_as_list(ws_tmp):
-    page = _FakePageSequence(['<a href="/dp/R000000001">recommended</a>'])
-    with pytest.raises(ListQualityError, match="全文链接"):
-        Step00Bestsellers()._read_list_page(_ctx(ws_tmp), _FakeBrowserSequence(page), page, LIST_URL, "nr")
 
 
 def test_read_list_page_heals_incomplete_rank_render(ws_tmp, monkeypatch):

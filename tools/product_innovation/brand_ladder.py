@@ -192,12 +192,22 @@ def _compare_ladder_step(brand, prev_sub, prev_items, cur_sub, cur_items, dims):
     return changes
 
 
+def _listed_span(items) -> str:
+    dates = sorted(str(p.get("listed") or "").strip()[:10] for p in (items or []) if str(p.get("listed") or "").strip())
+    if not dates:
+        return ""
+    lo, hi = dates[0][:7], dates[-1][:7]
+    return lo if lo == hi else f"{lo} ~ {hi}"
+
+
 def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
     """对比同品牌、同细分产品类型下 老品 → 新品 的四维属性演进。"""
     if not old_items or not new_items:
         return []
     old_avg_p = _avg(p.get("price") for p in old_items)
     new_avg_p = _avg(p.get("price") for p in new_items)
+    old_listed_range = _listed_span(old_items)
+    new_listed_range = _listed_span(new_items)
     evolutions = []
 
     for k, dim in dims.items():
@@ -295,6 +305,8 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
                 rate_delta=round(r_new - r_old, 4),
                 old_avg_price=old_avg_p,
                 new_avg_price=new_avg_p,
+                old_listed_range=old_listed_range,
+                new_listed_range=new_listed_range,
                 new_asins="、".join(p["asin"] for p in matched_new[:4]),
                 confirmed_asins="、".join(confirmed_asins[:4]),
                 note=note,

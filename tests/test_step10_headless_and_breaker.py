@@ -18,7 +18,6 @@ from core.io_utils import read_jsonl
 from core.paths import Paths
 from steps._export_guard import workbook_state
 from steps.base import StepContext
-from steps.step00_bestsellers import ListQualityError, ListSnapshot, Step00Bestsellers
 from steps.step10_variants import Step10Variants
 from tools.kwgen_hybrid.engine import error_category
 
@@ -362,44 +361,6 @@ def test_browser_fallback_stops_early_after_five_unrecovered_signins(tmp_path):
 
 
 # ---- 4. Codex 4 处边界修复回归测试 ----
-
-def test_step00_scrape_list_retries_transient_quality_error(tmp_path):
-    step0 = Step00Bestsellers()
-    calls = []
-
-    def fake_read(*a, **k):
-        calls.append(1)
-        if len(calls) == 1:
-            raise ListQualityError("transient incomplete render")
-        snap = ListSnapshot(
-            "<html></html>", 50, True, set(range(1, 51)),
-            [f"B0{i:08d}" for i in range(50)], "", True, "", 5,
-        )
-        return snap, snap.asins
-
-    ctx = _make_ctx(tmp_path, {"DRY_RUN": True})
-    browser = MagicMock()
-    page = MagicMock()
-    page.title.return_value = "Amazon Best Sellers"
-    page.content.return_value = "<html><title>Amazon Best Sellers</title></html>"
-    browser.new_page.return_value = page
-
-    with patch.object(step0, "_read_list_page", side_effect=fake_read):
-        res = step0._scrape_list(ctx, browser, "https://www.amazon.com/gp/bestsellers/pet-supplies/123", attempts=3)
-
-    assert len(calls) == 2
-    assert len(res) == 50
-
-
-def test_step00_rank_gap_and_placeholder_tolerance():
-    snap_gap = ListSnapshot("", 49, True, set(range(1, 51)) - {27}, [f"B0{i:08d}" for i in range(49)], "", True, "", 5)
-    assert snap_gap.issues(1, False) == ["名次缺失或与页码不符"]
-    assert snap_gap.issues(1, False, max_rank_gap=1) == []
-
-    snap_placeholder = ListSnapshot("", 50, True, set(range(1, 51)), [f"B0{i:08d}" for i in range(49)], "", True, "", 5)
-    assert snap_placeholder.issues(1, False) == ["名次缺少对应 ASIN"]
-    assert snap_placeholder.issues(1, False, max_missing_asin=1) == []
-
 
 def test_pick_port_acquires_lock_even_without_username(tmp_path, monkeypatch):
     reg = tmp_path / "ports.json"

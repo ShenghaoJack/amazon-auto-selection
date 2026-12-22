@@ -36,18 +36,25 @@ def _refresh_matrix_after_verify(data: dict) -> None:
 
 
 def _enrich_counts_market_metrics(counts: list[dict], products: dict, facts: list[dict]) -> None:
-    """为每个细分类型补充价格带、12个月总销量、销量占比与新品销量占比。"""
+    """为每个细分类型补充价格带、12个月总销量/销额、占比与新品销量占比。"""
     sales_by_asin: dict[str, float] = {}
+    rev_by_asin: dict[str, float] = {}
     for row in facts or []:
+        asin = row["asin"]
         if row.get("sales") is not None:
-            asin = row["asin"]
             sales_by_asin[asin] = sales_by_asin.get(asin, 0.0) + float(row["sales"])
+        rev = row.get("revenue")
+        if rev is None and row.get("sales") is not None and row.get("price") is not None:
+            rev = float(row["sales"]) * float(row["price"])
+        if rev is not None:
+            rev_by_asin[asin] = rev_by_asin.get(asin, 0.0) + float(rev)
     by_sub: dict[str, list[dict]] = {}
     for p in products.values():
         sub = (p.get("subtype") or "").strip()
         if sub:
             by_sub.setdefault(sub, []).append(p)
     total_cat_sales = sum(sales_by_asin.get(p["asin"], 0.0) for xs in by_sub.values() for p in xs)
+    total_cat_rev = sum(rev_by_asin.get(p["asin"], 0.0) for xs in by_sub.values() for p in xs)
     for c in counts:
         items = by_sub.get(c["subtype"], [])
         prices = [float(p["price"]) for p in items if p.get("price") is not None]
@@ -69,13 +76,18 @@ def _enrich_counts_market_metrics(counts: list[dict], products: dict, facts: lis
             if listed else None
         )
         sub_sales = sum(sales_by_asin.get(p["asin"], 0.0) for p in items)
+        sub_rev = sum(rev_by_asin.get(p["asin"], 0.0) for p in items)
         new_sales = sum(sales_by_asin.get(p["asin"], 0.0) for p in items if p.get("age") == "新品")
+        new_rev = sum(rev_by_asin.get(p["asin"], 0.0) for p in items if p.get("age") == "新品")
         c["price_min"] = round(min(prices), 2) if prices else None
         c["price_max"] = round(max(prices), 2) if prices else None
         c["price_avg"] = round(sum(prices) / len(prices), 2) if prices else None
         c["sales_total"] = round(sub_sales, 1)
         c["sales_share"] = round(sub_sales / total_cat_sales, 4) if total_cat_sales > 0 else 0.0
+        c["revenue_total"] = round(sub_rev, 2)
+        c["revenue_share"] = round(sub_rev / total_cat_rev, 4) if total_cat_rev > 0 else 0.0
         c["new_sales_share"] = round(new_sales / sub_sales, 4) if sub_sales > 0 else 0.0
+        c["new_revenue_share"] = round(new_rev / sub_rev, 4) if sub_rev > 0 else 0.0
 
 
 def run_analysis(source, output, *, market, cache=None, provider=None, llm=None, verify_cache=None, log=print):
