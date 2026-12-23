@@ -730,18 +730,22 @@
   .attr-search-count{font-size:12px;color:var(--txt-2);min-width:64px;text-align:center;font-family:var(--mono)}
   tr.attr-row.is-search-hit{background:rgba(122,162,255,.12)}
   tr.attr-row.is-search-active{background:rgba(94,234,212,.18) !important;outline:2px solid #5eead4;outline-offset:-2px}
-  .s16-dsh-box{margin-top:14px;border:1px solid var(--line);border-radius:12px;background:rgba(15,23,42,.45);padding:12px 14px}
-  .s16-dsh-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+  .s16-dsh-box{margin-top:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel,rgba(15,23,42,.45));padding:0;overflow:hidden;display:flex;flex-direction:column}
+  .s16-dsh-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel,var(--bg))}
   .s16-dsh-badge{font-size:11.5px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--txt-2)}
   .s16-dsh-badge.ok{border-color:rgba(52,211,153,.5);color:#6ee7b7;background:rgba(52,211,153,.1)}
   .s16-dsh-badge.warn{border-color:rgba(251,191,36,.5);color:#fbbf24;background:rgba(251,191,36,.1)}
-  .s16-dsh-stream{min-height:300px;height:clamp(300px,46vh,560px);max-height:65vh;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:10px 12px;
-    border:1px solid var(--line);border-radius:10px;background:rgba(2,6,23,.42);margin-bottom:10px;resize:vertical}
-  .s16-dsh-turn{padding:9px 12px;border-radius:8px;font-size:13px;line-height:1.7}
-  .s16-dsh-turn.user{background:rgba(122,162,255,.12);border:1px solid rgba(122,162,255,.28);align-self:flex-end;max-width:88%}
-  .s16-dsh-turn.assistant{background:rgba(255,255,255,.03);border:1px solid var(--line)}
+  .s16-dsh-stream{min-height:360px;height:clamp(360px,52vh,640px);max-height:74vh;overflow:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:12px;padding:14px 16px;
+    background:rgba(2,6,23,.42);resize:vertical}
+  .s16-dsh-turn{display:flex;gap:10px;align-items:flex-start;min-width:0}
+  .s16-dsh-turn.user{justify-content:flex-end}
+  .s16-dsh-avatar{flex:none;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;
+    background:color-mix(in srgb,var(--acc,#4d6bfe) 18%,var(--panel,var(--bg)));color:var(--acc,#60a5fa);border:1px solid color-mix(in srgb,var(--acc,#4d6bfe) 45%,var(--line))}
+  .s16-dsh-bubble{min-width:0;border-radius:12px;padding:11px 14px;font-size:13px;line-height:1.7;border:1px solid var(--line);background:var(--panel,var(--bg))}
+  .s16-dsh-turn.assistant .s16-dsh-bubble{flex:1 1 auto}
+  .s16-dsh-turn.user .s16-dsh-bubble{max-width:85%;background:rgba(122,162,255,.14);border-color:rgba(122,162,255,.35)}
   .s16-dsh-text{white-space:pre-wrap;word-break:break-word}
-  .s16-dsh-ops{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+  .s16-dsh-ops{display:flex;flex-direction:column;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
   .s16-op-card{padding:8px 10px;border-radius:8px;border:1px solid rgba(122,162,255,.26);background:rgba(15,23,42,.65)}
   .s16-op-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
   .s16-op-badge{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;margin-right:6px}
@@ -751,13 +755,16 @@
   .s16-op-badge.add{background:rgba(251,191,36,.2);color:#fcd34d;border:1px solid rgba(251,191,36,.45)}
   .s16-op-badge.delete{background:rgba(248,113,113,.2);color:#fca5a5;border:1px solid rgba(248,113,113,.45)}
   .s16-op-target{margin-top:5px;padding:5px 8px;border-radius:6px;background:rgba(255,255,255,.03);font-size:12px}
-  .s16-dsh-inputbar{display:flex;gap:8px;align-items:flex-end}
-  .s16-dsh-inputbar textarea{flex:1;min-height:54px;resize:vertical}
-  /* 放大对话：占满视口，便于阅读模型长回复 / 操作明细 */
-  .s16-dsh-box.s16-expanded{position:fixed;inset:16px;z-index:1200;margin:0;display:flex;flex-direction:column;
-    background:#0b1220;border:1px solid var(--line-2);box-shadow:0 30px 90px rgba(0,0,0,.78);padding:16px 18px}
-  .s16-dsh-box.s16-expanded .s16-dsh-stream{flex:1;height:auto;min-height:0;max-height:none;resize:none}
-  .s16-dsh-box.s16-expanded .s16-dsh-inputbar textarea{min-height:96px}
+  .s16-dsh-composer-wrap{padding:12px 16px 14px;border-top:1px solid var(--line);background:var(--panel,var(--bg))}
+  .s16-dsh-composer{border:1px solid var(--line);border-radius:14px;background:var(--bg);padding:10px 12px;transition:border-color .15s}
+  .s16-dsh-composer:focus-within{border-color:var(--acc,#60a5fa)}
+  .s16-dsh-composer textarea{box-sizing:border-box;width:100%;border:0;background:transparent;padding:0;min-height:68px;max-height:200px;font-size:13px;line-height:1.55;outline:none;box-shadow:none;resize:vertical}
+  .s16-dsh-composer-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid color-mix(in srgb,var(--line) 65%,transparent)}
+  .s16-dsh-send{border-radius:999px;padding:6px 16px}
+  /* 放大对话：占满视口，与步骤18完全一致 */
+  .s16-dsh-box.s16-expanded{position:fixed;inset:16px;z-index:1200;margin:0;background:#0b1220;border:1px solid var(--line-2,var(--line));box-shadow:0 30px 90px rgba(0,0,0,.78)}
+  .s16-dsh-box.s16-expanded .s16-dsh-stream{flex:1 1 auto;height:auto;min-height:0;max-height:none;resize:none}
+  .s16-dsh-box.s16-expanded .s16-dsh-composer textarea{min-height:92px}
 
   .bstrip{display:inline-flex;align-items:center;gap:4px;vertical-align:middle}
   .bdot{width:9px;height:9px;border-radius:50%;background:rgba(255,255,255,.07);
@@ -1773,11 +1780,16 @@
           </div>
         </div>
         <div id="s16DshStream" class="s16-dsh-stream" aria-live="polite">
-          <div class="tiny" style="color:var(--dim);padding:6px">先向 CLI 咨询诊断建议（不会直接改表），确认方案后回复「执行」或具体修改指令，CLI 将自动修改上方属性表（支持撤销本轮改动）。</div>
+          <div class="tiny" style="color:var(--dim);padding:10px 12px;border:1px dashed var(--line);border-radius:10px;background:var(--panel,var(--bg))">先向 CLI 咨询诊断建议（不会直接改表），确认方案后回复「执行」或具体修改指令，CLI 将自动修改上方属性表（支持撤销本轮改动）。</div>
         </div>
-        <div class="s16-dsh-inputbar">
-          <textarea id="s16DshInput" rows="2" placeholder="输入自然语言（Ctrl+Enter 发送）：先问「帮我看看哪些属性重复、hint 取值重叠或需要拆分」，看完建议再回复「按上面执行」让 CLI 改表"></textarea>
-          <button id="btnS16DshSend" type="button" class="btn-ok" style="min-width:78px">发送</button>
+        <div class="s16-dsh-composer-wrap">
+          <div class="s16-dsh-composer">
+            <textarea id="s16DshInput" rows="2" placeholder="输入自然语言（Ctrl+Enter 发送）：先问「帮我看看哪些属性重复、hint 取值重叠或需要拆分」，看完建议再回复「按上面执行」让 CLI 改表"></textarea>
+            <div class="s16-dsh-composer-bar">
+              <span class="tiny" style="color:var(--dim)">Ctrl+Enter 发送 · 先建议后执行 · 支持撤销本轮改动</span>
+              <button id="btnS16DshSend" type="button" class="btn-ok s16-dsh-send">发送</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1837,7 +1849,8 @@
             <span id="s18DshBadge" class="s18-plan-badge">DeepSeek CLI 检测中…</span>
             <button id="s18RedefineProductType" type="button" class="btn-sm btn-ok" disabled title="基于全表已标准化属性一键归纳互斥的二级产品类型（大类 + 细分）并生成纠偏对比预览">一键归纳二级产品类型</button>
             <button id="s18ResumeClassification" type="button" class="btn-sm btn-ghost" hidden>恢复分类预览</button>
-              <button id="s18GridRefresh" type="button" class="btn-sm btn-ghost">刷新表格</button>
+            <button id="s18GridRefresh" type="button" class="btn-sm btn-ghost">刷新表格</button>
+            <button id="s18ChatExpand" type="button" class="btn-sm btn-ghost" aria-pressed="false">放大对话</button>
             <button id="s18ChatReset" type="button" class="btn-sm btn-ghost" title="清空当前对话并开启新会话">新建会话</button>
           </div>
         </div>
@@ -6151,13 +6164,13 @@ function renderS16DshMessages(messages) {
   const stream = $("s16DshStream");
   if (!stream) return;
   if (!__s16DshMessages.length) {
-    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:6px">直接发送指令，DeepSeek CLI 会自动修改上方属性表并展示变更明细（支持撤销本轮改动，核对后点「保存属性集」落盘）。</div>`;
+    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:10px 12px;border:1px dashed var(--line);border-radius:10px;background:var(--panel,var(--bg))">先向 CLI 咨询诊断建议（不会直接改表），确认方案后回复「执行」或具体修改指令，CLI 将自动修改上方属性表（支持撤销本轮改动）。</div>`;
     return;
   }
   const opLabel = { merge: "合并", dedupe_hint: "去重 hint", split: "拆分", add: "新增", delete: "删除" };
   stream.innerHTML = __s16DshMessages.map((m, ti) => {
     if (m.role === "user") {
-      return `<div class="s16-dsh-turn user"><div class="s16-dsh-text">${esc(m.text || "")}</div></div>`;
+      return `<div class="s16-dsh-turn user"><div class="s16-dsh-bubble"><div class="s16-dsh-text">${esc(m.text || "")}</div></div></div>`;
     }
     const ops = Array.isArray(m.operations) ? m.operations : [];
     const autoApplied = __s16DshAutoAppliedTurns.has(ti);
@@ -6186,7 +6199,7 @@ function renderS16DshMessages(messages) {
         + (canUndo ? `<div style="text-align:right;margin-top:4px"><button type="button" class="btn-sm btn-ghost" data-s16-undo="${ti}">撤销本轮改动</button></div>` : "")
         + `</div>`
       : "";
-    return `<div class="s16-dsh-turn assistant"><div class="s16-dsh-text">${esc(m.text || "")}</div>${opsHtml}</div>`;
+    return `<div class="s16-dsh-turn assistant"><div class="s16-dsh-avatar">DS</div><div class="s16-dsh-bubble"><div class="s16-dsh-text">${esc(m.text || "")}</div>${opsHtml}</div></div>`;
   }).join("");
   stream.scrollTop = stream.scrollHeight;
 }

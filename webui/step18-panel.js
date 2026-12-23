@@ -53,7 +53,13 @@ window.Step18Panel = (() => {
       throw e;
     }
   }
-  const q = s => host.querySelector(s), qa = s => [...host.querySelectorAll(s)];
+  let expandedShell = null, expandedShellHome = null;
+  const q = s => host.querySelector(s) || (expandedShell ? expandedShell.querySelector(s) : null);
+  const qa = s => {
+    const res = [...host.querySelectorAll(s)];
+    if (expandedShell) res.push(...expandedShell.querySelectorAll(s));
+    return res;
+  };
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const kinds = {import:"导入原始标注",merge:"同义归并",reannotate:"按要求重判",std_plan:"按标准值方案表标准化",redefine_product_type:"全属性归纳产品类型",audit:"二审「否」依据",delete_row:"删除商品行",delete_rows_value:"按属性值删除商品",delete_attribute:"删除属性列",undo:"仅撤销某次操作",rollback:"恢复历史版本",dsh_chat:"DeepSeek CLI对话标准化",manual_edit:"表格手改单元格"};
   function timingText(t) {
@@ -910,6 +916,43 @@ window.Step18Panel = (() => {
       }
     });
     q("#s18ChatClearInput")?.addEventListener("click", () => { const el = q("#s18ChatInput"); if (el) { el.value = ""; el.focus(); } });
+    const setChatExpanded = (on) => {
+      const box = q("#s18ExcelWorkspace");
+      const btn = q("#s18ChatExpand");
+      if (!box) return;
+      if (on && !box.classList.contains("s18-expanded")) {
+        expandedShellHome = { parent: box.parentElement, next: box.nextSibling };
+        document.body.appendChild(box);
+        expandedShell = box;
+      }
+      box.classList.toggle("s18-expanded", !!on);
+      if (!on && expandedShellHome) {
+        const home = expandedShellHome;
+        expandedShellHome = null;
+        expandedShell = null;
+        if (home.parent && box.parentElement === document.body) {
+          const before = home.next && home.next.parentElement === home.parent ? home.next : null;
+          home.parent.insertBefore(box, before);
+        }
+      }
+      if (btn) {
+        btn.textContent = on ? "还原对话" : "放大对话";
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      }
+      if (on) {
+        const stream = q("#s18ChatStream");
+        if (stream) stream.scrollTop = stream.scrollHeight;
+      }
+    };
+    q("#s18ChatExpand")?.addEventListener("click", () => {
+      const box = q("#s18ExcelWorkspace");
+      setChatExpanded(!(box && box.classList.contains("s18-expanded")));
+    });
+    document.addEventListener("keydown", e => {
+      if (e.key !== "Escape") return;
+      const box = q("#s18ExcelWorkspace");
+      if (box && box.classList.contains("s18-expanded")) setChatExpanded(false);
+    });
     q("#s18ChatReset")?.addEventListener("click", async () => {
       if (!confirm("确定清空当前 DeepSeek CLI 对话记录并开启新会话？（已应用的表格数据不受影响）")) return;
       try {
