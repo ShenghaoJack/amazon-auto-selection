@@ -755,6 +755,18 @@
   .s16-op-badge.add{background:rgba(251,191,36,.2);color:#fcd34d;border:1px solid rgba(251,191,36,.45)}
   .s16-op-badge.delete{background:rgba(248,113,113,.2);color:#fca5a5;border:1px solid rgba(248,113,113,.45)}
   .s16-op-target{margin-top:5px;padding:5px 8px;border-radius:6px;background:rgba(255,255,255,.03);font-size:12px}
+  .s16-op-card.is-adopted{border-color:rgba(94,234,212,.55);background:rgba(15,23,42,.86);box-shadow:0 0 0 1px rgba(94,234,212,.18)}
+  .s16-op-adopt{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#7dd3fc;cursor:pointer;margin-right:6px;font-weight:600;user-select:none}
+  .s16-op-adopt input{accent-color:#5eead4;cursor:pointer}
+  .s16-op-target.is-editable{border:1px solid rgba(122,162,255,.28);background:rgba(122,162,255,.055);padding:8px 10px}
+  .s16-op-target-head{display:flex;align-items:center;gap:6px;margin-bottom:5px}
+  .s16-op-edit-name{flex:1;min-width:0;font-weight:700;color:var(--txt);background:rgba(7,10,18,.6);border:1px solid rgba(255,255,255,.14);border-radius:6px;padding:4px 7px;font-size:12.5px}
+  .s16-op-edit-dim{flex:none;background:rgba(7,10,18,.6);border:1px solid rgba(255,255,255,.14);border-radius:6px;color:#a9c4ff;font-size:11.5px;padding:4px 6px}
+  .s16-op-edit-hint{width:100%;box-sizing:border-box;resize:vertical;min-height:60px;background:rgba(7,10,18,.6);border:1px solid rgba(255,255,255,.14);border-radius:6px;color:var(--txt-2);font:12px/1.65 inherit;padding:6px 8px}
+  .s16-op-edit-name:focus,.s16-op-edit-dim:focus,.s16-op-edit-hint:focus{border-color:rgba(122,162,255,.65);outline:none;box-shadow:0 0 0 2px rgba(122,162,255,.15)}
+  .attr-row.is-dsh-modified{background:rgba(94,234,212,.11) !important;box-shadow:inset 3px 0 0 #5eead4}
+  .attr-row.is-dsh-modified .attr-name{border-color:rgba(94,234,212,.55)}
+  .attr-dsh-badge{margin-left:6px;font-size:10.5px;color:#5eead4;border:1px solid rgba(94,234,212,.4);border-radius:6px;padding:0 4px;vertical-align:middle;background:rgba(94,234,212,.08)}
   .s16-dsh-composer-wrap{padding:12px 16px 14px;border-top:1px solid var(--line);background:var(--panel,var(--bg))}
   .s16-dsh-composer{border:1px solid var(--line);border-radius:14px;background:var(--bg);padding:10px 12px;transition:border-color .15s}
   .s16-dsh-composer:focus-within{border-color:var(--acc,#60a5fa)}
@@ -1776,6 +1788,7 @@
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span id="s16DshBadge" class="s16-dsh-badge">DeepSeek CLI 检测中…</span>
+            <button id="btnS16DshUndoStep" type="button" class="btn-sm btn-ghost" disabled title="撤销最近一次 DeepSeek 对属性表的修改（可连续回撤每一步）">撤销上一步</button>
             <button id="btnS16DshExpand" type="button" class="btn-sm btn-ghost" aria-pressed="false">放大对话</button>
             <button id="btnS16DshReset" type="button" class="btn-sm btn-ghost">新建会话</button>
           </div>
@@ -1785,9 +1798,10 @@
         </div>
         <div class="s16-dsh-composer-wrap">
           <div class="s16-dsh-composer">
-            <textarea id="s16DshInput" rows="2" placeholder="输入自然语言（Ctrl+Enter 发送），或直接点右侧「先给建议」：先诊断重复/混排/拆分与高价差异化候选，看完建议再回复「按上面执行」让 CLI 改表"></textarea>
+            <textarea id="s16DshInput" rows="2" placeholder="输入自然语言（Ctrl+Enter 发送），或点「先给建议」；可直接编辑下方建议、勾选后发送「采纳这些意见」让 CLI 批量改表"></textarea>
             <div class="s16-dsh-composer-bar">
-              <span class="tiny" style="color:var(--dim)">Ctrl+Enter 发送 · 先建议后执行 · 支持撤销本轮改动</span>
+              <span class="tiny" style="color:var(--dim)">Ctrl+Enter 发送 · 编辑/勾选建议后说「采纳这些意见」 · 支持逐步撤销</span>
+              <span id="s16DshAdoptInfo" class="tiny" style="color:#7dd3fc"></span>
               <div class="s16-dsh-composer-actions">
                 <button id="btnS16DshSuggest" type="button" class="btn-sm btn-ghost" disabled title="让 DeepSeek CLI 先生成一轮诊断建议（含高价差异化候选属性分析，不改表）">先给建议</button>
                 <button id="btnS16DshSend" type="button" class="btn-ok s16-dsh-send">发送</button>
@@ -5359,7 +5373,7 @@ function attrDimension(a) {
   return attrData?.dimension_labels?.[a.dim] || a.dim || "待归类";
 }
 
-function attrRow(name, hint, idx, bandHtml, isNew, bands, susp, dim = "", combined = false, children = []) {
+function attrRow(name, hint, idx, bandHtml, isNew, bands, susp, dim = "", combined = false, children = [], dshModified = false) {
   const selector = (value, label, child = null) => {
     const options = [...new Set([value || "", ...ATTR_DIM_ORDER()])];
     return `<select class="attr-dim" ${child === null ? "" : `data-child-index="${child}"`} aria-label="${esc(label)}的维度">`
@@ -5377,9 +5391,12 @@ function attrRow(name, hint, idx, bandHtml, isNew, bands, susp, dim = "", combin
   const suspBadge = susp
     ? `<span class="attr-susp" title="高价段文案提及率 0%：可能是模型凭空补充、原文并未出现的维度。请人工确认是否真实存在（系统不会自动删）">⚠ 疑似幻觉</span>`
     : "";
-  return `<tr class="attr-row${susp ? " is-susp" : ""}" data-is-new="${dn}" data-bands="${bj}" data-children="${cj}" data-combined="${combined ? "1" : "0"}" data-original-hint="${esc(hint || "")}" data-susp="${susp ? "1" : "0"}">
+  const dshBadge = dshModified
+    ? `<span class="attr-dsh-badge" title="该属性由 DeepSeek CLI 采纳建议后修改/新增">AI已修改</span>`
+    : "";
+  return `<tr class="attr-row${susp ? " is-susp" : ""}${dshModified ? " is-dsh-modified" : ""}" data-is-new="${dn}" data-bands="${bj}" data-children="${cj}" data-combined="${combined ? "1" : "0"}" data-original-hint="${esc(hint || "")}" data-susp="${susp ? "1" : "0"}" data-dsh-modified="${dshModified ? "1" : "0"}">
     <td class="attr-idx" style="color:var(--txt-2)">${idx}</td>
-    <td><input class="attr-name" value="${esc(name)}" placeholder="属性名(中文)" ${combined ? "readonly" : ""}>${selector(dim, name)}${suspBadge}</td>
+    <td><input class="attr-name" value="${esc(name)}" placeholder="属性名(中文)" ${combined ? "readonly" : ""}>${selector(dim, name)}${suspBadge}${dshBadge}</td>
     <td class="attr-band-cell">${bandHtml || ""}</td>
     <td><textarea class="attr-hint" rows="2" placeholder="判定依据/典型取值/易混区分/未明确" ${combined ? "readonly" : ""}>${esc(shownHint)}</textarea>${childPanel}</td>
     <td>
@@ -5492,7 +5509,7 @@ function renderAttrRows(attrs) {
       (groups[d] = groups[d] || []).push(a);
     });
     const html = [];
-    const rowOf = (a) => attrRow(a.name, a.hint, 0, hasBand ? bandStrip(a) : "", a.is_new, a.bands, a.疑似幻觉 === true, a.dim, a.combined, a.group_members);
+    const rowOf = (a) => attrRow(a.name, a.hint, 0, hasBand ? bandStrip(a) : "", a.is_new, a.bands, a.疑似幻觉 === true, a.dim, a.combined, a.group_members, a.dsh_modified === true);
     ATTR_DIM_ORDER().forEach(d => {
       const l = groups[d];
       if (!l || !l.length) return;
@@ -6023,6 +6040,7 @@ function collectAttrRows() {
       row.group_members = children;
     }
     if (tr.dataset.susp === "1") row.疑似幻觉 = true;
+    if (tr.dataset.dshModified === "1") row.dsh_modified = true;
     out.push(row);
   });
   return out;
@@ -6139,6 +6157,10 @@ let __s16DshAvailable = null;
 let __s16DshMessages = [];
 const __s16DshUndoSnapshots = new Map();
 const __s16DshAutoAppliedTurns = new Set();
+const __s16DshAdopted = new Set();
+const __s16DshEdits = new Map();
+let __s16DshUndoStack = [];
+let __s16DshPendingNotices = [];
 const S16_DEFAULT_SUGGEST_PROMPT = "请先对当前属性表做一轮全面诊断并给出建议（mode 必须为 advise，先不要改表）：\n"
   + "1）找出重复/近义、可合并属性，给出合并后的规范属性和完整 hint；\n"
   + "2）找出 hint 取值重叠或跨属性重复选项、维度混杂/需要拆分的属性，给出拆分/去重后的完整 hint；\n"
@@ -6166,13 +6188,22 @@ function setS16DshBadge(available) {
 
 function syncS16DshControls() {
   const send = $("btnS16DshSend"), reset = $("btnS16DshReset"), inp = $("s16DshInput"), suggest = $("btnS16DshSuggest");
+  const undo = $("btnS16DshUndoStep");
   if (send) {
     send.disabled = __s16DshBusy;
     send.textContent = __s16DshBusy ? "执行中…" : "发送";
   }
   if (suggest) suggest.disabled = __s16DshBusy || __s16DshAvailable !== true;
+  if (undo) undo.disabled = __s16DshBusy || !__s16DshUndoStack.length;
   if (reset) reset.disabled = __s16DshBusy;
   if (inp) inp.disabled = __s16DshBusy;
+}
+
+function refreshS16AdoptInfo() {
+  const el = $("s16DshAdoptInfo");
+  if (!el) return;
+  const n = __s16DshAdopted.size;
+  el.textContent = n ? `已勾选 ${n} 条建议 · 输入「采纳这些意见」即可让 CLI 批量修改` : "";
 }
 
 function renderS16DshMessages(messages) {
@@ -6180,7 +6211,8 @@ function renderS16DshMessages(messages) {
   const stream = $("s16DshStream");
   if (!stream) return;
   if (!__s16DshMessages.length) {
-    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:10px 12px;border:1px dashed var(--line);border-radius:10px;background:var(--panel,var(--bg))">点击下方「先给建议」让 CLI 先诊断重复/混排/拆分与高价差异化候选（不会直接改表）；看完建议后回复「按上面执行」或具体修改指令，CLI 将自动修改上方属性表（支持撤销本轮改动）。</div>`;
+    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:10px 12px;border:1px dashed var(--line);border-radius:10px;background:var(--panel,var(--bg))">点击下方「先给建议」让 CLI 先诊断重复/混排/拆分与高价差异化候选（不会直接改表）；可直接编辑每条建议的目标属性名/维度/hint，勾选后发送「采纳这些意见」批量修改属性表。</div>`;
+    refreshS16AdoptInfo();
     return;
   }
   const opLabel = { merge: "合并", dedupe_hint: "去重 hint", split: "拆分", add: "新增", delete: "删除" };
@@ -6193,19 +6225,41 @@ function renderS16DshMessages(messages) {
     const canUndo = __s16DshUndoSnapshots.has(ti);
     const isAdvise = (m.mode || "advise") !== "apply";
     const opsHtml = ops.length
-      ? `<div class="s16-dsh-ops">` + ops.map((op) => {
+      ? `<div class="s16-dsh-ops">` + ops.map((op, oi) => {
+          const adoptKey = `${ti}:${oi}`;
+          const editable = isAdvise && !autoApplied;
+          const checked = editable && __s16DshAdopted.has(adoptKey);
           const srcs = (op.sources || []).length ? `<div class="tiny" style="color:var(--dim);margin-top:3px">原属性：${esc((op.sources || []).join("、"))}</div>` : "";
-          const tgts = (op.targets || []).map(t =>
-            `<div class="s16-op-target"><b>${esc(t.name)}</b> <span class="tiny" style="color:#a9c4ff">[${esc(t.dim || "核心功能")}]</span><div class="tiny" style="color:var(--txt-2);margin-top:2px">${esc(t.hint || "")}</div></div>`
-          ).join("");
+          const tgts = (op.targets || []).map((t, tIdx) => {
+            if (!editable) {
+              return `<div class="s16-op-target"><b>${esc(t.name)}</b> <span class="tiny" style="color:#a9c4ff">[${esc(t.dim || "核心功能")}]</span><div class="tiny" style="color:var(--txt-2);margin-top:2px">${esc(t.hint || "")}</div></div>`;
+            }
+            const editKey = `${ti}:${oi}:${tIdx}`;
+            if (!__s16DshEdits.has(editKey)) {
+              __s16DshEdits.set(editKey, {
+                name: String(t.name || ""),
+                dim: String(t.dim || "核心功能"),
+                hint: String(t.hint || ""),
+              });
+            }
+            const cur = __s16DshEdits.get(editKey);
+            const dims = [...new Set([cur.dim || "核心功能", ...ATTR_DIM_ORDER()])];
+            return `<div class="s16-op-target is-editable">
+              <div class="s16-op-target-head">
+                <input class="s16-op-edit-name" data-s16-edit="${editKey}:name" value="${esc(cur.name)}" placeholder="目标属性名" aria-label="目标属性名">
+                <select class="s16-op-edit-dim" data-s16-edit="${editKey}:dim" aria-label="目标维度">${dims.map(d => `<option value="${esc(d)}"${d === cur.dim ? " selected" : ""}>${esc(d || "待归类")}</option>`).join("")}</select>
+              </div>
+              <textarea class="s16-op-edit-hint" data-s16-edit="${editKey}:hint" rows="3" placeholder="完整 hint（可编辑后采纳）" aria-label="目标 hint">${esc(cur.hint)}</textarea>
+            </div>`;
+          }).join("");
           const stateBadge = autoApplied
             ? `<span class="tiny" style="color:#6ee7b7">✓ 已写入表格</span>`
             : (isAdvise
-                ? `<span class="tiny" style="color:#fbbf24">建议方案（未改表）</span>`
+                ? `<span class="tiny" style="color:#fbbf24">建议方案（${checked ? "已勾选，待采纳" : "未改表"}）</span>`
                 : `<span class="tiny" style="color:var(--dim)">历史记录</span>`);
-          return `<div class="s16-op-card">
+          return `<div class="s16-op-card${checked ? " is-adopted" : ""}" data-s16-op-card="${adoptKey}">
             <div class="s16-op-head">
-              <div><span class="s16-op-badge ${esc(op.op || "")}">${esc(opLabel[op.op] || op.op || "")}</span><b>${esc(op.title || "")}</b></div>
+              <div>${editable ? `<label class="s16-op-adopt" title="勾选后可批量采纳此条建议（可先编辑目标属性名/维度/hint）"><input type="checkbox" data-s16-adopt="${adoptKey}" ${checked ? "checked" : ""}>采纳</label>` : ""}<span class="s16-op-badge ${esc(op.op || "")}">${esc(opLabel[op.op] || op.op || "")}</span><b>${esc(op.title || "")}</b></div>
               ${stateBadge}
             </div>
             ${op.reason ? `<div class="tiny" style="color:var(--dim);margin-top:3px">${esc(op.reason)}</div>` : ""}
@@ -6217,6 +6271,7 @@ function renderS16DshMessages(messages) {
       : "";
     return `<div class="s16-dsh-turn assistant"><div class="s16-dsh-avatar">DS</div><div class="s16-dsh-bubble"><div class="s16-dsh-text">${esc(m.text || "")}</div>${opsHtml}</div></div>`;
   }).join("");
+  refreshS16AdoptInfo();
   stream.scrollTop = stream.scrollHeight;
 }
 
@@ -6247,7 +6302,7 @@ function applyS16DshOperationToList(cur, op) {
       if (!firstTargetName) firstTargetName = nm;
       const dupIdx = kept.findIndex(a => String(a.name || "").trim() === nm);
       if (dupIdx !== -1) {
-        kept[dupIdx] = { ...kept[dupIdx], dim: t.dim || kept[dupIdx].dim, hint: t.hint || kept[dupIdx].hint, modified: true };
+        kept[dupIdx] = { ...kept[dupIdx], dim: t.dim || kept[dupIdx].dim, hint: t.hint || kept[dupIdx].hint, modified: true, dsh_modified: true };
       } else {
         newRows.push({
           name: nm,
@@ -6255,6 +6310,7 @@ function applyS16DshOperationToList(cur, op) {
           hint: t.hint || "",
           source: "manual",
           modified: true,
+          dsh_modified: true,
           is_new: true,
           bands: Array.from(bandUnion),
         });
@@ -6277,6 +6333,7 @@ function applyS16DshOperationToList(cur, op) {
           dim: t.dim || list[idx].dim,
           hint: t.hint || list[idx].hint,
           modified: true,
+          dsh_modified: true,
         };
         if (!firstTargetName) firstTargetName = list[idx].name;
       }
@@ -6291,7 +6348,7 @@ function applyS16DshOperationToList(cur, op) {
       if (!firstTargetName) firstTargetName = nm;
       const idx = findIdx(nm);
       if (idx !== -1) {
-        list[idx] = { ...list[idx], dim: t.dim || list[idx].dim, hint: t.hint || list[idx].hint, modified: true };
+        list[idx] = { ...list[idx], dim: t.dim || list[idx].dim, hint: t.hint || list[idx].hint, modified: true, dsh_modified: true };
       } else {
         list.push({
           name: nm,
@@ -6299,6 +6356,7 @@ function applyS16DshOperationToList(cur, op) {
           hint: t.hint || "",
           source: "manual",
           modified: true,
+          dsh_modified: true,
           is_new: true,
           bands: [],
         });
@@ -6315,22 +6373,114 @@ function applyS16DshOperationToList(cur, op) {
   return { list, focusName: "" };
 }
 
-function undoS16DshTurn(ti) {
-  const snap = __s16DshUndoSnapshots.get(ti);
-  if (!snap) return;
-  __s16DshUndoSnapshots.delete(ti);
-  __s16DshAutoAppliedTurns.delete(ti);
+function syncS16TurnUndoMap() {
+  __s16DshUndoSnapshots.clear();
+  const seen = new Set();
+  for (const entry of __s16DshUndoStack) {
+    if (!seen.has(entry.turn)) {
+      seen.add(entry.turn);
+      __s16DshUndoSnapshots.set(entry.turn, entry.snapshot);
+    }
+  }
+}
+
+function undoS16DshLastOp() {
+  if (__s16DshBusy || !__s16DshUndoStack.length) return;
+  const entry = __s16DshUndoStack.pop();
+  if (!__s16DshUndoStack.some(e => e.turn === entry.turn)) {
+    __s16DshAutoAppliedTurns.delete(entry.turn);
+  }
+  syncS16TurnUndoMap();
+  const snap = JSON.parse(JSON.stringify(entry.snapshot));
   renderAttrRows(snap);
   updateAttrStatus(snap);
   markAttrDirty();
+  __s16DshPendingNotices.push(
+    `用户已撤销上一步修改（${entry.label || "DeepSeek 修改"}）；当前属性表已恢复为撤销后的状态，请以本轮提供的最新属性表为准，不要重复应用已撤销的修改。`
+  );
   renderS16DshMessages(__s16DshMessages);
+  syncS16DshControls();
+  toast(`已撤销上一步：${entry.label || "DeepSeek 修改"}`, "info");
+}
+
+function undoS16DshTurn(ti) {
+  if (__s16DshBusy) return;
+  const idx = __s16DshUndoStack.findIndex(e => e.turn === ti);
+  if (idx < 0) {
+    __s16DshUndoSnapshots.delete(ti);
+    __s16DshAutoAppliedTurns.delete(ti);
+    renderS16DshMessages(__s16DshMessages);
+    syncS16DshControls();
+    return;
+  }
+  const snap = JSON.parse(JSON.stringify(__s16DshUndoStack[idx].snapshot));
+  const removed = __s16DshUndoStack.splice(idx);
+  removed.forEach(e => __s16DshAutoAppliedTurns.delete(e.turn));
+  syncS16TurnUndoMap();
+  renderAttrRows(snap);
+  updateAttrStatus(snap);
+  markAttrDirty();
+  __s16DshPendingNotices.push(
+    `用户已撤销 DeepSeek 本轮修改；当前属性表已恢复，请以本轮提供的最新属性表为准，不要重复应用已撤销的修改。`
+  );
+  renderS16DshMessages(__s16DshMessages);
+  syncS16DshControls();
   toast("已撤销本轮 DeepSeek CLI 对属性表的修改", "info");
+}
+
+function collectS16AdoptedOperations() {
+  const out = [];
+  [...__s16DshAdopted].map(k => {
+    const [ti, oi] = k.split(":").map(Number);
+    return { ti, oi, k };
+  }).sort((a, b) => a.ti - b.ti || a.oi - b.oi).forEach(({ ti, oi }) => {
+    const m = __s16DshMessages[ti];
+    if (!m || m.role !== "assistant") return;
+    const ops = Array.isArray(m.operations) ? m.operations : [];
+    const op = ops[oi];
+    if (!op) return;
+    const targets = (op.targets || []).map((t, tIdx) => {
+      const e = __s16DshEdits.get(`${ti}:${oi}:${tIdx}`) || {};
+      return {
+        name: String(e.name != null ? e.name : (t.name || "")).trim(),
+        dim: String(e.dim != null ? e.dim : (t.dim || "核心功能")).trim() || "核心功能",
+        hint: String(e.hint != null ? e.hint : (t.hint || "")).trim(),
+      };
+    }).filter(t => t.name);
+    out.push({
+      op: op.op,
+      title: op.title || "",
+      reason: op.reason || "",
+      sources: (op.sources || []).map(s => String(s || "").trim()).filter(Boolean),
+      targets,
+    });
+  });
+  return out;
+}
+
+function buildS16AdoptMessage(userText, adopted) {
+  const lines = [
+    "用户明确要求：采纳以下已勾选并可能手工编辑过的建议，直接修改上方属性表。",
+    "mode 必须为 apply；请严格按以下采纳方案输出 operations，必须保留用户编辑后的属性名、维度和 hint，不要忽略或擅自改回。",
+    "【已采纳建议】",
+  ];
+  adopted.forEach((op, i) => {
+    lines.push(`${i + 1}. ${JSON.stringify(op)}`);
+  });
+  lines.push(`原始用户消息：${userText}`);
+  return lines.join("\n");
 }
 
 async function loadStep16DshChat(file) {
   if (!file) return;
   __s16DshUndoSnapshots.clear();
   __s16DshAutoAppliedTurns.clear();
+  __s16DshAdopted.clear();
+  __s16DshEdits.clear();
+  __s16DshUndoStack = [];
+  __s16DshPendingNotices = [];
+  refreshS16AdoptInfo();
+  syncS16DshControls();
   try {
     const d = await api(`/api/attr-spec/dsh-chat?file=${encodeURIComponent(file)}`);
     if (file !== selFile) return;
@@ -6346,8 +6496,21 @@ async function sendS16DshChat(forcedText) {
   if (__s16DshBusy || !selFile) return;
   const inp = $("s16DshInput");
   const fromButton = typeof forcedText === "string" && forcedText.trim();
-  const text = (fromButton ? forcedText : (inp ? inp.value : "")).trim();
+  let text = (fromButton ? forcedText : (inp ? inp.value : "")).trim();
   if (!text) { toast("请先输入给 DeepSeek CLI 的要求", "err"); return; }
+  const adopted = collectS16AdoptedOperations();
+  const wantsAdopt = /采纳|采用.*意见|按所选|按勾选|按采纳/.test(text);
+  if (wantsAdopt && !adopted.length) {
+    toast("请先勾选要采纳的建议（可先在建议卡片中编辑目标属性名/维度/hint）", "err");
+    return;
+  }
+  const wantsModify = /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改/.test(text);
+  if (adopted.length && wantsModify) {
+    text = buildS16AdoptMessage(text, adopted);
+  }
+  if (__s16DshPendingNotices.length) {
+    text = `【系统状态更新】\n${__s16DshPendingNotices.splice(0).join("\n")}\n\n${text}`;
+  }
   __s16DshBusy = true;
   syncS16DshControls();
   const file = selFile;
@@ -6367,14 +6530,23 @@ async function sendS16DshChat(forcedText) {
     const shouldApply = d.turn && d.turn.mode === "apply" && ops.length > 0;
     if (shouldApply) {
       let cur = collectAttrRows();
-      __s16DshUndoSnapshots.set(lastIdx, JSON.parse(JSON.stringify(cur)));
       let lastFocus = "";
-      ops.forEach(op => {
+      ops.forEach((op, oi) => {
+        const before = JSON.parse(JSON.stringify(cur));
         const res = applyS16DshOperationToList(cur, op);
         cur = res.list;
+        __s16DshUndoStack.push({
+          snapshot: before,
+          label: op.title || op.op || `第${oi + 1}项修改`,
+          turn: lastIdx,
+          opIndex: oi,
+        });
         if (res.focusName) lastFocus = res.focusName;
       });
+      syncS16TurnUndoMap();
       __s16DshAutoAppliedTurns.add(lastIdx);
+      __s16DshAdopted.clear();
+      refreshS16AdoptInfo();
       renderAttrRows(cur);
       updateAttrStatus(cur);
       markAttrDirty();
@@ -6401,6 +6573,11 @@ async function resetS16DshChat() {
     if (file !== selFile) return;
     __s16DshUndoSnapshots.clear();
     __s16DshAutoAppliedTurns.clear();
+    __s16DshAdopted.clear();
+    __s16DshEdits.clear();
+    __s16DshUndoStack = [];
+    __s16DshPendingNotices = [];
+    refreshS16AdoptInfo();
     setS16DshBadge(!!d.dsh_available);
     renderS16DshMessages(d.messages || []);
     toast("已开启新的步骤16 DeepSeek CLI 会话", "ok");
@@ -6432,8 +6609,33 @@ async function resetS16DshChat() {
   if (next) next.addEventListener("click", () => focusAttrSearchMatch(__attrSearchIdx + 1));
   if (clr) clr.addEventListener("click", () => { if (inp) inp.value = ""; runAttrSearch(false); if (inp) inp.focus(); });
 
-  const sendBtn = $("btnS16DshSend"), suggestBtn = $("btnS16DshSuggest"), resetBtn = $("btnS16DshReset"), dshInp = $("s16DshInput");
+  const sendBtn = $("btnS16DshSend"), suggestBtn = $("btnS16DshSuggest"), resetBtn = $("btnS16DshReset"), dshInp = $("s16DshInput"), undoStepBtn = $("btnS16DshUndoStep");
   const expandBtn = $("btnS16DshExpand");
+  const s16Stream = $("s16DshStream");
+  if (s16Stream) {
+    s16Stream.addEventListener("input", (ev) => {
+      const el = ev.target.closest && ev.target.closest("[data-s16-edit]");
+      if (!el) return;
+      const parts = String(el.getAttribute("data-s16-edit") || "").split(":");
+      if (parts.length !== 4) return;
+      const field = parts.pop();
+      const key = parts.join(":");
+      const cur = __s16DshEdits.get(key) || { name: "", dim: "核心功能", hint: "" };
+      cur[field] = el.value;
+      __s16DshEdits.set(key, cur);
+    });
+    s16Stream.addEventListener("change", (ev) => {
+      const chk = ev.target.closest && ev.target.closest("[data-s16-adopt]");
+      if (!chk) return;
+      const key = chk.getAttribute("data-s16-adopt");
+      if (chk.checked) __s16DshAdopted.add(key);
+      else __s16DshAdopted.delete(key);
+      const card = chk.closest(".s16-op-card");
+      if (card) card.classList.toggle("is-adopted", chk.checked);
+      refreshS16AdoptInfo();
+      syncS16DshControls();
+    });
+  }
   let s16BoxHome = null;
   const setS16DshExpanded = (on) => {
     const box = $("s16DshBox");
@@ -6464,6 +6666,7 @@ async function resetS16DshChat() {
   };
   if (sendBtn) sendBtn.addEventListener("click", () => sendS16DshChat());
   if (suggestBtn) suggestBtn.addEventListener("click", () => sendS16DshChat(S16_DEFAULT_SUGGEST_PROMPT));
+  if (undoStepBtn) undoStepBtn.addEventListener("click", () => undoS16DshLastOp());
   if (resetBtn) resetBtn.addEventListener("click", () => resetS16DshChat());
   if (expandBtn) expandBtn.addEventListener("click", () => {
     const box = $("s16DshBox");
