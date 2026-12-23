@@ -290,3 +290,47 @@ def test_lookup_tag_dialog_retries_and_logs_when_open_fails(monkeypatch):
     fill_logs = []
     assert live._fill_lookup_tags(FakePage(), "关键词", ["cat feeder"], "关键词", fill_logs.append) == 0
     assert any("多值输入弹窗未打开" in line or "多值录入弹窗未打开" in line for line in fill_logs)
+
+
+@pytest.fixture(scope="module")
+def promo_browser():
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as pw:
+        executable = pw.chromium.executable_path
+        if not Path(executable).is_file():
+            pytest.skip("Local Chromium is required for promotion modal tests")
+        browser = pw.chromium.launch(executable_path=executable)
+        yield browser
+        browser.close()
+
+
+def test_dismiss_sellersprite_marketing_modal_and_keep_tag_dialog(promo_browser):
+    """二维码/试用/推荐码营销弹窗要能关闭；带输入框的多值录入弹窗绝不能被误关。"""
+    from steps._browser_ux import dismiss_sellersprite_promotions
+
+    page = promo_browser.new_page()
+    try:
+        page.set_content("""
+            <div id="qrPromo" class="el-dialog" style="position:fixed;inset:0;z-index:99">
+              <div>没能拥有你，一定是我魅力不够，再给我一次机会试试看！</div>
+              <div>7天免费试用直接送你！推荐码 扫码添加客服小姐姐</div>
+              <button class="el-dialog__headerbtn" onclick="document.getElementById('qrPromo').remove()">×</button>
+            </div>
+        """)
+        logs = []
+        assert dismiss_sellersprite_promotions(page, logs.append) is True
+        assert page.locator("#qrPromo").count() == 0
+        assert any("营销推广弹窗" in line for line in logs)
+
+        page.set_content("""
+            <div id="tagDialog" class="el-dialog" style="position:fixed;inset:0;z-index:99">
+              <div>推荐码 最多输入20个关键词，回车提交单个关键词</div>
+              <input class="el-input__inner">
+              <button class="el-dialog__headerbtn" onclick="document.getElementById('tagDialog').remove()">×</button>
+              <button>清除</button><button>确定</button>
+            </div>
+        """)
+        assert dismiss_sellersprite_promotions(page, lambda _: None) is False
+        assert page.locator("#tagDialog").count() == 1
+    finally:
+        page.close()

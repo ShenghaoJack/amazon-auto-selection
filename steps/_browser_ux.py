@@ -181,7 +181,15 @@ def click_by_text(page, text: str, what: str = "", *, timeout: int = 6000, log=N
     return click_verified(page, f"text={text}", what=what or f"文本「{text}」",
                           timeout=timeout, log=log, skip_header=skip_header)
 def dismiss_sellersprite_promotions(page, log=None) -> bool:
-    """Close only a clearly identified live-course promotion, never workflow dialogs."""
+    """Close only clearly identified SellerSprite promotions, never workflow dialogs.
+
+    2026-12-23: 服务器 14.2 失败现场截图显示还有另一种营销弹窗（"没能拥有你，一定是我
+    魅力不够，再给我一次机会试试看！" + 二维码 + "7天免费试用/推荐码/扫码添加客服"），
+    它带全屏遮罩会拦截关键词/品牌上传图标点击；旧实现只识别"报名观看/直播亮点"直播课
+    弹窗，对这种弹窗完全无效。现在补充识别并关闭这类营销弹窗；带输入框的多值录入弹窗
+    和带"清除/确定"的流程弹窗一律不动。
+    """
+    # 1) 直播课程推广弹窗（原有逻辑：只认明确文案 + 报名观看按钮的容器）
     try:
         anchors = page.get_by_text('报名观看', exact=False)
         for i in range(min(anchors.count(), 5)):
@@ -210,7 +218,76 @@ def dismiss_sellersprite_promotions(page, log=None) -> bool:
                             log('已关闭卖家精灵直播课程推广弹窗')
                         return True
     except Exception:
-        # A failed promotional dismissal must not be mistaken for success.
-        return False
-    return False
+        # 直播课弹窗识别失败不能阻断下面通用营销弹窗的关闭。
+        pass
 
+    # 2) 通用营销/优惠/二维码弹窗：文案明确命中，且弹窗内没有流程输入框。
+    promo_markers = (
+        '没能拥有你', '再给我一次机会', '7天免费试用', '推荐码', '扫码添加',
+        '客服小姐姐', '免费领取推荐码', '添加我们客服', '扫码添加我们客服',
+    )
+    closed = False
+    try:
+        dialogs = page.locator('.el-dialog:visible, .el-message-box:visible')
+        for i in range(min(dialogs.count(), 8)):
+            dlg = dialogs.nth(i)
+            try:
+                if not dlg.is_visible():
+                    continue
+                text = dlg.inner_text(timeout=900)
+            except Exception:
+                continue
+            if not text or len(text) > 3000:
+                continue
+            if not any(marker in text for marker in promo_markers):
+                continue
+            # 安全护栏：多值录入/流程弹窗带输入框，或明确包含"清除/确定"，绝不关闭。
+            try:
+                if dlg.locator('input.el-input__inner, textarea').count() > 0:
+                    continue
+            except Exception:
+                pass
+            if '最多输入20个' in text or ('清除' in text and '确定' in text):
+                continue
+            controls = dlg.locator(
+                '.el-dialog__headerbtn, .el-message-box__headerbtn, .el-dialog__close, '
+                '[class*="close" i], [aria-label*="关闭"], [aria-label*="close" i], '
+                '[title*="关闭"], [title*="close" i], button:has-text("×"), button:has-text("✕")')
+            for k in range(min(controls.count(), 10)):
+                control = controls.nth(k)
+                try:
+                    if not control.is_visible():
+                        continue
+                    control.click(timeout=1500)
+                except Exception:
+                    continue
+                try:
+                    page.wait_for_timeout(250)
+                    if not dlg.is_visible():
+                        if log:
+                            log('已关闭卖家精灵营销推广弹窗')
+                        closed = True
+                        break
+                except Exception:
+                    if log:
+                        log('已关闭卖家精灵营销推广弹窗')
+                    closed = True
+                    break
+            if closed:
+                break
+            # 兜底：部分 Element UI 弹窗支持 Esc 关闭
+            try:
+                page.keyboard.press('Escape')
+                page.wait_for_timeout(250)
+                if not dlg.is_visible():
+                    if log:
+                        log('已关闭卖家精灵营销推广弹窗(Esc)')
+                    closed = True
+                    break
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if closed:
+        return True
+    return False
