@@ -149,11 +149,12 @@ def _build_step16_prompt(
 
     return (
         f"你是亚马逊选品流水线「步骤16 属性集提取与确认」的专业属性架构助手。当前类目：{cat or '未命名类目'}。\n"
-        "请基于下方当前属性表，严格按用户要求分析属性合并、hint 取值去重/边界厘清、混杂维度拆分或增删，并输出**严格 JSON**（不要输出 JSON 以外的多余文字）。\n\n"
+        "请基于下方当前属性表，严格按用户意图输出**严格 JSON**（不要输出 JSON 以外的多余文字）。\n\n"
         f"当前属性表（共 {len(attr_lines)} 个）：\n{attr_block}{hp_block}\n\n"
         f"用户要求：\n{message.strip()}\n\n"
         "输出规范（必须返回一个合法 JSON 对象）：\n"
         "{\n"
+        '  "mode": "advise | apply",\n'
         '  "reply": "简洁清晰的中文业务分析与操作说明（可用换行分点）",\n'
         '  "operations": [\n'
         "    {\n"
@@ -167,19 +168,21 @@ def _build_step16_prompt(
         "    }\n"
         "  ]\n"
         "}\n\n"
-        "重要约束：\n"
-        "1. `dim` 必须是四选一：核心功能、技术方案、材料材质、结构与规格。\n"
-        "2. `hint` 必须规范完整，便于后续步骤16契约推导与步骤17/18标准化：\n"
+        "重要约束（两阶段原则：先建议，确认后再改表）：\n"
+        "1. `mode` 判定规则：\n"
+        "   - 默认使用 `\"advise\"`：当用户在询问、诊断、排查重复/合并/拆分思路、征求意见时，必须设为 `\"advise\"`。此时在 `reply` 和 `operations` 中给出清晰的建议方案供人工审阅，前端**不会**改动属性表；并在 `reply` 结尾提示用户「如需执行（或只执行其中某几项），请直接回复确认」。\n"
+        "   - 仅当用户明确下达修改/执行指令（如「按上面改」「执行全部/第1、2项」「把 A 和 B 合并」「把出水模式拆成……」「帮我直接修改/去重」）时，才设为 `\"apply\"`，前端将直接把 `operations` 写入属性表。\n"
+        "2. `dim` 必须是四选一：核心功能、技术方案、材料材质、结构与规格。\n"
+        "3. `hint` 必须规范完整，便于后续步骤16契约推导与步骤17/18标准化：\n"
         "   - 多选：形态：多选（闭集或开放，、分隔：选项1/选项2/...；缺失填未明确）。附边界排除说明。\n"
         "   - 单选：形态：单选（闭集或开放：选项1/选项2/...；缺失填未明确）。\n"
         "   - 数值：形态：数值；单一单位：<单位>（或纯数字）；缺失填未明确。\n"
         "   - 布尔：形态：布尔；取值：是 / 否 / 未明确；明确判定条件。\n"
-        "3. `op` 语义：\n"
+        "4. `op` 语义：\n"
         "   - `merge`：把 `sources` 中多个重复/近义属性合并为 `targets` 中的 1 个规范属性并生成合并后的完整 hint；\n"
         "   - `dedupe_hint`：保留属性名，对 `sources`/`targets` 对应属性的 hint 取值去重、移除跨属性重复选项并补清边界；\n"
         "   - `split`：把 `sources` 中 1 个维度混杂的属性拆成 `targets` 中的多个独立属性，每个都要给出独立完整的 name/dim/hint；\n"
         "   - `add`：新增属性；`delete`：删除冗余属性。\n"
-        "4. 如果用户只是咨询或当前无须修改，可返回 `\"operations\": []` 并在 `reply` 中解答。\n"
     )
 
 
@@ -211,9 +214,12 @@ def run_step16_dsh_chat(
     raw_text = str(raw_res.get("text") or "").strip()
     parsed = extract_json_object(raw_text)
     if parsed and isinstance(parsed, dict):
+        raw_mode = str(parsed.get("mode") or "").strip().lower()
+        mode = "apply" if raw_mode == "apply" else "advise"
         reply_text = str(parsed.get("reply") or "").strip() or raw_text
         operations = _normalize_operations(parsed.get("operations"))
     else:
+        mode = "advise"
         reply_text = raw_text or "DeepSeek CLI 未返回有效内容，请重试。"
         operations = []
 
@@ -221,6 +227,7 @@ def run_step16_dsh_chat(
     user_turn = {"role": "user", "text": msg, "created_at": ts}
     asst_turn = {
         "role": "assistant",
+        "mode": mode,
         "text": reply_text,
         "operations": operations,
         "usage": raw_res.get("usage") or {},

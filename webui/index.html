@@ -1759,7 +1759,7 @@
         <div class="s16-dsh-head">
           <div>
             <div style="font-weight:700;font-size:13.5px">DeepSeek Harness CLI · 对话式属性表编辑</div>
-            <div class="tiny" style="color:var(--dim)">直接输入自然语言指令，CLI 将自动操作上方属性表（属性合并生成 hint、hint 取值去重、拆分多属性并入表）</div>
+            <div class="tiny" style="color:var(--dim)">先由 AI 诊断并给出合并 / 去重 hint / 拆分建议，确认后再由 CLI 直接修改上方属性表</div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span id="s16DshBadge" class="s16-dsh-badge">DeepSeek CLI 检测中…</span>
@@ -1767,10 +1767,10 @@
           </div>
         </div>
         <div id="s16DshStream" class="s16-dsh-stream" aria-live="polite">
-          <div class="tiny" style="color:var(--dim);padding:6px">直接发送指令，DeepSeek CLI 会自动修改上方属性表并展示变更明细（支持撤销本轮改动，核对后点「保存属性集」落盘）。</div>
+          <div class="tiny" style="color:var(--dim);padding:6px">先向 CLI 咨询诊断建议（不会直接改表），确认方案后回复「执行」或具体修改指令，CLI 将自动修改上方属性表（支持撤销本轮改动）。</div>
         </div>
         <div class="s16-dsh-inputbar">
-          <textarea id="s16DshInput" rows="2" placeholder="输入自然语言要求（Ctrl+Enter 发送），例如：把「出水模式」拆成「出水模式」和「出水口形态」；把「支架高度调节」合并到「高度调节结构」；帮我给重复属性的 hint 取值去重"></textarea>
+          <textarea id="s16DshInput" rows="2" placeholder="输入自然语言（Ctrl+Enter 发送）：先问「帮我看看哪些属性重复、hint 取值重叠或需要拆分」，看完建议再回复「按上面执行」让 CLI 改表"></textarea>
           <button id="btnS16DshSend" type="button" class="btn-ok" style="min-width:78px">发送</button>
         </div>
       </div>
@@ -6156,16 +6156,22 @@ function renderS16DshMessages(messages) {
     const ops = Array.isArray(m.operations) ? m.operations : [];
     const autoApplied = __s16DshAutoAppliedTurns.has(ti);
     const canUndo = __s16DshUndoSnapshots.has(ti);
+    const isAdvise = (m.mode || "advise") !== "apply";
     const opsHtml = ops.length
       ? `<div class="s16-dsh-ops">` + ops.map((op) => {
           const srcs = (op.sources || []).length ? `<div class="tiny" style="color:var(--dim);margin-top:3px">原属性：${esc((op.sources || []).join("、"))}</div>` : "";
           const tgts = (op.targets || []).map(t =>
             `<div class="s16-op-target"><b>${esc(t.name)}</b> <span class="tiny" style="color:#a9c4ff">[${esc(t.dim || "核心功能")}]</span><div class="tiny" style="color:var(--txt-2);margin-top:2px">${esc(t.hint || "")}</div></div>`
           ).join("");
+          const stateBadge = autoApplied
+            ? `<span class="tiny" style="color:#6ee7b7">✓ 已写入表格</span>`
+            : (isAdvise
+                ? `<span class="tiny" style="color:#fbbf24">建议方案（未改表）</span>`
+                : `<span class="tiny" style="color:var(--dim)">历史记录</span>`);
           return `<div class="s16-op-card">
             <div class="s16-op-head">
               <div><span class="s16-op-badge ${esc(op.op || "")}">${esc(opLabel[op.op] || op.op || "")}</span><b>${esc(op.title || "")}</b></div>
-              ${autoApplied ? `<span class="tiny" style="color:#6ee7b7">✓ 已写入表格</span>` : `<span class="tiny" style="color:var(--dim)">历史记录</span>`}
+              ${stateBadge}
             </div>
             ${op.reason ? `<div class="tiny" style="color:var(--dim);margin-top:3px">${esc(op.reason)}</div>` : ""}
             ${srcs}${tgts}
@@ -6321,7 +6327,8 @@ async function sendS16DshChat() {
     const msgs = Array.isArray(d.messages) ? d.messages : [];
     const lastIdx = msgs.length - 1;
     const ops = (d.turn && Array.isArray(d.turn.operations)) ? d.turn.operations : [];
-    if (ops.length > 0) {
+    const shouldApply = d.turn && d.turn.mode === "apply" && ops.length > 0;
+    if (shouldApply) {
       let cur = collectAttrRows();
       __s16DshUndoSnapshots.set(lastIdx, JSON.parse(JSON.stringify(cur)));
       let lastFocus = "";

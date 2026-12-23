@@ -26,6 +26,7 @@ def test_step16_dsh_chat_merge_dedupe_split_and_persist(tmp_path):
     def fake_invoker(prompt, *, session_id=None, cwd=None, config_values=None):
         seen_prompts.append(prompt)
         payload = {
+            "mode": "apply",
             "reply": "已识别 1 组可合并属性、1 组 hint 去重、1 个需拆分的混杂属性。",
             "operations": [
                 {
@@ -83,6 +84,7 @@ def test_step16_dsh_chat_merge_dedupe_split_and_persist(tmp_path):
     )
     assert res["ok"] is True
     assert res["session_id"] == "sess-s16-001"
+    assert res["turn"]["mode"] == "apply"
     assert len(res["messages"]) == 2
     ops = res["turn"]["operations"]
     assert [o["op"] for o in ops] == ["merge", "split", "dedupe_hint"]
@@ -111,4 +113,5 @@ def test_step16_dsh_chat_plain_text_fallback_and_empty_message(tmp_path):
         invoker=lambda *a, **kw: {"session_id": "s2", "text": "当前属性集结构清晰，暂无需调整。", "usage": {}},
     )
     assert res["turn"]["text"] == "当前属性集结构清晰，暂无需调整。"
+    assert res["turn"]["mode"] == "advise"
     assert res["turn"]["operations"] == []
