@@ -4,7 +4,13 @@ window.Step18Panel = (() => {
   let proposal = null, active = false;
   let selectedChanges = null, pagedPreview = null;
   let gridData = null, gridPage = 0, gridSearch = "", gridOnlyChanged = false, activeSugAttr = "";
-  let chatPending = null, activeChatJobId = "", chatSending = false, chatPollTimer = null;
+let chatPending = null, activeChatJobId = "", chatSending = false, chatPollTimer = null;
+const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一轮全面诊断并给出建议（mode 必须为 advise，不要改表、不要生成修改预览）：\n"
+  + "1）逐属性检查当前唯一值：单位/写法格式不统一、同义或粒度混杂可归并、重复/异常取值、空值及「未明确」缺口，以及可能错判的取值；\n"
+  + "2）对每个有问题的属性给出具体标准化建议：列出「旧值 → 建议新值」映射、归并/保留边界、需要人工确认的取舍及理由；\n"
+  + "3）检查步骤17三次标注存在分歧、有视觉补充或原文证据不足的商品，指出建议逐行核查的属性与范围（确认后将结合标题、五点描述和全部图片链接多模态重判）；\n"
+  + "4）按影响面和风险排序，给出建议执行顺序与注意事项；\n"
+  + "5）只输出诊断建议，不要输出 value_maps / cell_edits / rejudge_requests / delete_rows（保持为空）；最后提示我确认后回复「按上面执行」。回复使用严格 JSON。";
   const GRID_PAGE_SIZE = 100;
   const exportingFiles = new Set();
   let loadPromise = null, loadFile = "";
@@ -106,6 +112,8 @@ window.Step18Panel = (() => {
       if (redefineBtn) redefineBtn.disabled = !data?.ready || data.stale || !data?.attributes?.length;
       const chatSendBtn = q("#s18ChatSend");
       if (chatSendBtn) chatSendBtn.disabled = !data?.ready || data.stale || chatSending || (gridData && !gridData.dsh_available);
+      const chatSuggestBtn = q("#s18ChatSuggest");
+      if (chatSuggestBtn) chatSuggestBtn.disabled = !data?.ready || data.stale || chatSending || (gridData && !gridData.dsh_available);
       const chatResetBtn = q("#s18ChatReset");
       if (chatResetBtn) chatResetBtn.disabled = !data?.ready || chatSending;
       qa("[data-chat-apply]").forEach(btn => { btn.disabled = !data?.ready || data.stale || !chatPending?.id || chatSending; });
@@ -727,7 +735,7 @@ window.Step18Panel = (() => {
     const sid = gridData?.chat?.session_id || "";
     if (meta) meta.textContent = sid ? `会话 ${sid.slice(0, 18)}… · 上下对话结构 · 可先要建议再确认执行，支持多轮修改` : "上下对话结构 · 可先让 CLI 给一轮建议，确认后再执行修改；Excel 工作表与改动前后唯一值展示在对话流中";
     if (!msgs.length) {
-      log.innerHTML = `<div class="s18-chat-empty">在下方输入框发送自然语言要求，或点击上方 Excel 表格的任意属性表头将标准化建议一键复制过来。例如：<br>• 先问「帮我看看哪些属性/取值需要标准化，先给一轮建议」→ 看完建议后回复「按上面执行」生成修改预览<br>• 直接说「把『材质』中的 304不锈钢/不锈钢统一为『不锈钢』，同时把『水箱容量』全部统一为 L 单位」，生成预览后点击确认应用<br>• 逐行核查「整机结构形态」第1/2/3次分歧的商品，结合标题、五点描述和图片链接重新判定</div>`;
+      log.innerHTML = `<div class="s18-chat-empty">在下方输入框发送自然语言要求，或直接点击「先给建议」让 CLI 先诊断且不改表；也可点击上方 Excel 表格的任意属性表头将标准化建议一键复制过来。例如：<br>• 点击「先给建议」看一轮诊断 → 确认后回复「按上面执行」生成修改预览<br>• 直接说「把『材质』中的 304不锈钢/不锈钢统一为『不锈钢』，同时把『水箱容量』全部统一为 L 单位」，生成预览后点击确认应用<br>• 逐行核查「整机结构形态」第1/2/3次分歧的商品，结合标题、五点描述和图片链接重新判定</div>`;
       return;
     }
     log.innerHTML = msgs.map((m, idx) => {
@@ -864,9 +872,10 @@ window.Step18Panel = (() => {
     }
   }
 
-  async function sendDshChat() {
+  async function sendDshChat(forcedText) {
     const input = q("#s18ChatInput");
-    const msg = (input?.value || "").trim();
+    const fromButton = typeof forcedText === "string" && forcedText.trim();
+    const msg = (fromButton ? forcedText : (input?.value || "")).trim();
     if (!msg) { notice("请先在下方对话框输入标准化要求，或点击属性表头复制建议。", true); return; }
     if (options.isRunning()) { notice("当前有流水线运行，请结束后再操作步骤18。", true); return; }
     chatSending = true;
@@ -878,7 +887,7 @@ window.Step18Panel = (() => {
       chatPending = null;
       renderChatLog();
       renderExcelGrid();
-      input.value = "";
+      if (input && !fromButton) input.value = "";
       activeChatJobId = r.job_id;
       pollChatJob(r.job_id, generation);
     } catch (e) {
@@ -915,6 +924,7 @@ window.Step18Panel = (() => {
       options.toast?.(`已将 ${lines.length} 个待清洗属性的建议复制到对话框`, "ok");
     });
     q("#s18ChatSend")?.addEventListener("click", sendDshChat);
+    q("#s18ChatSuggest")?.addEventListener("click", () => sendDshChat(S18_DEFAULT_SUGGEST_PROMPT));
     q("#s18ChatInput")?.addEventListener("keydown", e => {
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !q("#s18ChatSend")?.disabled) {
         e.preventDefault();

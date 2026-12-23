@@ -1784,9 +1784,10 @@
         </div>
         <div class="s16-dsh-composer-wrap">
           <div class="s16-dsh-composer">
-            <textarea id="s16DshInput" rows="2" placeholder="输入自然语言（Ctrl+Enter 发送）：先问「帮我看看哪些属性重复、hint 取值重叠或需要拆分」，看完建议再回复「按上面执行」让 CLI 改表"></textarea>
+            <textarea id="s16DshInput" rows="2" placeholder="输入自然语言（Ctrl+Enter 发送），或直接点右侧「先给建议」：先诊断重复/混排/拆分与高价差异化候选，看完建议再回复「按上面执行」让 CLI 改表"></textarea>
             <div class="s16-dsh-composer-bar">
               <span class="tiny" style="color:var(--dim)">Ctrl+Enter 发送 · 先建议后执行 · 支持撤销本轮改动</span>
+              <button id="btnS16DshSuggest" type="button" class="btn-sm btn-ghost" disabled title="让 DeepSeek CLI 先生成一轮诊断建议（含高价差异化候选属性分析，不改表）">先给建议</button>
               <button id="btnS16DshSend" type="button" class="btn-ok s16-dsh-send">发送</button>
             </div>
           </div>
@@ -1911,6 +1912,7 @@
             <div class="s18-dsh-composer-bar">
               <span id="s18ChatStatus" class="s18-help" style="margin:0"></span>
               <div class="s18-row">
+                <button id="s18ChatSuggest" type="button" class="btn-sm btn-ghost" disabled title="让 DeepSeek CLI 先生成一轮标准化诊断建议（不改表、不生成修改预览）">先给建议</button>
                 <button id="s18ChatClearInput" type="button" class="btn-sm btn-ghost">清空</button>
                 <button id="s18ChatSend" type="button" class="btn-ok s18-dsh-send" disabled>发送 ↑</button>
               </div>
@@ -6130,31 +6132,42 @@ function locateAttrByName(name) {
 
 /* ============ 步骤16 DeepSeek Harness CLI 对话助手 ============ */
 let __s16DshBusy = false;
+let __s16DshAvailable = null;
 let __s16DshMessages = [];
 const __s16DshUndoSnapshots = new Map();
 const __s16DshAutoAppliedTurns = new Set();
+const S16_DEFAULT_SUGGEST_PROMPT = "请先对当前属性表做一轮全面诊断并给出建议（mode 必须为 advise，先不要改表）：\n"
+  + "1）找出重复/近义、可合并属性，给出合并后的规范属性和完整 hint；\n"
+  + "2）找出 hint 取值重叠或跨属性重复选项、维度混杂/需要拆分的属性，给出拆分/去重后的完整 hint；\n"
+  + "3）结合系统属性审查结论、hint_schema 验收摘要和已排除属性（不要清单）指出问题，不要建议加回已排除属性；\n"
+  + "4）逐项评估系统提供的「高价差异化候选属性」（含候选名称、建议 hint、最接近现有属性、差异说明及原文 ASIN/价格/引用证据）：判断应新增、并入哪个现有属性还是暂不建议，并给出规范完整 hint；\n"
+  + "5）按优先级给出建议，并提示我确认后回复「按上面执行」。operations 可列出建议方案（不会直接改表），回复使用严格 JSON。";
 
 function setS16DshBadge(available) {
+  __s16DshAvailable = available;
   const b = $("s16DshBadge");
-  if (!b) return;
-  b.classList.remove("ok", "warn");
-  if (available === true) {
-    b.classList.add("ok");
-    b.textContent = "DeepSeek CLI 就绪";
-  } else if (available === false) {
-    b.classList.add("warn");
-    b.textContent = "未检测到 dsh.cmd";
-  } else {
-    b.textContent = "DeepSeek CLI 检测中…";
+  if (b) {
+    b.classList.remove("ok", "warn");
+    if (available === true) {
+      b.classList.add("ok");
+      b.textContent = "DeepSeek CLI 就绪";
+    } else if (available === false) {
+      b.classList.add("warn");
+      b.textContent = "未检测到 dsh.cmd";
+    } else {
+      b.textContent = "DeepSeek CLI 检测中…";
+    }
   }
+  syncS16DshControls();
 }
 
 function syncS16DshControls() {
-  const send = $("btnS16DshSend"), reset = $("btnS16DshReset"), inp = $("s16DshInput");
+  const send = $("btnS16DshSend"), reset = $("btnS16DshReset"), inp = $("s16DshInput"), suggest = $("btnS16DshSuggest");
   if (send) {
     send.disabled = __s16DshBusy;
     send.textContent = __s16DshBusy ? "执行中…" : "发送";
   }
+  if (suggest) suggest.disabled = __s16DshBusy || __s16DshAvailable !== true;
   if (reset) reset.disabled = __s16DshBusy;
   if (inp) inp.disabled = __s16DshBusy;
 }
@@ -6164,7 +6177,7 @@ function renderS16DshMessages(messages) {
   const stream = $("s16DshStream");
   if (!stream) return;
   if (!__s16DshMessages.length) {
-    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:10px 12px;border:1px dashed var(--line);border-radius:10px;background:var(--panel,var(--bg))">先向 CLI 咨询诊断建议（不会直接改表），确认方案后回复「执行」或具体修改指令，CLI 将自动修改上方属性表（支持撤销本轮改动）。</div>`;
+    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:10px 12px;border:1px dashed var(--line);border-radius:10px;background:var(--panel,var(--bg))">点击下方「先给建议」让 CLI 先诊断重复/混排/拆分与高价差异化候选（不会直接改表）；看完建议后回复「按上面执行」或具体修改指令，CLI 将自动修改上方属性表（支持撤销本轮改动）。</div>`;
     return;
   }
   const opLabel = { merge: "合并", dedupe_hint: "去重 hint", split: "拆分", add: "新增", delete: "删除" };
@@ -6326,10 +6339,11 @@ async function loadStep16DshChat(file) {
   }
 }
 
-async function sendS16DshChat() {
+async function sendS16DshChat(forcedText) {
   if (__s16DshBusy || !selFile) return;
   const inp = $("s16DshInput");
-  const text = (inp ? inp.value : "").trim();
+  const fromButton = typeof forcedText === "string" && forcedText.trim();
+  const text = (fromButton ? forcedText : (inp ? inp.value : "")).trim();
   if (!text) { toast("请先输入给 DeepSeek CLI 的要求", "err"); return; }
   __s16DshBusy = true;
   syncS16DshControls();
@@ -6365,7 +6379,7 @@ async function sendS16DshChat() {
       toast(`DeepSeek CLI 已直接更新属性表（共 ${ops.length} 项改动），核对后请点击「保存属性集」`, "ok");
     }
     renderS16DshMessages(msgs);
-    if (inp) inp.value = "";
+    if (inp && !fromButton) inp.value = "";
   } catch (e) {
     toast(`DeepSeek CLI 请求失败: ${(e && e.message) || e}`, "err");
   } finally {
@@ -6415,7 +6429,7 @@ async function resetS16DshChat() {
   if (next) next.addEventListener("click", () => focusAttrSearchMatch(__attrSearchIdx + 1));
   if (clr) clr.addEventListener("click", () => { if (inp) inp.value = ""; runAttrSearch(false); if (inp) inp.focus(); });
 
-  const sendBtn = $("btnS16DshSend"), resetBtn = $("btnS16DshReset"), dshInp = $("s16DshInput");
+  const sendBtn = $("btnS16DshSend"), suggestBtn = $("btnS16DshSuggest"), resetBtn = $("btnS16DshReset"), dshInp = $("s16DshInput");
   const expandBtn = $("btnS16DshExpand");
   let s16BoxHome = null;
   const setS16DshExpanded = (on) => {
@@ -6446,6 +6460,7 @@ async function resetS16DshChat() {
     }
   };
   if (sendBtn) sendBtn.addEventListener("click", () => sendS16DshChat());
+  if (suggestBtn) suggestBtn.addEventListener("click", () => sendS16DshChat(S16_DEFAULT_SUGGEST_PROMPT));
   if (resetBtn) resetBtn.addEventListener("click", () => resetS16DshChat());
   if (expandBtn) expandBtn.addEventListener("click", () => {
     const box = $("s16DshBox");
