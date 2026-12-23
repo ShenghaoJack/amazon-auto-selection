@@ -1215,3 +1215,43 @@ def test_ensure_attr_hint_schema_accepts_data_version_and_gapfill_merges_near_du
     )
     assert len(cands) == 1
     assert {e["asin"] for e in cands[0]["evidence"]} == {"B0HP000000", "B0HP000015"}
+
+
+def test_cjk_physical_unit_on_count_suffix_and_dimensionless_numeric_rule():
+    from tools.attr_stability.numeric_values import normalize_numeric
+    from tools.attr_stability.rule_pipeline import rule_configs
+
+    # 1) 物理量单字中文单位（如"天"）不应因为属性名以"数"结尾被清空
+    days_attr = {
+        "name": "单次加水续航天数",
+        "kind": "number",
+        "hint": "形态：数值；单一单位：天",
+    }
+    hs_days = build_hint_schema(days_attr)
+    assert hs_days["number"]["unit"] == "天"
+    assert hs_days["number"]["unit_kind"] == "simple"
+    assert hs_days["number"]["unit_required"] is True
+
+    # 2) 纯计数无量纲 numeric 属性（unit="" 且 unit_required=False）在步骤18规则编译与数值标准化中不应报错
+    count_attr = {
+        "name": "出水模式数量",
+        "kind": "number",
+        "hint": "形态：数值（纯数字，如 2 / 3）",
+    }
+    hs_count = build_hint_schema(count_attr)
+    assert hs_count["number"]["unit"] == ""
+    assert hs_count["number"]["unit_required"] is False
+
+    entry_days = derive_rules_entry({**days_attr, "hint_schema": hs_days})
+    entry_count = derive_rules_entry({**count_attr, "hint_schema": hs_count})
+    cfgs = {c["name"]: c for c in rule_configs({"attributes": [entry_days, entry_count]})}
+    assert cfgs["单次加水续航天数"]["params"]["unit"] == "天"
+    assert cfgs["出水模式数量"]["params"]["unit"] == ""
+    assert cfgs["出水模式数量"]["params"]["quantity"] == "dimensionless"
+
+    val, status = normalize_numeric("3种模式", {"unit": "", "unit_required": False})
+    assert status == "normalized"
+    assert val == "3"
+    val_rng, status_rng = normalize_numeric("2-3", {"unit": "", "unit_required": False})
+    assert status_rng == "normalized"
+    assert val_rng == "2-3"

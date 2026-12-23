@@ -85,24 +85,27 @@ def rule_configs(definitions: Mapping, *, cells=None) -> list[dict]:
         if rule == "numeric":
             unit, quantity = numeric_target(params)
             if not unit:
-                if not legacy:
+                if params.get("unit_required") is False:
+                    unit, quantity = "", "dimensionless"
+                elif not legacy:
                     raise ValueError(f"{name}: 数值规则缺少明确的目标单位或系数表")
-                from .units import QUANTITY_BASE, parse_measure
-                quantities = set()
-                for key, cell in (cells or {}).items():
-                    if key.partition("|")[2] != "attr." + name:
-                        continue
-                    for candidate in cell.get("values", []):
-                        parsed = parse_measure(candidate.get("value"))
-                        if parsed and parsed[1] != "ambiguous":
-                            quantities.add(parsed[1])
-                if len(quantities) == 1:
-                    quantity = quantities.pop()
-                    unit = QUANTITY_BASE[quantity]
-                    cfg["unit_source"] = "旧格式：从本轮有单位的候选推断物理量，使用基准单位"
                 else:
-                    params["_unit_unresolved"] = True
-                    cfg["unit_source"] = "旧格式缺少单位，且本轮无法确定单一物理量"
+                    from .units import QUANTITY_BASE, parse_measure
+                    quantities = set()
+                    for key, cell in (cells or {}).items():
+                        if key.partition("|")[2] != "attr." + name:
+                            continue
+                        for candidate in cell.get("values", []):
+                            parsed = parse_measure(candidate.get("value"))
+                            if parsed and parsed[1] != "ambiguous":
+                                quantities.add(parsed[1])
+                    if len(quantities) == 1:
+                        quantity = quantities.pop()
+                        unit = QUANTITY_BASE[quantity]
+                        cfg["unit_source"] = "旧格式：从本轮有单位的候选推断物理量，使用基准单位"
+                    else:
+                        params["_unit_unresolved"] = True
+                        cfg["unit_source"] = "旧格式缺少单位，且本轮无法确定单一物理量"
             params["unit"] = unit
             params["quantity"] = params["_物理量"] = quantity
         configs.append(cfg)

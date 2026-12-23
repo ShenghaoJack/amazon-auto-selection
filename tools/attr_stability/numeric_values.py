@@ -70,7 +70,13 @@ def normalize_numeric(value: Any, params: Mapping, *, preserve_target_format=Fal
         target, quantity = numeric_target(params)
     except ValueError:
         return text, "failed"
-    if not text or not target:
+    if not text:
+        return text, "failed"
+    if not target:
+        if params.get("unit_required") is False:
+            m_plain = re.match(r"^\s*(\d+(?:\.\d+)?(?:\s*[-~～]\s*\d+(?:\.\d+)?)?)", text)
+            if m_plain:
+                return re.sub(r"\s*[-~～]\s*", "-", m_plain.group(1)), "normalized"
         return text, "failed"
     factors = {str(u).strip().lower(): f for u, f in (params.get("unit_factors") or {}).items()}
 

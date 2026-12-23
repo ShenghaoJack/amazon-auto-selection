@@ -495,7 +495,8 @@ window.Step18Panel = (() => {
     if (!head || !bodyEl) return;
     if (!gridData || !gridData.columns?.length) {
       head.innerHTML = "";
-      bodyEl.innerHTML = `<tr><td class="s18-loading">${data?.ready ? "正在加载 Excel 工作表…" : "尚无可用输入，请先完成步骤16确认与步骤17标注。"}</td></tr>`;
+      const errMsg = gridData?.error || data?.error || "";
+      bodyEl.innerHTML = `<tr><td class="s18-loading">${data?.ready ? "正在加载 Excel 工作表…" : esc(errMsg || "尚无可用输入，请先完成步骤16确认与步骤17标注。")}</td></tr>`;
       if (meta) meta.textContent = "";
       if (pager) pager.innerHTML = "";
       return;

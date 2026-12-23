@@ -401,7 +401,10 @@ def build_hint_schema(
         # 去掉“（输出须带单位…）”等尾部说明
         raw_unit = re.split(r"[\s，,；;（(]", raw_unit, maxsplit=1)[0].strip()
         is_count = _is_count_attr_name(name)
-        if is_count and (raw_unit in _GENERIC_COUNT_UNITS or (len(raw_unit) == 1 and "\u4e00" <= raw_unit <= "\u9fff")):
+        _PHYSICAL_CJK_UNITS = frozenset({"天", "日", "周", "月", "年", "时", "分", "秒", "米", "克", "斤", "两", "升", "瓦", "伏", "安", "度", "磅", "寸", "尺"})
+        if is_count and raw_unit not in _PHYSICAL_CJK_UNITS and (
+            raw_unit in _GENERIC_COUNT_UNITS or (len(raw_unit) == 1 and "\u4e00" <= raw_unit <= "\u9fff")
+        ):
             unit = ""
             unit_kind = "dimensionless"
             unit_required = False

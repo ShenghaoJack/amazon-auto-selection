@@ -5709,7 +5709,15 @@ class Handler(BaseHTTPRequestHandler):
             return get_grid_payload(workspace, config_values=cfg)
         except ValueError as exc:
             if not workspace.pointer.exists():
-                return {"ok": True, "ready": False, "error": str(exc), "columns": [], "rows": [], "suggestions": {}, "chat": {"session_id": "", "messages": []}}
+                from webui.step18_dsh_chat import find_dsh_executable
+                dsh_ok = False
+                try:
+                    cfg_for_dsh = load_yaml_file(safe_config_path(file or "config.yaml"))
+                    dsh_ok = bool(find_dsh_executable(cfg_for_dsh))
+                except Exception:
+                    dsh_ok = False
+                return {"ok": True, "ready": False, "error": str(exc), "dsh_available": dsh_ok,
+                        "columns": [], "rows": [], "suggestions": {}, "chat": {"session_id": "", "messages": []}}
             raise
 
     def _api_std_workspace_action(self, action, body):
