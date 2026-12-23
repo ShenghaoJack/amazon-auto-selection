@@ -4340,6 +4340,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(panel)
             elif path == "/api/attr-spec":
                 self._json(self._api_attr_spec(q))
+            elif path == "/api/attr-spec/dsh-chat":
+                self._json(self._api_attr_spec_dsh_chat_get(q))
             elif path == "/step18-panel.js" or path == "/step18-panel.css":
                 asset = WEBUI_DIR / path.lstrip("/")
                 self._send(200, asset.read_bytes(), "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
@@ -4508,6 +4510,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_attr_spec_save(self._read_body()))
             elif path == "/api/attr-spec/confirm":
                 self._json(self._api_attr_spec_confirm(self._read_body()))
+            elif path == "/api/attr-spec/dsh-chat":
+                self._json(self._api_attr_spec_dsh_chat_post(self._read_body()))
+            elif path == "/api/attr-spec/dsh-chat/reset":
+                self._json(self._api_attr_spec_dsh_chat_reset(self._read_body()))
             elif path == "/api/attr-exclude":
                 self._json(self._api_attr_exclude(self._read_body()))
             elif path == "/api/attr-candidate":
@@ -5670,6 +5676,34 @@ class Handler(BaseHTTPRequestHandler):
             push_cat(cat, "⚠ 全局词库沉淀异常(不影响确认): %s" % exc)
         return {"ok": True, "cat": cat, "status": ATTR_SPEC_CONFIRMED,
                 "count": len(spec["attributes"]), "revision": committed["revision"]}
+
+    def _api_attr_spec_dsh_chat_get(self, q: dict) -> dict:
+        file_q = q.get("file", [None])[0]
+        _cat, path = self._attr_spec_resolve(file_q)
+        cfg_vals = load_yaml_file(safe_config_path(file_q)) if file_q else {}
+        from webui.step16_dsh_chat import load_step16_dsh_chat
+        return load_step16_dsh_chat(path.parent, config_values=cfg_vals)
+
+    def _api_attr_spec_dsh_chat_post(self, body: dict) -> dict:
+        file_q = str(body.get("config_file") or "").strip() or None
+        cat, path = self._attr_spec_resolve(file_q)
+        cfg_vals = load_yaml_file(safe_config_path(file_q)) if file_q else {}
+        from webui.step16_dsh_chat import run_step16_dsh_chat
+        return run_step16_dsh_chat(
+            path.parent,
+            cat,
+            str(body.get("message") or ""),
+            body.get("attributes") if isinstance(body.get("attributes"), list) else [],
+            high_price_candidates=body.get("high_price_candidates") if isinstance(body.get("high_price_candidates"), list) else None,
+            config_values=cfg_vals,
+        )
+
+    def _api_attr_spec_dsh_chat_reset(self, body: dict) -> dict:
+        file_q = str(body.get("config_file") or "").strip() or None
+        _cat, path = self._attr_spec_resolve(file_q)
+        cfg_vals = load_yaml_file(safe_config_path(file_q)) if file_q else {}
+        from webui.step16_dsh_chat import reset_step16_dsh_chat
+        return reset_step16_dsh_chat(path.parent, config_values=cfg_vals)
 
     def _std_workspace(self, config_file):
         from tools.attr_stability.step18_workspace import Workspace

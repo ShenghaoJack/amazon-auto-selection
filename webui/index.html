@@ -723,6 +723,37 @@
   tr.attr-row.is-susp{background:rgba(255,90,90,.07)}
   .attr-susp{margin-left:6px;font-size:11px;color:#ff7b7b;cursor:help;
     border:1px solid rgba(255,123,123,.45);border-radius:6px;padding:0 4px;vertical-align:middle}
+  /* 步骤16 属性搜索定位栏 + DeepSeek Harness CLI 助手 */
+  .attr-search-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0 8px;padding:7px 10px;
+    border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.02)}
+  .attr-search-bar input{flex:1 1 240px;min-width:180px}
+  .attr-search-count{font-size:12px;color:var(--txt-2);min-width:64px;text-align:center;font-family:var(--mono)}
+  tr.attr-row.is-search-hit{background:rgba(122,162,255,.12)}
+  tr.attr-row.is-search-active{background:rgba(94,234,212,.18) !important;outline:2px solid #5eead4;outline-offset:-2px}
+  .s16-dsh-box{margin-top:14px;border:1px solid var(--line);border-radius:12px;background:rgba(15,23,42,.45);padding:12px 14px}
+  .s16-dsh-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+  .s16-dsh-badge{font-size:11.5px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--txt-2)}
+  .s16-dsh-badge.ok{border-color:rgba(52,211,153,.5);color:#6ee7b7;background:rgba(52,211,153,.1)}
+  .s16-dsh-badge.warn{border-color:rgba(251,191,36,.5);color:#fbbf24;background:rgba(251,191,36,.1)}
+  .s16-dsh-quick{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .s16-dsh-stream{max-height:360px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:8px;
+    border:1px solid var(--line);border-radius:10px;background:rgba(2,6,23,.42);margin-bottom:10px}
+  .s16-dsh-turn{padding:8px 10px;border-radius:8px;font-size:12.5px;line-height:1.6}
+  .s16-dsh-turn.user{background:rgba(122,162,255,.12);border:1px solid rgba(122,162,255,.28);align-self:flex-end;max-width:88%}
+  .s16-dsh-turn.assistant{background:rgba(255,255,255,.03);border:1px solid var(--line)}
+  .s16-dsh-text{white-space:pre-wrap;word-break:break-word}
+  .s16-dsh-ops{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+  .s16-op-card{padding:8px 10px;border-radius:8px;border:1px solid rgba(122,162,255,.26);background:rgba(15,23,42,.65)}
+  .s16-op-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .s16-op-badge{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;font-weight:700;margin-right:6px}
+  .s16-op-badge.merge{background:rgba(167,139,250,.22);color:#c4b5fd;border:1px solid rgba(167,139,250,.45)}
+  .s16-op-badge.dedupe_hint{background:rgba(56,189,248,.2);color:#7dd3fc;border:1px solid rgba(56,189,248,.45)}
+  .s16-op-badge.split{background:rgba(52,211,153,.2);color:#6ee7b7;border:1px solid rgba(52,211,153,.45)}
+  .s16-op-badge.add{background:rgba(251,191,36,.2);color:#fcd34d;border:1px solid rgba(251,191,36,.45)}
+  .s16-op-badge.delete{background:rgba(248,113,113,.2);color:#fca5a5;border:1px solid rgba(248,113,113,.45)}
+  .s16-op-target{margin-top:5px;padding:5px 8px;border-radius:6px;background:rgba(255,255,255,.03);font-size:12px}
+  .s16-dsh-inputbar{display:flex;gap:8px;align-items:flex-end}
+  .s16-dsh-inputbar textarea{flex:1;min-height:54px;resize:vertical}
 
   .bstrip{display:inline-flex;align-items:center;gap:4px;vertical-align:middle}
   .bdot{width:9px;height:9px;border-radius:50%;background:rgba(255,255,255,.07);
@@ -1706,6 +1737,13 @@
         <div id="attrCovHint" class="tiny" style="color:var(--dim);margin:6px 0"></div>
         <div id="attrCovBody" style="max-height:320px;overflow:auto"></div>
       </details>
+      <div class="attr-search-bar">
+        <input id="attrSearchInput" type="search" placeholder="搜索属性名 / 维度 / hint 快速定位（回车跳下一项，Esc 清空）">
+        <span id="attrSearchCount" class="attr-search-count"></span>
+        <button id="btnAttrSearchPrev" type="button" class="btn-sm btn-ghost" disabled>上一个</button>
+        <button id="btnAttrSearchNext" type="button" class="btn-sm btn-ghost" disabled>下一个</button>
+        <button id="btnAttrSearchClear" type="button" class="btn-sm btn-ghost" disabled>清空</button>
+      </div>
       <div style="max-height:420px;overflow:auto;border:1px solid var(--line);border-radius:10px">
         <table class="f-tbl" style="width:100%"><thead><tr>
           <th style="width:42px">#</th><th style="width:190px">属性名</th><th style="width:170px">价格段</th><th>属性说明(hint)</th><th style="width:110px">操作</th>
@@ -1715,6 +1753,33 @@
         <input id="attrNewName" placeholder="新增属性名(中文)" style="flex:0 0 220px">
         <input id="attrNewHint" placeholder="属性说明(可选)" style="flex:1">
         <button id="btnAddAttr" class="btn-sm btn-ghost">添加属性</button>
+      </div>
+
+      <!-- ★ 步骤16 DeepSeek Harness CLI 属性集诊断与编辑助手（合并 / 去重 hint / 拆分并一键入表） -->
+      <div class="s16-dsh-box" id="s16DshBox">
+        <div class="s16-dsh-head">
+          <div>
+            <div style="font-weight:700;font-size:13.5px">DeepSeek Harness CLI · 属性集诊断与编辑</div>
+            <div class="tiny" style="color:var(--dim)">支持属性合并并生成 hint、属性间 hint 取值去重、混杂维度属性拆分并一键加入表中</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span id="s16DshBadge" class="s16-dsh-badge">DeepSeek CLI 检测中…</span>
+            <button id="btnS16DshReset" type="button" class="btn-sm btn-ghost">新建会话</button>
+          </div>
+        </div>
+        <div class="s16-dsh-quick">
+          <button type="button" class="btn-sm btn-ghost" data-s16-quick="请全面诊断当前属性集：找出概念重叠可合并的属性、属性间 hint 取值重复需要去重的属性、以及混杂了多个维度需要拆分的属性，给出可直接一键应用的规范 hint 方案。">诊断重叠/去重/拆分</button>
+          <button type="button" class="btn-sm btn-ghost" data-s16-quick="请检查当前属性集中有哪些重复或高度相似的属性可以合并，给出合并后的规范名称、维度与完整 hint。">建议合并重复属性</button>
+          <button type="button" class="btn-sm btn-ghost" data-s16-quick="请检查当前属性集中各属性的 hint 取值是否有跨属性重复或表述冗余，给出 hint 去重与边界厘清方案。">检查并去重 hint 取值</button>
+          <button type="button" class="btn-sm btn-ghost" data-s16-quick="请检查当前属性集中是否有单属性混杂多个正交维度（如控制方式与外观造型、数量与形态、布局与拆装）的情况，给出拆分方案及各新属性的完整 hint。">建议拆分混杂属性</button>
+        </div>
+        <div id="s16DshStream" class="s16-dsh-stream" aria-live="polite">
+          <div class="tiny" style="color:var(--dim);padding:6px">发送指令或点击上方快捷诊断按钮，DeepSeek CLI 会基于当前实时属性表给出合并 / 去重 / 拆分建议，并支持一键应用到属性表。</div>
+        </div>
+        <div class="s16-dsh-inputbar">
+          <textarea id="s16DshInput" rows="2" placeholder="输入自然语言要求（Ctrl+Enter 发送），例如：把「出水模式」拆成「出水模式」和「出水口形态」并给出 hint；或把 A 和 B 合并；或帮我给 X 和 Y 的 hint 取值去重"></textarea>
+          <button id="btnS16DshSend" type="button" class="btn-ok" style="min-width:78px">发送</button>
+        </div>
       </div>
 
       <!-- 2026-10-21: 「候选属性」列表已按用户要求移除（原先展示 runs<阈值 的未采纳属性）。 -->
@@ -5817,6 +5882,8 @@ async function loadAttrSpec(force) {
     updateAttrStatus();
     __attrDirty = false;
     syncAttrButtons();
+    if ($("attrSearchInput") && $("attrSearchInput").value.trim()) runAttrSearch(false);
+    loadStep16DshChat(file);
   } catch (e) {
     if (sequence !== __attrLoadSequence || file !== selFile) return;
     attrData = null;
@@ -5959,6 +6026,409 @@ function addAttrRow() {
   updateAttrStatus(next);
   markAttrDirty();
 }
+
+/* ============ 步骤16 属性搜索定位 ============ */
+let __attrSearchHits = [];
+let __attrSearchIdx = -1;
+
+function clearAttrSearchHighlight() {
+  document.querySelectorAll("#attrRows tr.attr-row.is-search-hit, #attrRows tr.attr-row.is-search-active").forEach(tr => {
+    tr.classList.remove("is-search-hit", "is-search-active");
+  });
+}
+
+function focusAttrSearchMatch(idx) {
+  if (!__attrSearchHits.length) return;
+  const n = __attrSearchHits.length;
+  __attrSearchIdx = ((idx % n) + n) % n;
+  document.querySelectorAll("#attrRows tr.attr-row.is-search-active").forEach(tr => tr.classList.remove("is-search-active"));
+  const tr = __attrSearchHits[__attrSearchIdx];
+  if (tr) {
+    if (tr.classList.contains("band-hidden")) {
+      __bandFilter.clear();
+      renderBandLegend((attrData && attrData.band_order) || []);
+    }
+    tr.classList.add("is-search-active");
+    tr.scrollIntoView({ behavior: "smooth", block: "center" });
+    const nameEl = tr.querySelector(".attr-name");
+    if (nameEl) {
+      nameEl.focus({ preventScroll: true });
+    }
+  }
+  const cnt = $("attrSearchCount");
+  if (cnt) cnt.textContent = `${__attrSearchIdx + 1} / ${n}`;
+}
+
+function runAttrSearch(jump = true) {
+  const inp = $("attrSearchInput");
+  const cnt = $("attrSearchCount");
+  const prevBtn = $("btnAttrSearchPrev"), nextBtn = $("btnAttrSearchNext"), clrBtn = $("btnAttrSearchClear");
+  const q = (inp && inp.value || "").trim().toLowerCase();
+  clearAttrSearchHighlight();
+  __attrSearchHits = [];
+  __attrSearchIdx = -1;
+  if (!q) {
+    if (cnt) cnt.textContent = "";
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    if (clrBtn) clrBtn.disabled = true;
+    return;
+  }
+  if (clrBtn) clrBtn.disabled = false;
+  const rows = $("attrRows");
+  if (rows) {
+    rows.querySelectorAll("tr.attr-row").forEach(tr => {
+      const nm = (tr.querySelector(".attr-name")?.value || "").toLowerCase();
+      const dm = (tr.querySelector(".attr-dim")?.value || "").toLowerCase();
+      const ht = (tr.querySelector(".attr-hint")?.value || "").toLowerCase();
+      if (nm.includes(q) || dm.includes(q) || ht.includes(q)) {
+        tr.classList.add("is-search-hit");
+        __attrSearchHits.push(tr);
+      }
+    });
+  }
+  const has = __attrSearchHits.length > 0;
+  if (prevBtn) prevBtn.disabled = !has;
+  if (nextBtn) nextBtn.disabled = !has;
+  if (!has) {
+    if (cnt) cnt.textContent = "无匹配";
+    return;
+  }
+  if (jump) focusAttrSearchMatch(0);
+  else if (cnt) cnt.textContent = `匹配 ${__attrSearchHits.length}`;
+}
+
+function locateAttrByName(name) {
+  const target = String(name || "").trim();
+  if (!target) return;
+  const rows = $("attrRows");
+  if (!rows) return;
+  const match = Array.from(rows.querySelectorAll("tr.attr-row")).find(
+    tr => (tr.querySelector(".attr-name")?.value || "").trim() === target
+  );
+  if (!match) return;
+  clearAttrSearchHighlight();
+  if (match.classList.contains("band-hidden")) {
+    __bandFilter.clear();
+    renderBandLegend((attrData && attrData.band_order) || []);
+  }
+  match.classList.add("is-search-active");
+  match.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+/* ============ 步骤16 DeepSeek Harness CLI 对话助手 ============ */
+let __s16DshBusy = false;
+let __s16DshMessages = [];
+const __s16DshAppliedKeys = new Set();
+
+function setS16DshBadge(available) {
+  const b = $("s16DshBadge");
+  if (!b) return;
+  b.classList.remove("ok", "warn");
+  if (available === true) {
+    b.classList.add("ok");
+    b.textContent = "DeepSeek CLI 就绪";
+  } else if (available === false) {
+    b.classList.add("warn");
+    b.textContent = "未检测到 dsh.cmd";
+  } else {
+    b.textContent = "DeepSeek CLI 检测中…";
+  }
+}
+
+function syncS16DshControls() {
+  const send = $("btnS16DshSend"), reset = $("btnS16DshReset"), inp = $("s16DshInput");
+  if (send) {
+    send.disabled = __s16DshBusy;
+    send.textContent = __s16DshBusy ? "思考中…" : "发送";
+  }
+  if (reset) reset.disabled = __s16DshBusy;
+  if (inp) inp.disabled = __s16DshBusy;
+  document.querySelectorAll("[data-s16-quick]").forEach(b => { b.disabled = __s16DshBusy; });
+}
+
+function renderS16DshMessages(messages) {
+  __s16DshMessages = Array.isArray(messages) ? messages : [];
+  const stream = $("s16DshStream");
+  if (!stream) return;
+  if (!__s16DshMessages.length) {
+    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:6px">发送指令或点击上方快捷诊断按钮，DeepSeek CLI 会基于当前实时属性表给出合并 / 去重 / 拆分建议，并支持一键应用到属性表。</div>`;
+    return;
+  }
+  const opLabel = { merge: "合并", dedupe_hint: "去重 hint", split: "拆分", add: "新增", delete: "删除" };
+  stream.innerHTML = __s16DshMessages.map((m, ti) => {
+    if (m.role === "user") {
+      return `<div class="s16-dsh-turn user"><div class="s16-dsh-text">${esc(m.text || "")}</div></div>`;
+    }
+    const ops = Array.isArray(m.operations) ? m.operations : [];
+    const opsHtml = ops.length
+      ? `<div class="s16-dsh-ops">` + ops.map((op, oi) => {
+          const key = `${ti}:${oi}`;
+          const applied = __s16DshAppliedKeys.has(key);
+          const srcs = (op.sources || []).length ? `<div class="tiny" style="color:var(--dim);margin-top:3px">涉及原属性：${esc((op.sources || []).join("、"))}</div>` : "";
+          const tgts = (op.targets || []).map(t =>
+            `<div class="s16-op-target"><b>${esc(t.name)}</b> <span class="tiny" style="color:#a9c4ff">[${esc(t.dim || "核心功能")}]</span><div class="tiny" style="color:var(--txt-2);margin-top:2px">${esc(t.hint || "")}</div></div>`
+          ).join("");
+          return `<div class="s16-op-card">
+            <div class="s16-op-head">
+              <div><span class="s16-op-badge ${esc(op.op || "")}">${esc(opLabel[op.op] || op.op || "")}</span><b>${esc(op.title || "")}</b></div>
+              <button type="button" class="btn-sm ${applied ? "btn-ghost" : "btn-ok"}" data-s16-apply-ti="${ti}" data-s16-apply-oi="${oi}" ${applied ? "disabled" : ""}>${applied ? "✓ 已应用" : "一键应用到表"}</button>
+            </div>
+            ${op.reason ? `<div class="tiny" style="color:var(--dim);margin-top:3px">${esc(op.reason)}</div>` : ""}
+            ${srcs}${tgts}
+          </div>`;
+        }).join("")
+        + (ops.length > 1 ? `<div style="text-align:right;margin-top:4px"><button type="button" class="btn-sm btn-ok" data-s16-apply-all="${ti}">一键应用本轮全部建议（${ops.length} 项）</button></div>` : "")
+        + `</div>`
+      : "";
+    return `<div class="s16-dsh-turn assistant"><div class="s16-dsh-text">${esc(m.text || "")}</div>${opsHtml}</div>`;
+  }).join("");
+  stream.scrollTop = stream.scrollHeight;
+}
+
+function applyS16DshOperationToList(cur, op) {
+  const list = cur.slice();
+  const sources = Array.isArray(op.sources) ? op.sources.map(s => String(s || "").trim()).filter(Boolean) : [];
+  const targets = Array.isArray(op.targets) ? op.targets : [];
+  let firstTargetName = "";
+
+  const findIdx = (name) => list.findIndex(a => String(a.name || "").trim() === name);
+
+  if (op.op === "merge" || op.op === "split") {
+    const bandUnion = new Set();
+    let insertAt = -1;
+    sources.forEach(sn => {
+      const idx = findIdx(sn);
+      if (idx !== -1) {
+        if (insertAt === -1 || idx < insertAt) insertAt = idx;
+        (list[idx].bands || []).forEach(b => bandUnion.add(b));
+      }
+    });
+    const srcSet = new Set(sources);
+    const kept = list.filter(a => !srcSet.has(String(a.name || "").trim()));
+    const newRows = [];
+    targets.forEach(t => {
+      const nm = String(t.name || "").trim();
+      if (!nm) return;
+      if (!firstTargetName) firstTargetName = nm;
+      const dupIdx = kept.findIndex(a => String(a.name || "").trim() === nm);
+      if (dupIdx !== -1) {
+        kept[dupIdx] = { ...kept[dupIdx], dim: t.dim || kept[dupIdx].dim, hint: t.hint || kept[dupIdx].hint, modified: true };
+      } else {
+        newRows.push({
+          name: nm,
+          dim: t.dim || "核心功能",
+          hint: t.hint || "",
+          source: "manual",
+          modified: true,
+          is_new: true,
+          bands: Array.from(bandUnion),
+        });
+      }
+    });
+    if (insertAt < 0 || insertAt > kept.length) insertAt = kept.length;
+    kept.splice(insertAt, 0, ...newRows);
+    return { list: kept, focusName: firstTargetName };
+  }
+
+  if (op.op === "dedupe_hint") {
+    targets.forEach((t, i) => {
+      const nm = String(t.name || "").trim();
+      const srcName = sources[i] || nm;
+      const idx = findIdx(srcName) !== -1 ? findIdx(srcName) : findIdx(nm);
+      if (idx !== -1) {
+        list[idx] = {
+          ...list[idx],
+          name: nm || list[idx].name,
+          dim: t.dim || list[idx].dim,
+          hint: t.hint || list[idx].hint,
+          modified: true,
+        };
+        if (!firstTargetName) firstTargetName = list[idx].name;
+      }
+    });
+    return { list, focusName: firstTargetName };
+  }
+
+  if (op.op === "add") {
+    targets.forEach(t => {
+      const nm = String(t.name || "").trim();
+      if (!nm) return;
+      if (!firstTargetName) firstTargetName = nm;
+      const idx = findIdx(nm);
+      if (idx !== -1) {
+        list[idx] = { ...list[idx], dim: t.dim || list[idx].dim, hint: t.hint || list[idx].hint, modified: true };
+      } else {
+        list.push({
+          name: nm,
+          dim: t.dim || "核心功能",
+          hint: t.hint || "",
+          source: "manual",
+          modified: true,
+          is_new: true,
+          bands: [],
+        });
+      }
+    });
+    return { list, focusName: firstTargetName };
+  }
+
+  if (op.op === "delete") {
+    const srcSet = new Set(sources);
+    return { list: list.filter(a => !srcSet.has(String(a.name || "").trim())), focusName: "" };
+  }
+
+  return { list, focusName: "" };
+}
+
+function applyS16DshOp(ti, oi) {
+  const m = __s16DshMessages[ti];
+  const op = m && Array.isArray(m.operations) ? m.operations[oi] : null;
+  if (!op) return;
+  const cur = collectAttrRows();
+  const { list, focusName } = applyS16DshOperationToList(cur, op);
+  __s16DshAppliedKeys.add(`${ti}:${oi}`);
+  renderAttrRows(list);
+  updateAttrStatus(list);
+  markAttrDirty();
+  renderS16DshMessages(__s16DshMessages);
+  if (focusName) locateAttrByName(focusName);
+  toast(`已应用「${op.title || op.op}」到属性表，请点击「保存属性集」落盘`, "ok");
+}
+
+function applyS16DshTurnAll(ti) {
+  const m = __s16DshMessages[ti];
+  const ops = m && Array.isArray(m.operations) ? m.operations : [];
+  if (!ops.length) return;
+  let cur = collectAttrRows();
+  let lastFocus = "";
+  ops.forEach((op, oi) => {
+    const key = `${ti}:${oi}`;
+    if (__s16DshAppliedKeys.has(key)) return;
+    const res = applyS16DshOperationToList(cur, op);
+    cur = res.list;
+    if (res.focusName) lastFocus = res.focusName;
+    __s16DshAppliedKeys.add(key);
+  });
+  renderAttrRows(cur);
+  updateAttrStatus(cur);
+  markAttrDirty();
+  renderS16DshMessages(__s16DshMessages);
+  if (lastFocus) locateAttrByName(lastFocus);
+  toast(`已一键应用本轮全部建议到属性表，请点击「保存属性集」落盘`, "ok");
+}
+
+async function loadStep16DshChat(file) {
+  if (!file) return;
+  __s16DshAppliedKeys.clear();
+  try {
+    const d = await api(`/api/attr-spec/dsh-chat?file=${encodeURIComponent(file)}`);
+    if (file !== selFile) return;
+    setS16DshBadge(!!d.dsh_available);
+    renderS16DshMessages(d.messages || []);
+  } catch (e) {
+    if (file !== selFile) return;
+    setS16DshBadge(false);
+  }
+}
+
+async function sendS16DshChat(overrideText) {
+  if (__s16DshBusy || !selFile) return;
+  const inp = $("s16DshInput");
+  const text = (overrideText !== undefined ? String(overrideText) : (inp ? inp.value : "")).trim();
+  if (!text) { toast("请先输入给 DeepSeek CLI 的要求", "err"); return; }
+  __s16DshBusy = true;
+  syncS16DshControls();
+  const file = selFile;
+  const attrs = collectAttrRows();
+  const hpCands = (attrData && Array.isArray(attrData.high_price_candidates)) ? attrData.high_price_candidates : [];
+  try {
+    const d = await api("/api/attr-spec/dsh-chat", {
+      method: "POST",
+      body: { config_file: file, message: text, attributes: attrs, high_price_candidates: hpCands },
+    });
+    if (file !== selFile) return;
+    setS16DshBadge(d.dsh_available !== false);
+    renderS16DshMessages(d.messages || []);
+    if (inp && overrideText === undefined) inp.value = "";
+  } catch (e) {
+    toast(`DeepSeek CLI 请求失败: ${(e && e.message) || e}`, "err");
+  } finally {
+    __s16DshBusy = false;
+    syncS16DshControls();
+  }
+}
+
+async function resetS16DshChat() {
+  if (__s16DshBusy || !selFile) return;
+  __s16DshBusy = true;
+  syncS16DshControls();
+  const file = selFile;
+  try {
+    const d = await api("/api/attr-spec/dsh-chat/reset", { method: "POST", body: { config_file: file } });
+    if (file !== selFile) return;
+    __s16DshAppliedKeys.clear();
+    setS16DshBadge(!!d.dsh_available);
+    renderS16DshMessages(d.messages || []);
+    toast("已开启新的步骤16 DeepSeek CLI 会话", "ok");
+  } catch (e) {
+    toast(`重置会话失败: ${(e && e.message) || e}`, "err");
+  } finally {
+    __s16DshBusy = false;
+    syncS16DshControls();
+  }
+}
+
+(() => {
+  const inp = $("attrSearchInput");
+  if (inp) {
+    inp.addEventListener("input", () => runAttrSearch(true));
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        if (!__attrSearchHits.length) runAttrSearch(true);
+        else focusAttrSearchMatch(__attrSearchIdx + (ev.shiftKey ? -1 : 1));
+      } else if (ev.key === "Escape") {
+        inp.value = "";
+        runAttrSearch(false);
+      }
+    });
+  }
+  const prev = $("btnAttrSearchPrev"), next = $("btnAttrSearchNext"), clr = $("btnAttrSearchClear");
+  if (prev) prev.addEventListener("click", () => focusAttrSearchMatch(__attrSearchIdx - 1));
+  if (next) next.addEventListener("click", () => focusAttrSearchMatch(__attrSearchIdx + 1));
+  if (clr) clr.addEventListener("click", () => { if (inp) inp.value = ""; runAttrSearch(false); if (inp) inp.focus(); });
+
+  const sendBtn = $("btnS16DshSend"), resetBtn = $("btnS16DshReset"), dshInp = $("s16DshInput");
+  if (sendBtn) sendBtn.addEventListener("click", () => sendS16DshChat());
+  if (resetBtn) resetBtn.addEventListener("click", () => resetS16DshChat());
+  if (dshInp) {
+    dshInp.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        sendS16DshChat();
+      }
+    });
+  }
+  document.addEventListener("click", (ev) => {
+    const qBtn = ev.target.closest("[data-s16-quick]");
+    if (qBtn) {
+      const prompt = qBtn.getAttribute("data-s16-quick") || "";
+      if (dshInp) dshInp.value = prompt;
+      sendS16DshChat(prompt);
+      return;
+    }
+    const apBtn = ev.target.closest("[data-s16-apply-ti]");
+    if (apBtn) {
+      applyS16DshOp(parseInt(apBtn.getAttribute("data-s16-apply-ti"), 10), parseInt(apBtn.getAttribute("data-s16-apply-oi"), 10));
+      return;
+    }
+    const allBtn = ev.target.closest("[data-s16-apply-all]");
+    if (allBtn) {
+      applyS16DshTurnAll(parseInt(allBtn.getAttribute("data-s16-apply-all"), 10));
+    }
+  });
+})();
 
 function deleteAttrRow(btn) {
   const tr = btn && btn.closest("tr");
