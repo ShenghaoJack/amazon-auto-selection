@@ -1057,38 +1057,21 @@ class Step12CompetitorSubmit(BaseStep):
         keep = str(ctx.config.get("SS_KEEP_SHOW_ALL_VARIANTS", "") or "").strip().lower() in (
             "1", "true", "yes", "on",
         )
+        selector = "label.el-checkbox:visible:has-text('展示所有变体')"
+        label = page.locator(selector).first
+        state_selector = ".is-checked" if keep else ":not(.is-checked)"
+        desired = "勾选" if keep else "取消勾选"
         try:
-            label = page.locator("label.el-checkbox", has_text="展示所有变体").first
-            if label.count() == 0 or not label.is_visible():
-                self.log(ctx, "未找到'展示所有变体'勾选框, 跳过")
-                return
-            cls = label.get_attribute("class") or ""
-            if keep:
-                if "is-checked" in cls:
-                    self.log(ctx, "保留勾选'展示所有变体'(需要每个变体 ASIN 各一行)")
-                    return
-                click_verified(page, "label.el-checkbox:has-text('展示所有变体')",
-                               what="'展示所有变体'勾选框", timeout=5000,
+            label.wait_for(state="visible", timeout=8000)
+            classes = label.get_attribute("class", timeout=5000) or ""
+            if ("is-checked" in classes.split()) != keep:
+                click_verified(page, selector, what="'展示所有变体'勾选框", timeout=5000,
                                log=lambda m: self.log(ctx, m))
-                if "is-checked" not in (label.get_attribute("class") or ""):
-                    click_by_text(page, "展示所有变体", what="'展示所有变体'再点一次",
-                                  timeout=5000, log=lambda m: self.log(ctx, m))
-                self.log(ctx, "已勾选'展示所有变体', 导出将包含每个变体")
-                return
-            if "is-checked" not in cls:
-                self.log(ctx, "'展示所有变体'未勾选, 无需取消")
-                return
-            click_verified(page, "label.el-checkbox:has-text('展示所有变体')",
-                           what="'展示所有变体'勾选框", timeout=5000,
-                           log=lambda m: self.log(ctx, m))
-            # 校验点击后已取消(is-checked 类消失), 未生效则再点一次
-            cls2 = label.get_attribute("class") or ""
-            if "is-checked" in cls2:
-                click_by_text(page, "展示所有变体", what="'展示所有变体'再点一次",
-                              timeout=5000, log=lambda m: self.log(ctx, m))
-            self.log(ctx, "已取消勾选'展示所有变体'")
+            # 等待 Element UI 更新同一选项的状态；控件消失也不能算取消成功。
+            page.locator(selector + state_selector).first.wait_for(state="visible", timeout=5000)
         except Exception as exc:
-            self.log(ctx, f"处理'展示所有变体'勾选框失败: {exc}")
+            raise StepFailedError(f"无法确认'展示所有变体'已{desired}，本次未点击导出: {exc}") from exc
+        self.log(ctx, f"已确认'展示所有变体'已{desired}")
 
     def _click_export(self, ctx: StepContext, page) -> None:
         excluded = self._EXCLUDED_EXPORT_TEXTS
