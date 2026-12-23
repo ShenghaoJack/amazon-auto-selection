@@ -1255,3 +1255,14 @@ def test_cjk_physical_unit_on_count_suffix_and_dimensionless_numeric_rule():
     val_rng, status_rng = normalize_numeric("2-3", {"unit": "", "unit_required": False})
     assert status_rng == "normalized"
     assert val_rng == "2-3"
+
+    # 3) apply_rule 执行链路也需正确产出无量纲单值与区间（避免 text[:-0] 截成空串）
+    from tools.attr_stability.rule_pipeline import apply_rule
+    out_single, st_single, _, issues_single = apply_rule(cfgs["出水模式数量"], "3", {})
+    assert out_single == {"出水模式数量": 3}
+    assert st_single != "待人工复核" and not issues_single
+    out_rng, st_rng, _, issues_rng = apply_rule(cfgs["出水模式数量"], "2-3", {})
+    assert out_rng == {"出水模式数量": "2-3"}
+    assert "数值区间不可信" not in issues_rng
+    out_days, st_days, _, _ = apply_rule(cfgs["单次加水续航天数"], "14天", {})
+    assert out_days == {"单次加水续航天数": 14}

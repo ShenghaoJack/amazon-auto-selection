@@ -146,7 +146,7 @@ def rule_numeric(v, params, ctx) -> tuple[dict, str, str, list]:
         fallback = params.get("on_parse_fail") or "未明确"
         return {c: fallback for c in subcols}, ST_REVIEW, MT_REVIEW, [params.get("name", "属性") + "=" + norm(v)[:40]]
     unit, quantity = numeric_target(params)
-    number_text = text[:-len(unit)]
+    number_text = text[:-len(unit)] if unit and text.endswith(unit) else text
     try:
         number = float(number_text)
     except ValueError:  # An interval cannot be assigned a single band safely.
