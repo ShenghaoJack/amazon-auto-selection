@@ -18,6 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", default=None, help="仅运行单个子任务: 14.1~14.6")
     ap.add_argument("--from-subtask", default=None, help="从指定子任务起运行: 14.1~14.6")
     ap.add_argument("--no-resume", action="store_true", help="忽略已完成状态从头重跑")
+    ap.add_argument("--retry-review", action="store_true", help="14.3 保留已核验/已排除断点，仅重新抓取并复核 review 队列")
     ap.add_argument("--live", action="store_true", help="全量启用在线适配器（14.2浏览器扩搜 + 14.3步骤10抓页 + 14.4按月查竞品 + 14.5按月查流量来源）")
     ap.add_argument("--live-expand", action="store_true", help="仅14.2启用卖家精灵浏览器在线扩搜")
     ap.add_argument("--live-verify", action="store_true", help="仅14.3启用步骤10缓存+代理抓页核验")
@@ -36,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
         only=args.only,
         from_subtask=args.from_subtask,
         resume=not args.no_resume,
+        retry_review=args.retry_review,
         live=args.live,
         live_expand=args.live_expand,
         live_verify=args.live_verify,

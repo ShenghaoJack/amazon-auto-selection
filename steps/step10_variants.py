@@ -32,6 +32,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -246,6 +247,74 @@ def _extract_text_fields(html: str) -> tuple[str, list[str], str]:
     parser.feed(html)
     parser.close()
     return " ".join("".join(parser.parts["title"]).split()), parser.bullets[:5], _extract_main_image(html)
+
+
+_GENERIC_PAGE_BRANDS = frozenset({
+    "", "generic", "unbranded", "unknown", "未知", "n/a", "na", "none", "null", "-", "--",
+})
+
+
+def _clean_page_brand(raw: str) -> str:
+    text = unescape(re.sub(r"<[^>]+>", " ", str(raw or "")))
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(
+        r"^(?:Visit\s+the|Brand\s*:|Marke\s*:|Marque\s*:|Marca\s*:|ブランド\s*[:：]?|品牌\s*[:：]?|"
+        r"Besuche\s+den|Visiter\s+la\s+boutique|Visita\s+la\s+tienda\s+de|Visita\s+lo\s+Store\s+di)\s*",
+        "",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(r"(?:\s+Store|-Store|のストアを表示|\s*旗舰店)\s*$", "", text, flags=re.I).strip()
+    if not text or len(text) >= 80 or text.casefold() in _GENERIC_PAGE_BRANDS:
+        return ""
+    return text
+
+
+def _extract_page_brand(html: str) -> str:
+    """从亚马逊商品详情页 HTML 提取页面品牌（兼容嵌套 bylineInfo、产品概览表与多语种站点）。"""
+    if not html:
+        return ""
+    # 1) 标准 bylineInfo 节点（允许内部嵌套 <span> 等标签，如 <a><span>Visit the PETLIBRO Store</span></a>）
+    m = re.search(r'id=["\']bylineInfo["\'][^>]*>(.*?)</(?:a|span|div)>', html, re.S | re.I)
+    if m:
+        brand = _clean_page_brand(m.group(1))
+        if brand:
+            return brand
+    # 2) bylineInfo_feature_div 容器内兜底（处理 id 挂在父容器上的变体布局）
+    m_div = re.search(r'id=["\']bylineInfo_feature_div["\'][^>]*>(.{0,2000})', html, re.S | re.I)
+    if m_div:
+        snippet = unescape(re.sub(r"<[^>]+>", " ", m_div.group(1)))
+        snippet = re.sub(r"\s+", " ", snippet).strip()
+        m_store = re.search(
+            r"(?:Visit\s+the\s+(.{1,60}?)\s+Store|(?:Brand|Marke|Marque|Marca|品牌)\s*[:：]\s*([^\n|<>]{1,60}))",
+            snippet,
+            re.I,
+        )
+        if m_store:
+            brand = _clean_page_brand(m_store.group(1) or m_store.group(2) or "")
+            if brand:
+                return brand
+    # 3) 产品概览 po-brand 行（<tr class="...po-brand...">...<td>...</td><td>BRAND</td></tr>）
+    m_po = re.search(
+        r'class=["\'][^"\']*\bpo-brand\b[^"\']*["\'][^>]*>.*?<td[^>]*>.*?</td>\s*<td[^>]*>(.*?)</td>',
+        html,
+        re.S | re.I,
+    )
+    if m_po:
+        brand = _clean_page_brand(m_po.group(1))
+        if brand:
+            return brand
+    # 4) 参数表 <th>Brand</th><td>...</td>（含多语种表头）
+    m_th = re.search(
+        r"(?:Brand|Marke|Marque|Marca|ブランド|品牌)\s*</th>\s*<td[^>]*>(.*?)</td>",
+        html,
+        re.S | re.I,
+    )
+    if m_th:
+        brand = _clean_page_brand(m_th.group(1))
+        if brand:
+            return brand
+    return ""
 
 
 def _extract_main_image(html):
@@ -2065,6 +2134,7 @@ class Step10Variants(BaseStep):
                                        "商品标题和五点均未解析到，需补抓", parent, variants, pv)
         images = _extract_gallery(text, main_img)
         aplus_images = _extract_aplus_images(text)   # A+ 内容图: 单独一列, 不混进图廊
+        page_brand = _extract_page_brand(text)
         highlights, product_pdfs = _product_extras(parser)
         # 变体标签(2026-09-14): 原实现此处写死 `{}` → 即使页面有配色/规格名也永远为空
         # (历史 10k+ 条记录 variant_labels 非空 0 条); 现按页面真实映射落库。
@@ -2092,6 +2162,7 @@ class Step10Variants(BaseStep):
             "images": images,
             "aplus_images": aplus_images,
             "title": title,
+            "page_brand": page_brand,
             "highlights": highlights,
             "category_path": " > ".join(parser.crumbs),
             "product_pdfs": product_pdfs,

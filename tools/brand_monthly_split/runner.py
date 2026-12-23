@@ -200,6 +200,7 @@ def run_isolated_pipeline(
     only: str | None = None,
     from_subtask: str | None = None,
     resume: bool = True,
+    retry_review: bool = False,
     expand_sources: list | None = None,
     monthly_ss_records: list[dict] | None = None,
     monthly_traffic_records: list[dict] | None = None,
@@ -363,7 +364,9 @@ def run_isolated_pipeline(
                 fetcher = page_fetcher
                 if fetcher is None and (live or live_verify):
                     from tools.brand_monthly_split.live_adapters import make_step10_page_fetcher
-                    fetcher = make_step10_page_fetcher(_ctx(), cfg.cat_root, cfg.cat, fresh=fresh, log=step_log)
+                    fetcher = make_step10_page_fetcher(
+                        _ctx(), cfg.cat_root, cfg.cat, fresh=fresh or retry_review, log=step_log
+                    )
 
                 res = run_identity_verification(
                     candidates,
@@ -373,6 +376,7 @@ def run_isolated_pipeline(
                     page_fetcher=fetcher,
                     llm_reviewer=_llm_reviewer(),
                     resume=resume,
+                    retry_review=retry_review,
                     log=step_log,
                 )
             elif sid == "14.4":

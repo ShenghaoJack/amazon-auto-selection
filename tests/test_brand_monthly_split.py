@@ -1699,3 +1699,74 @@ def test_step09_14_2_extract_title_skips_brand_heading_compare_and_badges():
     assert by_asin["B0B5ZGGWBQ"] == "PETLIBRO Automatic Cat Feeder with Camera, 1080P HD Video with Night Vision"
     assert by_asin["B0CX8VKMD9"] == "PETLIBRO Polar Wet Food Automatic Cat Feeder, Semiconductor Cooling"
 
+
+def test_step10_extract_page_brand_and_s14_3_retry_review(tmp_path):
+    """回归：步骤10提取嵌套 bylineInfo 品牌，且 14.3 retry_review 仅重核 review 队列并保留已核验/已排除断点。"""
+    from steps.step10_variants import _extract_page_brand
+    from tools.brand_monthly_split.s14_3_verify import _parse_html_snapshot
+
+    # 1) 嵌套 <a><span>Visit the PETLIBRO Store</span></a>、po-brand、规格表与泛化品牌过滤
+    html_nested = '<div id="bylineInfo_feature_div"><a id="bylineInfo" href="/s"><span>Visit the PETLIBRO Store</span></a></div>'
+    assert _extract_page_brand(html_nested) == "PETLIBRO"
+    assert _parse_html_snapshot(html_nested, "B0FDKQGRCK")["page_brand"] == "PETLIBRO"
+
+    html_po = '<tr class="a-spacing-small po-brand"><td class="a-span3">Brand</td><td class="a-span9"><span>PETKIT</span></td></tr>'
+    assert _extract_page_brand(html_po) == "PETKIT"
+
+    html_th = '<tr><th>Brand</th><td>Catit</td></tr>'
+    assert _extract_page_brand(html_th) == "Catit"
+
+    html_generic = '<a id="bylineInfo">Brand: Generic</a>'
+    assert _extract_page_brand(html_generic) == ""
+
+    # 2) 14.3 断点重核：仅重抓 review 队列，verified 与 excluded 保持断点命中不重抓
+    candidates = [
+        {"asin": "B0VERIFIED1", "brand_query": "PETLIBRO", "title": "PETLIBRO Cat Water Fountain", "page_brand": "PETLIBRO"},
+        {"asin": "B0EXCLUDED1", "brand_query": "PETLIBRO", "title": "OtherBrand Cat Water Fountain", "page_brand": "OtherBrand"},
+        {"asin": "B0REVIEW001", "brand_query": "PETLIBRO", "title": "PETLIBRO Cordless Cat Water Fountain"},
+    ]
+    fetched_first: list[str] = []
+
+    def fetcher_v1(asin: str) -> dict:
+        fetched_first.append(asin)
+        return {
+            "status_code": 200,
+            "page_selected_asin": asin,
+            "parent_asin": asin,
+            "child_asins": [asin],
+            "title": next(c["title"] for c in candidates if c["asin"] == asin),
+            "bullets": ["automatic cat water fountain"],
+            "page_brand": "",  # 模拟旧步骤10快照缺 page_brand
+            "relation_source": "step10_live_http",
+        }
+
+    scope = {"related_title": ["cat water fountain"]}
+    res1 = run_identity_verification(
+        candidates, tmp_path, product_scope=scope, target_brands=["PETLIBRO"],
+        page_fetcher=fetcher_v1, resume=False,
+    )
+    assert (len(res1["verified"]), len(res1["excluded"]), len(res1["review"])) == (1, 1, 1)
+
+    fetched_retry: list[str] = []
+
+    def fetcher_v2(asin: str) -> dict:
+        fetched_retry.append(asin)
+        return {
+            "status_code": 200,
+            "page_selected_asin": asin,
+            "parent_asin": asin,
+            "child_asins": [asin],
+            "title": "PETLIBRO Cordless Cat Water Fountain",
+            "bullets": ["automatic cat water fountain"],
+            "page_brand": "PETLIBRO",  # 修复后成功提取品牌
+            "relation_source": "step10_live_http",
+        }
+
+    res2 = run_identity_verification(
+        candidates, tmp_path, product_scope=scope, target_brands=["PETLIBRO"],
+        page_fetcher=fetcher_v2, resume=True, retry_review=True,
+    )
+    assert fetched_retry == ["B0REVIEW001"]
+    assert (len(res2["verified"]), len(res2["excluded"]), len(res2["review"])) == (2, 1, 0)
+
+

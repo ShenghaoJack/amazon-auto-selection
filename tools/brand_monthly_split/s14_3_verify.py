@@ -29,8 +29,8 @@ def _brands_match(page_brand: str, target_brand: str) -> bool:
 
 
 def _parse_html_snapshot(html: str, request_asin: str) -> dict:
-    """复用步骤10的 HTML 解析能力，抽取父ASIN/子ASIN列表/标题/五点/图片/A+。"""
-    from steps.step10_variants import _extract_aplus_images, _extract_text_fields, parse_variants
+    """复用步骤10的 HTML 解析能力，抽取父ASIN/子ASIN列表/标题/五点/品牌/图片/A+。"""
+    from steps.step10_variants import _extract_aplus_images, _extract_page_brand, _extract_text_fields, parse_variants
 
     parent, variants, _labels, gallery = parse_variants(html, request_asin)
     title, bullets, main_img = _extract_text_fields(html)
@@ -38,8 +38,7 @@ def _parse_html_snapshot(html: str, request_asin: str) -> dict:
     images = [str(u).strip() for u in (gallery or []) if str(u).strip()]
     if main_img and main_img not in images:
         images.insert(0, main_img)
-    m_brand = re.search(r'(?:bylineInfo|Brand:\s*)[^>]*>([^<]{1,60})<', html, re.I)
-    page_brand = m_brand.group(1).strip() if m_brand else ""
+    page_brand = _extract_page_brand(html)
     m_cur = re.search(r'"currentAsin"\s*:\s*"([A-Z0-9]{10})"', html)
     selected_asin = norm_asin(m_cur.group(1)) if m_cur else norm_asin(request_asin)
     is_haul = bool(re.search(r"\bAmazon\s+Haul\b", html, re.I))
@@ -371,6 +370,7 @@ def run_identity_verification(
     page_fetcher: Callable[[str], dict] | None = None,
     llm_reviewer: Callable[[dict], dict] | None = None,
     resume: bool = True,
+    retry_review: bool = False,
     log: Callable[[str], None] | None = None,
 ) -> dict:
     """按候选 ASIN 逐条核验并支持单 ASIN 级 JSONL 断点续跑。"""
@@ -381,6 +381,7 @@ def run_identity_verification(
     done_map: dict[str, dict] = {}
     retry_records: dict[str, dict] = {}
     retryable_llm_failures = 0
+    retryable_reviews = 0
     if resume and ckpt_path.is_file():
         for ln in ckpt_path.read_text(encoding="utf-8-sig").splitlines():
             ln = ln.strip()
@@ -390,6 +391,11 @@ def run_identity_verification(
                 obj = json.loads(ln)
                 if isinstance(obj, dict) and obj.get("input_asin"):
                     cached = _normalize_cached_llm_keep(obj)
+                    if retry_review and str(cached.get("status") or "").strip().lower() == "review":
+                        retryable_reviews += 1
+                        retry_records[obj["input_asin"]] = cached
+                        done_map.pop(obj["input_asin"], None)
+                        continue
                     if llm_reviewer is not None and _is_retryable_llm_failure_record(cached):
                         retryable_llm_failures += 1
                         retry_records[obj["input_asin"]] = cached
@@ -399,9 +405,10 @@ def run_identity_verification(
                 continue
 
     if log:
+        extra = f"，review待重核 {retryable_reviews} 个" if retry_review else ""
         log(
             f"开始身份与父子体核验: 候选 {len(candidates)} 个, 断点已命中 {len(done_map)} 个"
-            f"，LLM失败待重试 {retryable_llm_failures} 个"
+            f"，LLM失败待重试 {retryable_llm_failures} 个{extra}"
         )
 
     results: list[dict] = []
