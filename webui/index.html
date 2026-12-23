@@ -735,9 +735,9 @@
   .s16-dsh-badge{font-size:11.5px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--txt-2)}
   .s16-dsh-badge.ok{border-color:rgba(52,211,153,.5);color:#6ee7b7;background:rgba(52,211,153,.1)}
   .s16-dsh-badge.warn{border-color:rgba(251,191,36,.5);color:#fbbf24;background:rgba(251,191,36,.1)}
-  .s16-dsh-stream{max-height:360px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:8px;
-    border:1px solid var(--line);border-radius:10px;background:rgba(2,6,23,.42);margin-bottom:10px}
-  .s16-dsh-turn{padding:8px 10px;border-radius:8px;font-size:12.5px;line-height:1.6}
+  .s16-dsh-stream{min-height:300px;height:clamp(300px,46vh,560px);max-height:65vh;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:10px 12px;
+    border:1px solid var(--line);border-radius:10px;background:rgba(2,6,23,.42);margin-bottom:10px;resize:vertical}
+  .s16-dsh-turn{padding:9px 12px;border-radius:8px;font-size:13px;line-height:1.7}
   .s16-dsh-turn.user{background:rgba(122,162,255,.12);border:1px solid rgba(122,162,255,.28);align-self:flex-end;max-width:88%}
   .s16-dsh-turn.assistant{background:rgba(255,255,255,.03);border:1px solid var(--line)}
   .s16-dsh-text{white-space:pre-wrap;word-break:break-word}
@@ -753,6 +753,11 @@
   .s16-op-target{margin-top:5px;padding:5px 8px;border-radius:6px;background:rgba(255,255,255,.03);font-size:12px}
   .s16-dsh-inputbar{display:flex;gap:8px;align-items:flex-end}
   .s16-dsh-inputbar textarea{flex:1;min-height:54px;resize:vertical}
+  /* 放大对话：占满视口，便于阅读模型长回复 / 操作明细 */
+  .s16-dsh-box.s16-expanded{position:fixed;inset:16px;z-index:1200;margin:0;display:flex;flex-direction:column;
+    background:#0b1220;border:1px solid var(--line-2);box-shadow:0 30px 90px rgba(0,0,0,.78);padding:16px 18px}
+  .s16-dsh-box.s16-expanded .s16-dsh-stream{flex:1;height:auto;min-height:0;max-height:none;resize:none}
+  .s16-dsh-box.s16-expanded .s16-dsh-inputbar textarea{min-height:96px}
 
   .bstrip{display:inline-flex;align-items:center;gap:4px;vertical-align:middle}
   .bdot{width:9px;height:9px;border-radius:50%;background:rgba(255,255,255,.07);
@@ -1763,6 +1768,7 @@
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span id="s16DshBadge" class="s16-dsh-badge">DeepSeek CLI 检测中…</span>
+            <button id="btnS16DshExpand" type="button" class="btn-sm btn-ghost" aria-pressed="false">放大对话</button>
             <button id="btnS16DshReset" type="button" class="btn-sm btn-ghost">新建会话</button>
           </div>
         </div>
@@ -6396,8 +6402,46 @@ async function resetS16DshChat() {
   if (clr) clr.addEventListener("click", () => { if (inp) inp.value = ""; runAttrSearch(false); if (inp) inp.focus(); });
 
   const sendBtn = $("btnS16DshSend"), resetBtn = $("btnS16DshReset"), dshInp = $("s16DshInput");
+  const expandBtn = $("btnS16DshExpand");
+  let s16BoxHome = null;
+  const setS16DshExpanded = (on) => {
+    const box = $("s16DshBox");
+    if (!box) return;
+    if (on && !box.classList.contains("s16-expanded")) {
+      // 页面卡片带 backdrop-filter/transform 时会成为 fixed 的包含块；
+      // 放大时临时挂到 body，确保真正铺满整个视口；还原时插回原位。
+      s16BoxHome = { parent: box.parentElement, next: box.nextSibling };
+      document.body.appendChild(box);
+    }
+    box.classList.toggle("s16-expanded", !!on);
+    if (!on && s16BoxHome) {
+      const home = s16BoxHome;
+      s16BoxHome = null;
+      if (home.parent && box.parentElement === document.body) {
+        const before = home.next && home.next.parentElement === home.parent ? home.next : null;
+        home.parent.insertBefore(box, before);
+      }
+    }
+    if (expandBtn) {
+      expandBtn.textContent = on ? "还原对话" : "放大对话";
+      expandBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    if (on) {
+      const stream = $("s16DshStream");
+      if (stream) stream.scrollTop = stream.scrollHeight;
+    }
+  };
   if (sendBtn) sendBtn.addEventListener("click", () => sendS16DshChat());
   if (resetBtn) resetBtn.addEventListener("click", () => resetS16DshChat());
+  if (expandBtn) expandBtn.addEventListener("click", () => {
+    const box = $("s16DshBox");
+    setS16DshExpanded(!(box && box.classList.contains("s16-expanded")));
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    const box = $("s16DshBox");
+    if (box && box.classList.contains("s16-expanded")) setS16DshExpanded(false);
+  });
   if (dshInp) {
     dshInp.addEventListener("keydown", (ev) => {
       if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
