@@ -735,7 +735,6 @@
   .s16-dsh-badge{font-size:11.5px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--txt-2)}
   .s16-dsh-badge.ok{border-color:rgba(52,211,153,.5);color:#6ee7b7;background:rgba(52,211,153,.1)}
   .s16-dsh-badge.warn{border-color:rgba(251,191,36,.5);color:#fbbf24;background:rgba(251,191,36,.1)}
-  .s16-dsh-quick{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
   .s16-dsh-stream{max-height:360px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:8px;
     border:1px solid var(--line);border-radius:10px;background:rgba(2,6,23,.42);margin-bottom:10px}
   .s16-dsh-turn{padding:8px 10px;border-radius:8px;font-size:12.5px;line-height:1.6}
@@ -1755,29 +1754,23 @@
         <button id="btnAddAttr" class="btn-sm btn-ghost">添加属性</button>
       </div>
 
-      <!-- ★ 步骤16 DeepSeek Harness CLI 属性集诊断与编辑助手（合并 / 去重 hint / 拆分并一键入表） -->
+      <!-- ★ 步骤16 DeepSeek Harness CLI 对话式直接操作属性表（合并 / 去重 hint / 拆分 / 增删） -->
       <div class="s16-dsh-box" id="s16DshBox">
         <div class="s16-dsh-head">
           <div>
-            <div style="font-weight:700;font-size:13.5px">DeepSeek Harness CLI · 属性集诊断与编辑</div>
-            <div class="tiny" style="color:var(--dim)">支持属性合并并生成 hint、属性间 hint 取值去重、混杂维度属性拆分并一键加入表中</div>
+            <div style="font-weight:700;font-size:13.5px">DeepSeek Harness CLI · 对话式属性表编辑</div>
+            <div class="tiny" style="color:var(--dim)">直接输入自然语言指令，CLI 将自动操作上方属性表（属性合并生成 hint、hint 取值去重、拆分多属性并入表）</div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span id="s16DshBadge" class="s16-dsh-badge">DeepSeek CLI 检测中…</span>
             <button id="btnS16DshReset" type="button" class="btn-sm btn-ghost">新建会话</button>
           </div>
         </div>
-        <div class="s16-dsh-quick">
-          <button type="button" class="btn-sm btn-ghost" data-s16-quick="请全面诊断当前属性集：找出概念重叠可合并的属性、属性间 hint 取值重复需要去重的属性、以及混杂了多个维度需要拆分的属性，给出可直接一键应用的规范 hint 方案。">诊断重叠/去重/拆分</button>
-          <button type="button" class="btn-sm btn-ghost" data-s16-quick="请检查当前属性集中有哪些重复或高度相似的属性可以合并，给出合并后的规范名称、维度与完整 hint。">建议合并重复属性</button>
-          <button type="button" class="btn-sm btn-ghost" data-s16-quick="请检查当前属性集中各属性的 hint 取值是否有跨属性重复或表述冗余，给出 hint 去重与边界厘清方案。">检查并去重 hint 取值</button>
-          <button type="button" class="btn-sm btn-ghost" data-s16-quick="请检查当前属性集中是否有单属性混杂多个正交维度（如控制方式与外观造型、数量与形态、布局与拆装）的情况，给出拆分方案及各新属性的完整 hint。">建议拆分混杂属性</button>
-        </div>
         <div id="s16DshStream" class="s16-dsh-stream" aria-live="polite">
-          <div class="tiny" style="color:var(--dim);padding:6px">发送指令或点击上方快捷诊断按钮，DeepSeek CLI 会基于当前实时属性表给出合并 / 去重 / 拆分建议，并支持一键应用到属性表。</div>
+          <div class="tiny" style="color:var(--dim);padding:6px">直接发送指令，DeepSeek CLI 会自动修改上方属性表并展示变更明细（支持撤销本轮改动，核对后点「保存属性集」落盘）。</div>
         </div>
         <div class="s16-dsh-inputbar">
-          <textarea id="s16DshInput" rows="2" placeholder="输入自然语言要求（Ctrl+Enter 发送），例如：把「出水模式」拆成「出水模式」和「出水口形态」并给出 hint；或把 A 和 B 合并；或帮我给 X 和 Y 的 hint 取值去重"></textarea>
+          <textarea id="s16DshInput" rows="2" placeholder="输入自然语言要求（Ctrl+Enter 发送），例如：把「出水模式」拆成「出水模式」和「出水口形态」；把「支架高度调节」合并到「高度调节结构」；帮我给重复属性的 hint 取值去重"></textarea>
           <button id="btnS16DshSend" type="button" class="btn-ok" style="min-width:78px">发送</button>
         </div>
       </div>
@@ -6119,7 +6112,8 @@ function locateAttrByName(name) {
 /* ============ 步骤16 DeepSeek Harness CLI 对话助手 ============ */
 let __s16DshBusy = false;
 let __s16DshMessages = [];
-const __s16DshAppliedKeys = new Set();
+const __s16DshUndoSnapshots = new Map();
+const __s16DshAutoAppliedTurns = new Set();
 
 function setS16DshBadge(available) {
   const b = $("s16DshBadge");
@@ -6140,11 +6134,10 @@ function syncS16DshControls() {
   const send = $("btnS16DshSend"), reset = $("btnS16DshReset"), inp = $("s16DshInput");
   if (send) {
     send.disabled = __s16DshBusy;
-    send.textContent = __s16DshBusy ? "思考中…" : "发送";
+    send.textContent = __s16DshBusy ? "执行中…" : "发送";
   }
   if (reset) reset.disabled = __s16DshBusy;
   if (inp) inp.disabled = __s16DshBusy;
-  document.querySelectorAll("[data-s16-quick]").forEach(b => { b.disabled = __s16DshBusy; });
 }
 
 function renderS16DshMessages(messages) {
@@ -6152,7 +6145,7 @@ function renderS16DshMessages(messages) {
   const stream = $("s16DshStream");
   if (!stream) return;
   if (!__s16DshMessages.length) {
-    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:6px">发送指令或点击上方快捷诊断按钮，DeepSeek CLI 会基于当前实时属性表给出合并 / 去重 / 拆分建议，并支持一键应用到属性表。</div>`;
+    stream.innerHTML = `<div class="tiny" style="color:var(--dim);padding:6px">直接发送指令，DeepSeek CLI 会自动修改上方属性表并展示变更明细（支持撤销本轮改动，核对后点「保存属性集」落盘）。</div>`;
     return;
   }
   const opLabel = { merge: "合并", dedupe_hint: "去重 hint", split: "拆分", add: "新增", delete: "删除" };
@@ -6161,24 +6154,24 @@ function renderS16DshMessages(messages) {
       return `<div class="s16-dsh-turn user"><div class="s16-dsh-text">${esc(m.text || "")}</div></div>`;
     }
     const ops = Array.isArray(m.operations) ? m.operations : [];
+    const autoApplied = __s16DshAutoAppliedTurns.has(ti);
+    const canUndo = __s16DshUndoSnapshots.has(ti);
     const opsHtml = ops.length
-      ? `<div class="s16-dsh-ops">` + ops.map((op, oi) => {
-          const key = `${ti}:${oi}`;
-          const applied = __s16DshAppliedKeys.has(key);
-          const srcs = (op.sources || []).length ? `<div class="tiny" style="color:var(--dim);margin-top:3px">涉及原属性：${esc((op.sources || []).join("、"))}</div>` : "";
+      ? `<div class="s16-dsh-ops">` + ops.map((op) => {
+          const srcs = (op.sources || []).length ? `<div class="tiny" style="color:var(--dim);margin-top:3px">原属性：${esc((op.sources || []).join("、"))}</div>` : "";
           const tgts = (op.targets || []).map(t =>
             `<div class="s16-op-target"><b>${esc(t.name)}</b> <span class="tiny" style="color:#a9c4ff">[${esc(t.dim || "核心功能")}]</span><div class="tiny" style="color:var(--txt-2);margin-top:2px">${esc(t.hint || "")}</div></div>`
           ).join("");
           return `<div class="s16-op-card">
             <div class="s16-op-head">
               <div><span class="s16-op-badge ${esc(op.op || "")}">${esc(opLabel[op.op] || op.op || "")}</span><b>${esc(op.title || "")}</b></div>
-              <button type="button" class="btn-sm ${applied ? "btn-ghost" : "btn-ok"}" data-s16-apply-ti="${ti}" data-s16-apply-oi="${oi}" ${applied ? "disabled" : ""}>${applied ? "✓ 已应用" : "一键应用到表"}</button>
+              ${autoApplied ? `<span class="tiny" style="color:#6ee7b7">✓ 已写入表格</span>` : `<span class="tiny" style="color:var(--dim)">历史记录</span>`}
             </div>
             ${op.reason ? `<div class="tiny" style="color:var(--dim);margin-top:3px">${esc(op.reason)}</div>` : ""}
             ${srcs}${tgts}
           </div>`;
         }).join("")
-        + (ops.length > 1 ? `<div style="text-align:right;margin-top:4px"><button type="button" class="btn-sm btn-ok" data-s16-apply-all="${ti}">一键应用本轮全部建议（${ops.length} 项）</button></div>` : "")
+        + (canUndo ? `<div style="text-align:right;margin-top:4px"><button type="button" class="btn-sm btn-ghost" data-s16-undo="${ti}">撤销本轮改动</button></div>` : "")
         + `</div>`
       : "";
     return `<div class="s16-dsh-turn assistant"><div class="s16-dsh-text">${esc(m.text || "")}</div>${opsHtml}</div>`;
@@ -6281,46 +6274,22 @@ function applyS16DshOperationToList(cur, op) {
   return { list, focusName: "" };
 }
 
-function applyS16DshOp(ti, oi) {
-  const m = __s16DshMessages[ti];
-  const op = m && Array.isArray(m.operations) ? m.operations[oi] : null;
-  if (!op) return;
-  const cur = collectAttrRows();
-  const { list, focusName } = applyS16DshOperationToList(cur, op);
-  __s16DshAppliedKeys.add(`${ti}:${oi}`);
-  renderAttrRows(list);
-  updateAttrStatus(list);
+function undoS16DshTurn(ti) {
+  const snap = __s16DshUndoSnapshots.get(ti);
+  if (!snap) return;
+  __s16DshUndoSnapshots.delete(ti);
+  __s16DshAutoAppliedTurns.delete(ti);
+  renderAttrRows(snap);
+  updateAttrStatus(snap);
   markAttrDirty();
   renderS16DshMessages(__s16DshMessages);
-  if (focusName) locateAttrByName(focusName);
-  toast(`已应用「${op.title || op.op}」到属性表，请点击「保存属性集」落盘`, "ok");
-}
-
-function applyS16DshTurnAll(ti) {
-  const m = __s16DshMessages[ti];
-  const ops = m && Array.isArray(m.operations) ? m.operations : [];
-  if (!ops.length) return;
-  let cur = collectAttrRows();
-  let lastFocus = "";
-  ops.forEach((op, oi) => {
-    const key = `${ti}:${oi}`;
-    if (__s16DshAppliedKeys.has(key)) return;
-    const res = applyS16DshOperationToList(cur, op);
-    cur = res.list;
-    if (res.focusName) lastFocus = res.focusName;
-    __s16DshAppliedKeys.add(key);
-  });
-  renderAttrRows(cur);
-  updateAttrStatus(cur);
-  markAttrDirty();
-  renderS16DshMessages(__s16DshMessages);
-  if (lastFocus) locateAttrByName(lastFocus);
-  toast(`已一键应用本轮全部建议到属性表，请点击「保存属性集」落盘`, "ok");
+  toast("已撤销本轮 DeepSeek CLI 对属性表的修改", "info");
 }
 
 async function loadStep16DshChat(file) {
   if (!file) return;
-  __s16DshAppliedKeys.clear();
+  __s16DshUndoSnapshots.clear();
+  __s16DshAutoAppliedTurns.clear();
   try {
     const d = await api(`/api/attr-spec/dsh-chat?file=${encodeURIComponent(file)}`);
     if (file !== selFile) return;
@@ -6332,25 +6301,44 @@ async function loadStep16DshChat(file) {
   }
 }
 
-async function sendS16DshChat(overrideText) {
+async function sendS16DshChat() {
   if (__s16DshBusy || !selFile) return;
   const inp = $("s16DshInput");
-  const text = (overrideText !== undefined ? String(overrideText) : (inp ? inp.value : "")).trim();
+  const text = (inp ? inp.value : "").trim();
   if (!text) { toast("请先输入给 DeepSeek CLI 的要求", "err"); return; }
   __s16DshBusy = true;
   syncS16DshControls();
   const file = selFile;
-  const attrs = collectAttrRows();
+  const beforeAttrs = collectAttrRows();
   const hpCands = (attrData && Array.isArray(attrData.high_price_candidates)) ? attrData.high_price_candidates : [];
   try {
     const d = await api("/api/attr-spec/dsh-chat", {
       method: "POST",
-      body: { config_file: file, message: text, attributes: attrs, high_price_candidates: hpCands },
+      body: { config_file: file, message: text, attributes: beforeAttrs, high_price_candidates: hpCands },
     });
     if (file !== selFile) return;
     setS16DshBadge(d.dsh_available !== false);
-    renderS16DshMessages(d.messages || []);
-    if (inp && overrideText === undefined) inp.value = "";
+    const msgs = Array.isArray(d.messages) ? d.messages : [];
+    const lastIdx = msgs.length - 1;
+    const ops = (d.turn && Array.isArray(d.turn.operations)) ? d.turn.operations : [];
+    if (ops.length > 0) {
+      let cur = collectAttrRows();
+      __s16DshUndoSnapshots.set(lastIdx, JSON.parse(JSON.stringify(cur)));
+      let lastFocus = "";
+      ops.forEach(op => {
+        const res = applyS16DshOperationToList(cur, op);
+        cur = res.list;
+        if (res.focusName) lastFocus = res.focusName;
+      });
+      __s16DshAutoAppliedTurns.add(lastIdx);
+      renderAttrRows(cur);
+      updateAttrStatus(cur);
+      markAttrDirty();
+      if (lastFocus) locateAttrByName(lastFocus);
+      toast(`DeepSeek CLI 已直接更新属性表（共 ${ops.length} 项改动），核对后请点击「保存属性集」`, "ok");
+    }
+    renderS16DshMessages(msgs);
+    if (inp) inp.value = "";
   } catch (e) {
     toast(`DeepSeek CLI 请求失败: ${(e && e.message) || e}`, "err");
   } finally {
@@ -6367,7 +6355,8 @@ async function resetS16DshChat() {
   try {
     const d = await api("/api/attr-spec/dsh-chat/reset", { method: "POST", body: { config_file: file } });
     if (file !== selFile) return;
-    __s16DshAppliedKeys.clear();
+    __s16DshUndoSnapshots.clear();
+    __s16DshAutoAppliedTurns.clear();
     setS16DshBadge(!!d.dsh_available);
     renderS16DshMessages(d.messages || []);
     toast("已开启新的步骤16 DeepSeek CLI 会话", "ok");
@@ -6411,21 +6400,9 @@ async function resetS16DshChat() {
     });
   }
   document.addEventListener("click", (ev) => {
-    const qBtn = ev.target.closest("[data-s16-quick]");
-    if (qBtn) {
-      const prompt = qBtn.getAttribute("data-s16-quick") || "";
-      if (dshInp) dshInp.value = prompt;
-      sendS16DshChat(prompt);
-      return;
-    }
-    const apBtn = ev.target.closest("[data-s16-apply-ti]");
-    if (apBtn) {
-      applyS16DshOp(parseInt(apBtn.getAttribute("data-s16-apply-ti"), 10), parseInt(apBtn.getAttribute("data-s16-apply-oi"), 10));
-      return;
-    }
-    const allBtn = ev.target.closest("[data-s16-apply-all]");
-    if (allBtn) {
-      applyS16DshTurnAll(parseInt(allBtn.getAttribute("data-s16-apply-all"), 10));
+    const undoBtn = ev.target.closest("[data-s16-undo]");
+    if (undoBtn) {
+      undoS16DshTurn(parseInt(undoBtn.getAttribute("data-s16-undo"), 10));
     }
   });
 })();
