@@ -760,6 +760,7 @@
   .s16-dsh-composer:focus-within{border-color:var(--acc,#60a5fa)}
   .s16-dsh-composer textarea{box-sizing:border-box;width:100%;border:0;background:transparent;padding:0;min-height:68px;max-height:200px;font-size:13px;line-height:1.55;outline:none;box-shadow:none;resize:vertical}
   .s16-dsh-composer-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid color-mix(in srgb,var(--line) 65%,transparent)}
+  .s16-dsh-composer-actions{display:flex;align-items:center;gap:8px;margin-left:auto}
   .s16-dsh-send{border-radius:999px;padding:6px 16px}
   /* 放大对话：占满视口，与步骤18完全一致 */
   .s16-dsh-box.s16-expanded{position:fixed;inset:16px;z-index:1200;margin:0;background:#0b1220;border:1px solid var(--line-2,var(--line));box-shadow:0 30px 90px rgba(0,0,0,.78)}
@@ -1787,8 +1788,10 @@
             <textarea id="s16DshInput" rows="2" placeholder="输入自然语言（Ctrl+Enter 发送），或直接点右侧「先给建议」：先诊断重复/混排/拆分与高价差异化候选，看完建议再回复「按上面执行」让 CLI 改表"></textarea>
             <div class="s16-dsh-composer-bar">
               <span class="tiny" style="color:var(--dim)">Ctrl+Enter 发送 · 先建议后执行 · 支持撤销本轮改动</span>
-              <button id="btnS16DshSuggest" type="button" class="btn-sm btn-ghost" disabled title="让 DeepSeek CLI 先生成一轮诊断建议（含高价差异化候选属性分析，不改表）">先给建议</button>
-              <button id="btnS16DshSend" type="button" class="btn-ok s16-dsh-send">发送</button>
+              <div class="s16-dsh-composer-actions">
+                <button id="btnS16DshSuggest" type="button" class="btn-sm btn-ghost" disabled title="让 DeepSeek CLI 先生成一轮诊断建议（含高价差异化候选属性分析，不改表）">先给建议</button>
+                <button id="btnS16DshSend" type="button" class="btn-ok s16-dsh-send">发送</button>
+              </div>
             </div>
           </div>
         </div>
@@ -1912,8 +1915,8 @@
             <div class="s18-dsh-composer-bar">
               <span id="s18ChatStatus" class="s18-help" style="margin:0"></span>
               <div class="s18-row">
-                <button id="s18ChatSuggest" type="button" class="btn-sm btn-ghost" disabled title="让 DeepSeek CLI 先生成一轮标准化诊断建议（不改表、不生成修改预览）">先给建议</button>
                 <button id="s18ChatClearInput" type="button" class="btn-sm btn-ghost">清空</button>
+                <button id="s18ChatSuggest" type="button" class="btn-sm btn-ghost" disabled title="让 DeepSeek CLI 先生成一轮标准化诊断建议（不改表、不生成修改预览）">先给建议</button>
                 <button id="s18ChatSend" type="button" class="btn-ok s18-dsh-send" disabled>发送 ↑</button>
               </div>
             </div>
