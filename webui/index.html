@@ -6336,10 +6336,11 @@ async function sendS16DshChat() {
   const file = selFile;
   const beforeAttrs = collectAttrRows();
   const hpCands = (attrData && Array.isArray(attrData.high_price_candidates)) ? attrData.high_price_candidates : [];
+  const exAttrs = (attrData && Array.isArray(attrData.excluded)) ? attrData.excluded : [];
   try {
     const d = await api("/api/attr-spec/dsh-chat", {
       method: "POST",
-      body: { config_file: file, message: text, attributes: beforeAttrs, high_price_candidates: hpCands },
+      body: { config_file: file, message: text, attributes: beforeAttrs, high_price_candidates: hpCands, excluded_attrs: exAttrs },
     });
     if (file !== selFile) return;
     setS16DshBadge(d.dsh_available !== false);

@@ -115,3 +115,69 @@ def test_step16_dsh_chat_plain_text_fallback_and_empty_message(tmp_path):
     assert res["turn"]["text"] == "当前属性集结构清晰，暂无需调整。"
     assert res["turn"]["mode"] == "advise"
     assert res["turn"]["operations"] == []
+
+
+def test_step16_dsh_chat_injects_review_acceptance_excluded_and_evidence(tmp_path):
+    cat_root = tmp_path / "CatFountains-US"
+    s16 = cat_root / "16_产品属性标注"
+    s16.mkdir(parents=True)
+    (s16 / "属性合并与删除审查.json").write_text(
+        json.dumps(
+            {
+                "待人工复核合并建议": [
+                    {"规范名": "高度调节结构", "建议并入": ["支架高度调节"], "理由": "同义重复"}
+                ],
+                "定义问题": [
+                    {"属性": "出水模式", "问题": [{"原因": "控制方式与造型混排"}]}
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (s16 / "hint_schema验收报告.json").write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "blocking_total": 1,
+                    "rules_diff_count": 2,
+                    "range_review_needed_attrs": ["单次加水续航天数"],
+                    "zero_candidate_number_attrs": ["废水箱容量"],
+                    "invalid_cross_check_count": 1,
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    seen_prompts: list[str] = []
+
+    def fake_invoker(prompt, **kwargs):
+        seen_prompts.append(prompt)
+        return {"session_id": "s-ctx", "text": json.dumps({"mode": "advise", "reply": "ok", "operations": []})}
+
+    run_step16_dsh_chat(
+        cat_root,
+        "CatFountains-US",
+        "全面诊断一下",
+        [{"name": "出水模式", "dim": "核心功能", "hint": "形态：多选"}],
+        high_price_candidates=[
+            {
+                "name": "废水箱容量",
+                "dim": "结构与规格",
+                "hint": "形态：数值；单一单位：ml",
+                "closest_existing": "是否净废分离",
+                "gap_reason": "布尔折叠无法量化",
+                "evidence": [{"asin": "B0HIGH0001", "price": "$129.99", "quote": "1200ml dirty water tank"}],
+            }
+        ],
+        excluded_attrs=[{"属性": "品牌Logo颜色", "范围": "_catalog.json"}],
+        invoker=fake_invoker,
+    )
+    p = seen_prompts[0]
+    assert "B0HIGH0001" in p and "1200ml dirty water tank" in p
+    assert "品牌Logo颜色" in p
+    assert "高度调节结构 ↔ 支架高度调节" in p
+    assert "控制方式与造型混排" in p
+    assert "阻断 1 项" in p and "单次加水续航天数" in p and "悬空跨属性规则 1 条" in p

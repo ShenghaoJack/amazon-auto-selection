@@ -120,11 +120,26 @@ def _normalize_operations(raw_ops: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _load_step16_disk_context(cat_root: Path) -> dict[str, Any]:
+    """Load Step 16 review & hint_schema acceptance artifacts from disk (best-effort)."""
+    s16_dir = Path(cat_root) / "16_产品属性标注"
+    review = read_json(s16_dir / "属性合并与删除审查.json") if (s16_dir / "属性合并与删除审查.json").is_file() else None
+    acc = read_json(s16_dir / "hint_schema验收报告.json") if (s16_dir / "hint_schema验收报告.json").is_file() else None
+    return {
+        "review": review if isinstance(review, dict) else {},
+        "acceptance_summary": acc.get("summary") if isinstance(acc, dict) and isinstance(acc.get("summary"), dict) else {},
+    }
+
+
 def _build_step16_prompt(
     cat: str,
     message: str,
     attributes: list[dict[str, Any]],
     high_price_candidates: list[dict[str, Any]] | None = None,
+    *,
+    excluded_attrs: list[Any] | None = None,
+    review: dict[str, Any] | None = None,
+    acceptance_summary: dict[str, Any] | None = None,
 ) -> str:
     attr_lines = []
     for i, a in enumerate(attributes or [], 1):
@@ -137,20 +152,94 @@ def _build_step16_prompt(
         attr_lines.append(f"{i}. [{dim}][{tag}] {name} | hint: {hint}")
     attr_block = "\n".join(attr_lines) if attr_lines else "（当前属性表为空）"
 
+    extra_blocks: list[str] = []
+
+    # 1) 高价差异化补漏候选（含最接近现有属性与原文 ASIN/quote 证据）
     hp_lines = []
     for c in (high_price_candidates or [])[:25]:
+        if not isinstance(c, dict):
+            continue
         cname = str(c.get("name") or "").strip()
         if not cname:
             continue
         cdim = str(c.get("dim") or "").strip()
         chint = str(c.get("hint") or "").strip()
-        hp_lines.append(f"- [{cdim}] {cname} | 建议hint: {chint}")
-    hp_block = ("\n\n当前高价差异化补漏候选（供参考，未正式入表）：\n" + "\n".join(hp_lines)) if hp_lines else ""
+        closest = str(c.get("closest_existing") or "").strip()
+        gap = str(c.get("gap_reason") or "").strip()
+        meta = [f"建议hint: {chint}" if chint else ""]
+        if closest:
+            meta.append(f"最接近现有属性: {closest}")
+        if gap:
+            meta.append(f"差异: {gap[:80]}")
+        line = f"- [{cdim}] {cname}" + (" | " + "；".join(x for x in meta if x) if any(meta) else "")
+        evs = [e for e in (c.get("evidence") or []) if isinstance(e, dict)][:2]
+        if evs:
+            ev_txt = " / ".join(
+                f"{e.get('asin', '')}" + (f"({e.get('price')})" if e.get("price") else "") + f": {str(e.get('quote') or '')[:90]}"
+                for e in evs
+            )
+            line += f"\n  原文证据: {ev_txt}"
+        hp_lines.append(line)
+    if hp_lines:
+        extra_blocks.append("当前高价差异化补漏候选（未正式入表，含原文证据）：\n" + "\n".join(hp_lines))
+
+    # 2) 已排除属性（不要清单）
+    ex_names: list[str] = []
+    for item in (excluded_attrs or [])[:60]:
+        if isinstance(item, dict):
+            nm = str(item.get("属性") or item.get("name") or "").strip()
+        else:
+            nm = str(item or "").strip()
+        if nm and nm not in ex_names:
+            ex_names.append(nm)
+    if ex_names:
+        extra_blocks.append("已排除属性（不要清单，除非用户明确要求，请勿建议加回）：\n" + "、".join(ex_names))
+
+    # 3) 属性审查结论（待人工复核合并建议 + 属性定义待核问题）
+    rev = review if isinstance(review, dict) else {}
+    rev_lines: list[str] = []
+    for m in (rev.get("待人工复核合并建议") or [])[:25]:
+        if not isinstance(m, dict):
+            continue
+        tgt = str(m.get("规范名") or m.get("keep") or "").strip()
+        raw_in = m.get("建议并入") or m.get("drop") or m.get("并入") or ""
+        merged = "、".join(str(x) for x in raw_in) if isinstance(raw_in, list) else str(raw_in)
+        rsn = str(m.get("理由") or m.get("reason") or m.get("依据") or "").strip()
+        if tgt or merged:
+            rev_lines.append(f"- [合并建议] {tgt} ↔ {merged}" + (f"（{rsn[:100]}）" if rsn else ""))
+    for d in (rev.get("定义问题") or [])[:20]:
+        if not isinstance(d, dict):
+            continue
+        aname = str(d.get("属性") or "").strip()
+        probs = "；".join(str(x.get("原因") or "") for x in (d.get("问题") or []) if isinstance(x, dict) and x.get("原因"))
+        if aname:
+            rev_lines.append(f"- [定义待核] {aname}：{probs[:120]}")
+    if rev_lines:
+        extra_blocks.append("系统已有属性审查提示（供参考）：\n" + "\n".join(rev_lines))
+
+    # 4) hint_schema 契约验收异常
+    acc = acceptance_summary if isinstance(acceptance_summary, dict) else {}
+    if acc:
+        acc_parts = [
+            f"阻断 {acc.get('blocking_total', 0)} 项",
+            f"rules差异 {acc.get('rules_diff_count', 0)} 项",
+        ]
+        r_attrs = [str(x) for x in (acc.get("range_review_needed_attrs") or []) if str(x).strip()]
+        z_attrs = [str(x) for x in (acc.get("zero_candidate_number_attrs") or []) if str(x).strip()]
+        if r_attrs:
+            acc_parts.append("区间口径待核：" + "、".join(r_attrs[:15]))
+        if z_attrs:
+            acc_parts.append("零覆盖数值属性：" + "、".join(z_attrs[:15]))
+        if acc.get("invalid_cross_check_count"):
+            acc_parts.append(f"悬空跨属性规则 {acc['invalid_cross_check_count']} 条")
+        extra_blocks.append("hint_schema 契约验收摘要：\n- " + "\n- ".join(acc_parts))
+
+    extra_text = ("\n\n" + "\n\n".join(extra_blocks)) if extra_blocks else ""
 
     return (
         f"你是亚马逊选品流水线「步骤16 属性集提取与确认」的专业属性架构助手。当前类目：{cat or '未命名类目'}。\n"
-        "请基于下方当前属性表，严格按用户意图输出**严格 JSON**（不要输出 JSON 以外的多余文字）。\n\n"
-        f"当前属性表（共 {len(attr_lines)} 个）：\n{attr_block}{hp_block}\n\n"
+        "请基于下方当前属性表及已有审查/验收/高价候选/不要清单上下文，严格按用户意图输出**严格 JSON**（不要输出 JSON 以外的多余文字）。\n\n"
+        f"当前属性表（共 {len(attr_lines)} 个）：\n{attr_block}{extra_text}\n\n"
         f"用户要求：\n{message.strip()}\n\n"
         "输出规范（必须返回一个合法 JSON 对象）：\n"
         "{\n"
@@ -193,6 +282,7 @@ def run_step16_dsh_chat(
     attributes: list[dict[str, Any]],
     *,
     high_price_candidates: list[dict[str, Any]] | None = None,
+    excluded_attrs: list[Any] | None = None,
     config_values: dict | None = None,
     invoker: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -202,7 +292,16 @@ def run_step16_dsh_chat(
         raise ValueError("请输入给 DeepSeek CLI 的指令或问题")
 
     state = _read_chat_state(cat_root)
-    prompt = _build_step16_prompt(cat, msg, attributes, high_price_candidates)
+    disk_ctx = _load_step16_disk_context(cat_root)
+    prompt = _build_step16_prompt(
+        cat,
+        msg,
+        attributes,
+        high_price_candidates,
+        excluded_attrs=excluded_attrs,
+        review=disk_ctx["review"],
+        acceptance_summary=disk_ctx["acceptance_summary"],
+    )
     call_dsh = invoker or invoke_dsh
     raw_res = call_dsh(
         prompt,
