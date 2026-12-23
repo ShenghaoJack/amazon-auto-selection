@@ -224,3 +224,69 @@ def test_traffic_ignores_step11_month_json_and_completed_groups(tmp_path, ctx, m
             ctx, {MONTH: ["P1"]}, [MONTH], out, cat_root=tmp_path, fresh=True)
         assert len(result) == 1 and result[0]["traffic_count"] == 73
     assert calls == [[["P1"]], [["P1"]]]
+
+
+def test_lookup_tag_dialog_retries_and_logs_when_open_fails(monkeypatch):
+    """关键词上传弹窗首次未弹出时应重试并留下明确日志（而非静默返回 0）。"""
+    from tools.brand_monthly_split import live_adapters as live
+    from steps import _browser_ux
+
+    logs = []
+    icon_clicks = []
+
+    class Icon:
+        def count(self):
+            return 1
+
+        def scroll_into_view_if_needed(self, timeout=0):
+            return None
+
+        def is_visible(self):
+            return True
+
+        def click(self, timeout=0):
+            icon_clicks.append(timeout)
+            raise RuntimeError("icon covered")
+
+    class Inp:
+        def locator(self, selector):
+            return SimpleNamespace(first=Icon())
+
+        def scroll_into_view_if_needed(self, timeout=0):
+            return None
+
+        def bounding_box(self):
+            return None
+
+    class DialogList:
+        def count(self):
+            return 0
+
+        @property
+        def first(self):
+            class Missing:
+                def wait_for(self, **kwargs):
+                    raise TimeoutError("dialog never appeared")
+            return Missing()
+
+    class FakePage:
+        def locator(self, selector):
+            return DialogList()
+
+        def wait_for_timeout(self, ms):
+            return None
+
+    monkeypatch.setattr(_browser_ux, "dismiss_sellersprite_promotions", lambda *a, **k: False)
+    monkeypatch.setattr(_browser_ux, "first_visible", lambda *a, **k: Inp())
+
+    dlg, inp = live._open_lookup_tag_dialog(FakePage(), "关键词", log=logs.append, attempts=2)
+    assert dlg is None and inp is None
+    assert len(icon_clicks) == 2
+    assert any("第1/2次" in line and "上传图标点击异常" in line for line in logs)
+    assert any("2次尝试后仍未打开弹窗" in line for line in logs)
+
+    # `_fill_lookup_tags` 也不得静默失败：必须写明多值录入弹窗未打开。
+    monkeypatch.setattr(live, "_open_lookup_tag_dialog", lambda *a, **k: (None, None))
+    fill_logs = []
+    assert live._fill_lookup_tags(FakePage(), "关键词", ["cat feeder"], "关键词", fill_logs.append) == 0
+    assert any("多值输入弹窗未打开" in line or "多值录入弹窗未打开" in line for line in fill_logs)

@@ -1439,39 +1439,100 @@ def load_local_expand_dir(expand_dir: Path) -> list[dict]:
 _LOOKUP_TAG_LIMIT = 20   # 平台弹窗原话: "最多输入20个关键词/品牌"
 
 
-def _open_lookup_tag_dialog(page, field_ph: str):
-    """点"关键词/品牌"输入框右端的上传图标, 打开平台的多值录入弹窗。返回 (dialog, input) 或 (None, None)。"""
-    from steps._browser_ux import first_visible
+def _open_lookup_tag_dialog(page, field_ph: str, *,
+                            log: Callable[[str], None] | None = None,
+                            attempts: int = 2):
+    """点"关键词/品牌"输入框右端的上传图标, 打开平台的多值录入弹窗。返回 (dialog, input) 或 (None, None)。
 
-    inp = first_visible(page, [f"input[placeholder*='{field_ph}']"])
-    if inp is None:
-        return None, None
-    opened = False
-    try:
-        icon = inp.locator(
-            "xpath=following-sibling::span//i[contains(@class,'icon-shangchuan')]"
-        ).first
-        if icon.count() > 0 and icon.is_visible():
-            icon.click(timeout=5000)
-            opened = True
-    except Exception:  # noqa: BLE001 - 图标结构变化时走坐标兜底
-        opened = False
-    if not opened:
+    2026-12-23: 服务器实测出现"关键词 0/4、品牌 20/20"—— 关键词入口首次点击时被推广浮层/页面渲染竞态挡住,
+    旧实现等待弹窗 8s 超时后**静默返回 None**，既不重试也不写日志，随后品牌填写成功才在最终校验里报错。
+    现在每次尝试先尝试关闭推广浮层，弹窗未出现时自动重试（含图标点击/坐标兜底），并把未打开原因写日志；
+    若上一次点击延迟弹出的弹窗仍在，则直接复用它，避免重复点击把弹窗关掉。
+    """
+    from steps._browser_ux import dismiss_sellersprite_promotions, first_visible
+
+    last = "未尝试"
+    for attempt in range(1, max(1, int(attempts)) + 1):
         try:
-            box = inp.bounding_box()
-            if box:
-                page.mouse.click(box["x"] + box["width"] - 10, box["y"] + box["height"] / 2)
-                opened = True
+            dismiss_sellersprite_promotions(page)
+        except Exception:  # noqa: BLE001 - 关浮层失败不影响主流程
+            pass
+        # 上一次点击可能延迟弹出弹窗：先复用匹配当前字段的已打开弹窗。
+        try:
+            opening = page.locator(".el-dialog:visible")
+            if opening.count() > 0:
+                cand = opening.first
+                cand_inp = cand.locator("input.el-input__inner").first
+                if cand_inp.count() > 0:
+                    ph = str(cand_inp.get_attribute("placeholder") or "")
+                    txt = str(cand.inner_text(timeout=1200) or "")
+                    if field_ph in ph or field_ph in txt:
+                        cand_inp.wait_for(state="visible", timeout=1500)
+                        return cand, cand_inp
         except Exception:  # noqa: BLE001
-            opened = False
-    if not opened:
-        return None, None
-    try:
-        dlg = page.locator(".el-dialog:visible").first
-        dlg.wait_for(state="visible", timeout=8000)
-        return dlg, dlg.locator("input.el-input__inner").first
-    except Exception:  # noqa: BLE001
-        return None, None
+            pass
+
+        inp = first_visible(page, [f"input[placeholder*='{field_ph}']"])
+        if inp is None:
+            last = "未找到可见输入框"
+            if log:
+                log(f"多值录入[{field_ph}] 第{attempt}/{attempts}次: {last}")
+            page.wait_for_timeout(400)
+            continue
+        try:
+            inp.scroll_into_view_if_needed(timeout=2000)
+        except Exception:  # noqa: BLE001
+            pass
+        opened = False
+        try:
+            icon = inp.locator(
+                "xpath=following-sibling::span//i[contains(@class,'icon-shangchuan')]"
+            ).first
+            if icon.count() > 0:
+                try:
+                    icon.scroll_into_view_if_needed(timeout=2000)
+                except Exception:  # noqa: BLE001
+                    pass
+                if icon.is_visible():
+                    icon.click(timeout=5000)
+                    opened = True
+        except Exception as exc:  # noqa: BLE001 - 图标结构变化时走坐标兜底
+            last = f"上传图标点击异常: {exc}"
+            if log:
+                log(f"多值录入[{field_ph}] 第{attempt}/{attempts}次 {last}，尝试坐标兜底")
+        if not opened:
+            try:
+                box = inp.bounding_box()
+                if box:
+                    page.mouse.click(box["x"] + box["width"] - 10, box["y"] + box["height"] / 2)
+                    opened = True
+            except Exception as exc:  # noqa: BLE001
+                last = f"坐标兜底点击异常: {exc}"
+        if not opened:
+            if log:
+                log(f"多值录入[{field_ph}] 第{attempt}/{attempts}次未点到上传入口: {last}")
+            page.wait_for_timeout(400)
+            continue
+        try:
+            dlg = page.locator(".el-dialog:visible").first
+            dlg.wait_for(state="visible", timeout=5000)
+            dlg_inp = dlg.locator("input.el-input__inner").first
+            if dlg_inp.count() == 0:
+                last = "弹窗内未找到输入框"
+                if log:
+                    log(f"多值录入[{field_ph}] 第{attempt}/{attempts}次: {last}")
+                page.wait_for_timeout(400)
+                continue
+            dlg_inp.wait_for(state="visible", timeout=1500)
+            return dlg, dlg_inp
+        except Exception as exc:  # noqa: BLE001 - 弹窗未出现可重试
+            last = f"弹窗未出现: {type(exc).__name__}"
+            if log:
+                log(f"多值录入[{field_ph}] 第{attempt}/{attempts}次 {last}: {exc}")
+            page.wait_for_timeout(400)
+    if log:
+        log(f"多值录入[{field_ph}] {attempts}次尝试后仍未打开弹窗: {last}")
+    return None, None
 
 
 def _fill_lookup_tags(page, field_ph: str, values: list[str], label: str,
@@ -1490,8 +1551,10 @@ def _fill_lookup_tags(page, field_ph: str, values: list[str], label: str,
         return 0
     if len(vals) > _LOOKUP_TAG_LIMIT:
         raise RuntimeError(f"{label} 共 {len(vals)} 个, 超过平台上限 {_LOOKUP_TAG_LIMIT}, 需先分批")
-    dlg, dlg_inp = _open_lookup_tag_dialog(page, field_ph)
+    dlg, dlg_inp = _open_lookup_tag_dialog(page, field_ph, log=log)
     if dlg is None or dlg_inp is None:
+        if log:
+            log(f"{label} 多值录入弹窗未打开，本次填写失败")
         return 0
     # 弹窗会把输入框里已有内容带进来 → 先「清除」, 否则会与上一批词语叠加
     try:
