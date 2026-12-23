@@ -932,6 +932,70 @@ class Step12CompetitorSubmit(BaseStep):
             return "export_btn"
         return None
 
+    def _ensure_list_view(self, ctx: StepContext, page, *, timeout_sec: float = 10.0) -> bool:
+        """若查竞品结果页处于「大图」卡片视图(无可见 table), 自动点击「列表」切回列表视图。"""
+        if not hasattr(page, "locator"):
+            return False
+        for sel in (".el-table__row, table tbody tr, .vxe-table--body-wrapper .vxe-body--row", "table"):
+            try:
+                loc = page.locator(sel)
+                cnt = min(int(loc.count() or 0), 6)
+                if any(loc.nth(i).is_visible() for i in range(cnt)):
+                    return False
+            except Exception:
+                continue
+        clicked = False
+        try:
+            loc = page.get_by_text("列表", exact=True)
+            cnt = min(int(loc.count() or 0), 10)
+            p1_el = None
+            p2_el = None
+            fallback_el = None
+            for i in range(cnt):
+                el = loc.nth(i)
+                try:
+                    if not el.is_visible():
+                        continue
+                    if fallback_el is None:
+                        fallback_el = el
+                    rank = el.evaluate(
+                        """node => {
+                            const p1 = node.parentElement;
+                            if (p1 && p1.tagName !== 'BODY' && p1.tagName !== 'HTML' && (p1.innerText || '').includes('大图')) return 1;
+                            const p2 = p1 && p1.parentElement;
+                            if (p2 && p2.tagName !== 'BODY' && p2.tagName !== 'HTML' && (p2.innerText || '').includes('大图') && (p2.innerText || '').length <= 80) return 2;
+                            return 0;
+                        }"""
+                    )
+                    if rank == 1 and p1_el is None:
+                        p1_el = el
+                        break
+                    if rank == 2 and p2_el is None:
+                        p2_el = el
+                except Exception:
+                    continue
+            target = p1_el or p2_el or fallback_el
+            if target is not None:
+                target.click(timeout=3000)
+                clicked = True
+        except Exception:
+            pass
+        if not clicked:
+            return False
+        self.log(ctx, "检测到查竞品结果页处于「大图」视图，已点击切换为「列表」视图")
+        deadline = time.monotonic() + max(2.0, float(timeout_sec))
+        while time.monotonic() < deadline:
+            for sel in (".el-table__row, table tbody tr, .vxe-table--body-wrapper .vxe-body--row", "table"):
+                try:
+                    loc = page.locator(sel)
+                    cnt = min(int(loc.count() or 0), 6)
+                    if any(loc.nth(i).is_visible() for i in range(cnt)):
+                        return True
+                except Exception:
+                    continue
+            time.sleep(0.3)
+        return True
+
     def _empty_result_visible(self, page) -> bool:
         """检测查竞品结果区是否出现明确的空结果提示。"""
         for sel in (".el-table__empty-text", ".el-table__empty-block", ".el-empty"):
@@ -1030,6 +1094,9 @@ class Step12CompetitorSubmit(BaseStep):
                 else:
                     empty_seen = 0
                     if ready:
+                        if ready == "export_btn":
+                            if self._ensure_list_view(ctx, page):
+                                return "table"
                         if ready != "table":
                             self.log(ctx, f"查竞品结果已就绪(命中={ready})")
                         return ready

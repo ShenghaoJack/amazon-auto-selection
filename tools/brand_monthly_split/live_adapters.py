@@ -1795,7 +1795,9 @@ def run_live_sellersprite_expand(
                         f"品牌 {br_n}/{len(binfo['brands'])}); 平台多值录入弹窗可能改版, 已保留失败页面供核对"
                     )
                 step12._click_by_text(ctx, page, "立即查询", required=True)
-                b.wait_selector(page, "table", timeout=60000)
+                step12._wait_query_results(
+                    ctx, b, page, first_asin=binfo["batch_id"], attempt=1, timeout_sec=60
+                )
                 step12._uncheck_show_all_variants(ctx, page)
                 time.sleep(step12._RENDER_WAIT)
                 try:
