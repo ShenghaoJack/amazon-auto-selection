@@ -725,9 +725,9 @@ window.Step18Panel = (() => {
     if (!log) return;
     const msgs = gridData?.chat?.messages || [];
     const sid = gridData?.chat?.session_id || "";
-    if (meta) meta.textContent = sid ? `会话 ${sid.slice(0, 18)}… · 上下对话结构 · 支持多轮及同时修改全部属性` : "上下对话结构 · 支持同时修改多个或全部属性；Excel 工作表与改动前后唯一值直接展示在对话流中";
+    if (meta) meta.textContent = sid ? `会话 ${sid.slice(0, 18)}… · 上下对话结构 · 可先要建议再确认执行，支持多轮修改` : "上下对话结构 · 可先让 CLI 给一轮建议，确认后再执行修改；Excel 工作表与改动前后唯一值展示在对话流中";
     if (!msgs.length) {
-      log.innerHTML = `<div class="s18-chat-empty">在下方输入框发送自然语言要求，或点击上方 Excel 表格的任意属性表头将标准化建议一键复制过来。例如：<br>• 把「材质」中的 304不锈钢/不锈钢统一为「不锈钢」，同时把「水箱容量」全部统一为 L 单位<br>• 逐行核查「整机结构形态」第1/2/3次分歧的商品，结合标题、五点描述和图片链接重新判定</div>`;
+      log.innerHTML = `<div class="s18-chat-empty">在下方输入框发送自然语言要求，或点击上方 Excel 表格的任意属性表头将标准化建议一键复制过来。例如：<br>• 先问「帮我看看哪些属性/取值需要标准化，先给一轮建议」→ 看完建议后回复「按上面执行」生成修改预览<br>• 直接说「把『材质』中的 304不锈钢/不锈钢统一为『不锈钢』，同时把『水箱容量』全部统一为 L 单位」，生成预览后点击确认应用<br>• 逐行核查「整机结构形态」第1/2/3次分歧的商品，结合标题、五点描述和图片链接重新判定</div>`;
       return;
     }
     log.innerHTML = msgs.map((m, idx) => {
@@ -738,6 +738,7 @@ window.Step18Panel = (() => {
       const diffs = isPending ? (chatPending.unique_value_diff || []) : (m.unique_value_diff || []);
       const cells = isPending ? (chatPending.cell_preview || []) : (m.cell_preview || []);
       const dels = isPending ? (chatPending.deleted_rows || []) : (m.deleted_rows || []);
+      const isAdvice = String(m.mode || "").toLowerCase() === "advise";
       const actionsHtml = isPending
         ? `<div class="s18-dsh-actions">
             <span class="s18-plan-badge fix">预览未应用（${chatPending.changed_cells || 0} 格${chatPending.changed_rows ? ` · 删行 ${chatPending.changed_rows}` : ""}）</span>
@@ -746,7 +747,9 @@ window.Step18Panel = (() => {
               <button type="button" class="btn-sm btn-ok" data-chat-apply="${esc(chatPending.id)}">确认应用到表格</button>
             </div>
           </div>`
-        : (m.changed_cells || m.changed_rows ? `<div class="s18-dsh-actions"><span class="s18-help" style="margin:0">涉及 ${(m.affected_attributes || []).length} 个属性 · ${m.changed_cells || 0} 格${m.changed_rows ? ` · 删行 ${m.changed_rows}` : ""}</span></div>` : "");
+        : (isAdvice
+            ? `<div class="s18-dsh-actions"><span class="s18-plan-badge advise">建议方案（未改表）</span></div>`
+            : (m.changed_cells || m.changed_rows ? `<div class="s18-dsh-actions"><span class="s18-help" style="margin:0">涉及 ${(m.affected_attributes || []).length} 个属性 · ${m.changed_cells || 0} 格${m.changed_rows ? ` · 删行 ${m.changed_rows}` : ""}</span></div>` : ""));
 
       return `<div class="s18-dsh-turn assistant">
         <div class="s18-dsh-avatar">DS</div>
@@ -838,7 +841,10 @@ window.Step18Panel = (() => {
           changed_cells: res.changed_cells || 0,
           changed_rows: res.changed_rows || 0,
         } : null;
-        if (statusEl) statusEl.textContent = chatPending ? `预览已生成（${chatPending.changed_cells} 格），请核对改动前后唯一值后确认应用。` : "已回复（无单元格变更）。";
+        const resultMode = String(res.mode || "").toLowerCase();
+        if (statusEl) statusEl.textContent = chatPending
+          ? `预览已生成（${chatPending.changed_cells} 格），请核对改动前后唯一值后确认应用。`
+          : (resultMode === "advise" ? "已给出建议（未修改表格）；如需执行请回复确认，例如「按上面执行」。" : "已回复（无单元格变更）。");
         renderChatLog();
         renderChatDiff();
         renderExcelGrid();

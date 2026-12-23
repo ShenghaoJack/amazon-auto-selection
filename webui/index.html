@@ -1213,8 +1213,8 @@
 .workbench-actions{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
 #workbenchClose[hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="/step18-panel.css?v=20261221-dsh-chat3">
-<script src="/step18-panel.js?v=20261221-dsh-chat3"></script>
+<link rel="stylesheet" href="/step18-panel.css?v=20261223-s18-advice">
+<script src="/step18-panel.js?v=20261223-s18-advice"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -1843,7 +1843,7 @@
         <div class="s18-dsh-topbar">
           <div>
             <h3 style="margin:0 0 3px;padding:0;background:none">步骤18 对话式标准化（DeepSeek Harness CLI）</h3>
-            <div id="s18ChatSessionMeta" class="s18-help" style="margin:0">上下对话结构 · 支持同时修改多个或全部属性；Excel 工作表与改动前后唯一值直接展示在对话流中</div>
+<div id="s18ChatSessionMeta" class="s18-help" style="margin:0">上下对话结构 · 可先让 CLI 给一轮建议，确认后再执行修改；支持同时修改多个或全部属性</div>
           </div>
           <div class="s18-row">
             <span id="s18DshBadge" class="s18-plan-badge">DeepSeek CLI 检测中…</span>
@@ -1907,7 +1907,7 @@
         <!-- 下方：DeepSeek 风格底部圆角输入框 -->
         <div class="s18-dsh-composer-wrap">
           <div class="s18-dsh-composer">
-            <textarea id="s18ChatInput" placeholder="给 DeepSeek Harness CLI 发消息：可同时修改多个或全部属性，或要求结合标题+五点+图片链接逐行核查分歧（Ctrl+Enter 发送）…"></textarea>
+<textarea id="s18ChatInput" placeholder="给 DeepSeek Harness CLI 发消息：先问「帮我看看哪些属性/取值需要标准化，先给一轮建议」；确认后回复「按上面执行」生成修改预览，再点确认应用（Ctrl+Enter 发送）…"></textarea>
             <div class="s18-dsh-composer-bar">
               <span id="s18ChatStatus" class="s18-help" style="margin:0"></span>
               <div class="s18-row">

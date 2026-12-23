@@ -1127,11 +1127,17 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
                 job.update(status="cancelled", message="会话已重置，本次结果已丢弃", result=None)
             else:
                 has_changes = bool(result.get("proposal"))
+                result_mode = str(result.get("mode") or "").strip().lower()
                 job.update(
                     status="done",
                     message=(
                         f"DeepSeek CLI 预览完成（涉及 {len(result.get('unique_value_diff') or [])} 个属性、{result.get('changed_cells', 0)} 格），确认应用后才改变数据"
-                        if has_changes else "DeepSeek CLI 已回复（无单元格修改）"
+                        if has_changes
+                        else (
+                            "DeepSeek CLI 已给出建议（未修改表格）；如需执行请回复确认"
+                            if result_mode == "advise"
+                            else "DeepSeek CLI 已回复（无单元格修改）"
+                        )
                     ),
                     result=result,
                 )

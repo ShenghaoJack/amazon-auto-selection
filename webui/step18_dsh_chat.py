@@ -1038,9 +1038,16 @@ def _build_dsh_prompt(
         "4. 你可以同时修改任意多个或全部属性；只输出需要变更的属性和映射，未变化的不要列出。\n"
         "5. `value_maps` 的 key 必须是下方 `attributes[].name` 中的精确属性名，内层 key 必须是该属性当前存在的精确取值（空值用空字符串 \"\" 表示）。\n"
         "6. **逐行核查 / 解决分歧 / 重新判定规则（非常重要）**：当用户要求逐行核查、解决步骤17第1/2/3次分歧、补全未明确或重新判定具体商品时，**必须**输出 `rejudge_requests` 交由后端多模态视觉通道把「标题 + 五点描述 + 拆分后的全部图片链接 + 步骤17三次标注值」一起看后重新判定，不要仅凭文本猜测。\n"
-        "7. 如果用户只是提问或要求不够明确，可返回空的 `value_maps`/`cell_edits`/`rejudge_requests`/`delete_rows`，并在 `reply` 中说明。\n"
+        "7. **两阶段原则（先建议，确认后再改表）**：\n"
+        "   - 当用户是在提问、诊断、查看哪些属性/取值需要标准化、征求意见、要求先给建议（例如「看看有什么问题」「先给一轮建议」「怎么统一比较好」），"
+        "或要求不够明确时，`mode` 必须为 `\"advise\"`：在 `reply` 中给出清晰诊断和具体建议（涉及属性、旧值→建议新值、规则/边界），"
+        "并提示用户确认后执行；此时 **禁止输出** `value_maps` / `cell_edits` / `rejudge_requests` / `delete_rows`（保持空对象/空数组或省略）。\n"
+        "   - 仅当用户明确下达执行/修改指令（例如「按上面执行」「按建议执行」「直接改表」「确认执行」「把 A 统一为 B」），"
+        "或明确要求逐行核查/解决分歧并修改时，`mode` 才为 `\"apply\"`，并把修改写入对应字段。\n"
+        "   - 如果用户要求逐行核查/解决步骤17第1/2/3次分歧，属于明确执行请求：`mode=\"apply\"` 并输出 `rejudge_requests`。\n"
         "8. 最终回复必须且只能输出一个合法 JSON 对象（不要包含多余解释文字），格式如下：\n"
         '{\n'
+        '  "mode": "advise | apply",\n'
         '  "reply": "给用户的简洁中文说明（概括改了哪些属性及规则）",\n'
         '  "value_maps": {\n'
         '    "属性名": {"旧取值": "标准新取值"}\n'
@@ -1588,6 +1595,7 @@ def run_dsh_chat_turn(
         progress("正在解析 DeepSeek Harness CLI 返回并计算改动前后唯一值…")
 
     parsed = extract_json_object(raw_text)
+    mode = "advise"
     if parsed is None:
         compiled = {
             "reply": raw_text or "DeepSeek Harness CLI 未返回可解析的 JSON，请重试或补充要求。",
@@ -1600,25 +1608,51 @@ def run_dsh_chat_turn(
             "changed_rows": 0,
         }
     else:
-        extra_warnings: list[dict[str, str]] = []
-        rejudge_reqs = parsed.get("rejudge_requests")
-        if isinstance(rejudge_reqs, list) and rejudge_reqs:
-            rejudge_edits, extra_warnings = _execute_multimodal_rejudge(
-                current,
-                rejudge_reqs,
-                evidence_bundle=evidence_bundle,
-                config_values=config_values,
-                progress=progress,
-                vision_client=vision_client,
-            )
-            if int(load_dsh_chat_state(workspace).get("generation") or 0) != start_generation:
-                return _reset_response()
-            if rejudge_edits:
-                existing_edits = list(parsed.get("cell_edits") or []) if isinstance(parsed.get("cell_edits"), list) else []
-                parsed = {**parsed, "cell_edits": [*existing_edits, *rejudge_edits]}
-        compiled = compile_dsh_proposal(workspace, current, msg, parsed, job_id=job_id)
-        if extra_warnings:
-            compiled["warnings"] = [*(compiled.get("warnings") or []), *extra_warnings]
+        raw_mode = str(parsed.get("mode") or "").strip().lower()
+        has_changes_payload = any(
+            parsed.get(k) for k in ("value_maps", "cell_edits", "rejudge_requests", "delete_rows")
+        )
+        if raw_mode in ("advise", "apply"):
+            mode = raw_mode
+        elif raw_mode:
+            # 未知 mode 按安全方向处理：只给建议、不生成修改预览。
+            mode = "advise"
+        else:
+            # 向后兼容旧版模型/脚本返回：未带 mode 但带有修改字段时视为 apply。
+            mode = "apply" if has_changes_payload else "advise"
+
+        if mode == "advise":
+            # 两阶段第一轮：只输出建议，强制忽略模型误带的修改字段，不生成 proposal。
+            compiled = {
+                "reply": str(parsed.get("reply") or raw_text or "当前先给出建议，未修改表格；如需执行请回复确认。").strip(),
+                "proposal": None,
+                "unique_value_diff": [],
+                "cell_preview": [],
+                "deleted_rows": [],
+                "warnings": [],
+                "changed_cells": 0,
+                "changed_rows": 0,
+            }
+        else:
+            extra_warnings: list[dict[str, str]] = []
+            rejudge_reqs = parsed.get("rejudge_requests")
+            if isinstance(rejudge_reqs, list) and rejudge_reqs:
+                rejudge_edits, extra_warnings = _execute_multimodal_rejudge(
+                    current,
+                    rejudge_reqs,
+                    evidence_bundle=evidence_bundle,
+                    config_values=config_values,
+                    progress=progress,
+                    vision_client=vision_client,
+                )
+                if int(load_dsh_chat_state(workspace).get("generation") or 0) != start_generation:
+                    return _reset_response()
+                if rejudge_edits:
+                    existing_edits = list(parsed.get("cell_edits") or []) if isinstance(parsed.get("cell_edits"), list) else []
+                    parsed = {**parsed, "cell_edits": [*existing_edits, *rejudge_edits]}
+            compiled = compile_dsh_proposal(workspace, current, msg, parsed, job_id=job_id)
+            if extra_warnings:
+                compiled["warnings"] = [*(compiled.get("warnings") or []), *extra_warnings]
 
     now = stamp()
     new_pid = (compiled["proposal"] or {}).get("id") or ""
@@ -1631,6 +1665,7 @@ def run_dsh_chat_turn(
         messages.append({"role": "user", "text": msg, "ts": now})
         messages.append({
             "role": "assistant",
+            "mode": mode,
             "text": compiled["reply"],
             "ts": now,
             "proposal_id": new_pid,
@@ -1652,6 +1687,7 @@ def run_dsh_chat_turn(
 
     result = dict(compiled)
     result["session_id"] = new_session_id
+    result["mode"] = mode
     result["usage"] = cli_res.get("usage") or {}
     result["messages"] = messages[-_MAX_CHAT_HISTORY:]
     if compiled["proposal"]:

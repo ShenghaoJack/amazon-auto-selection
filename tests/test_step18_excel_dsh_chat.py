@@ -17,6 +17,7 @@ from webui.step18_dsh_chat import (
     build_grid_payload,
     extract_json_object,
     infer_market,
+    load_dsh_chat_state,
     parse_dsh_ndjson,
     reset_dsh_chat,
     run_dsh_chat_turn,
@@ -600,3 +601,80 @@ def test_step18_dynamic_text_limits_and_highlights_in_prompts():
     assert "亮点：核心亮点-半导体制冷" in prompt
     assert "湿粮最长保鲜48小时" in prompt
     assert "厚度:12mm" in prompt
+
+
+def test_dsh_chat_advice_then_confirm_apply_and_prompt_contract(tmp_path: Path):
+    """步骤18两阶段：先 advise 只给建议不改表；回复「按上面执行」才 apply 生成预览。"""
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+    base_version = state["version"]
+    prompts: list[str] = []
+    sessions: list[str | None] = []
+
+    def fake_runner(prompt, *, session_id=None, cwd=None, config_values=None):
+        prompts.append(prompt)
+        sessions.append(session_id)
+        if len(prompts) == 1:
+            # 即使模型在 advise 轮误带 value_maps，后端也必须拦截且不生成 proposal
+            return {
+                "session_id": "session-advice-001",
+                "usage": {"totalTokens": 100},
+                "text": json.dumps(
+                    {
+                        "mode": "advise",
+                        "reply": "建议：材质统一为不锈钢/塑料；水箱容量统一为 L；是否带过滤空值填未明确。确认后回复「按上面执行」。",
+                        "value_maps": {"材质": {"304不锈钢": "不锈钢"}},
+                    },
+                    ensure_ascii=False,
+                ),
+            }
+        return {
+            "session_id": "session-advice-001",
+            "usage": {"totalTokens": 120},
+            "text": json.dumps(
+                {
+                    "mode": "apply",
+                    "reply": "已按建议执行：材质统一为不锈钢/塑料。",
+                    "value_maps": {"材质": {"304不锈钢": "不锈钢", "ABS塑料": "塑料"}},
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    advice = run_dsh_chat_turn(
+        ws,
+        "先帮我看看哪些属性/取值需要标准化，给一轮建议，不要改表",
+        expected_version=base_version,
+        runner=fake_runner,
+    )
+    assert advice["mode"] == "advise"
+    assert advice["proposal"] is None
+    assert advice["changed_cells"] == 0
+    assert advice["changed_rows"] == 0
+    assert advice["reply"].startswith("建议：")
+    assert advice["session_id"] == "session-advice-001"
+    assert advice["messages"][-1]["mode"] == "advise"
+    assert "mode" in prompts[0] and "advise" in prompts[0] and "apply" in prompts[0]
+    assert sessions[0] is None
+    assert ws.open()["version"] == base_version
+    assert load_dsh_chat_state(ws)["pending_proposal_id"] == ""
+    assert len(load_dsh_chat_state(ws)["messages"]) == 2
+
+    apply_res = run_dsh_chat_turn(
+        ws,
+        "按上面执行",
+        expected_version=base_version,
+        runner=fake_runner,
+    )
+    assert apply_res["mode"] == "apply"
+    assert apply_res["proposal"] is not None
+    assert apply_res["changed_cells"] == 2
+    assert apply_res["session_id"] == "session-advice-001"
+    assert sessions[1] == "session-advice-001"
+    assert apply_res["messages"][-1]["mode"] == "apply"
+    assert len(apply_res["messages"]) == 4
+    # apply 轮也只生成预览，真正落盘必须经过 Workspace.apply
+    assert ws.open()["version"] == base_version
+    applied = ws.apply(apply_res["proposal"]["id"], base_version)
+    assert applied["version"] != base_version
+    assert get_grid_payload(ws)["rows"][0]["values"]["材质"] == "不锈钢"
