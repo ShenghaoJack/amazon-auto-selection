@@ -1076,12 +1076,17 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     if (!msg) { notice("请先在下方对话框输入标准化要求，或点击属性表头复制建议。", true); return; }
     if (options.isRunning()) { notice("当前有流水线运行，请结束后再操作步骤18。", true); return; }
     const adopted = collectS18AdoptedSuggestions();
-    const wantsAdopt = /采纳|采用.*意见|按所选|按勾选|按采纳/.test(msg);
+    // 2026-12-25: 用户勾选建议后说「按建议表选中的意见进行处理」时，旧正则
+    // (只认 采纳/按所选/按勾选/按采纳) 既不算 wantsAdopt 也不算 wantsModify，
+    // 导致勾选被静默忽略、只发出 13 字原文，CLI 只能按上一轮上下文作答。
+    // 「建议表/选中/处理」也是明确的采纳并执行语义；"先给建议"按钮是 fromButton，
+    // 即使曾勾选过也必须只要建议、不能把旧勾选误当成本轮采纳。
+    const wantsAdopt = /采纳|采用.*意见|按所选|按勾选|按采纳|建议表|选中|勾选/.test(msg);
     if (wantsAdopt && !adopted.length) {
       notice("请先勾选要采纳的属性建议（可先编辑建议文本和取值）。", true);
       return;
     }
-    const wantsModify = /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改/.test(msg);
+    const wantsModify = !fromButton && /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改|处理|建议表|选中/.test(msg);
     const sendMsg = (adopted.length && wantsModify) ? buildS18AdoptMessage(msg, adopted) : msg;
     const adoptMarks = (adopted.length && wantsModify) ? collectS18AdoptMarks() : [];
     chatSending = true;

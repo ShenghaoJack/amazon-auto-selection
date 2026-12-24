@@ -6509,12 +6509,14 @@ async function sendS16DshChat(forcedText) {
   let text = (fromButton ? forcedText : (inp ? inp.value : "")).trim();
   if (!text) { toast("请先输入给 DeepSeek CLI 的要求", "err"); return; }
   const adopted = collectS16AdoptedOperations();
-  const wantsAdopt = /采纳|采用.*意见|按所选|按勾选|按采纳/.test(text);
+  // 2026-12-25: 与步骤18一致——「按建议表选中的意见进行处理」等自然措辞也要
+  // 触发已勾选建议。仅来自「先给建议」按钮的 forcedText 不算执行意图。
+  const wantsAdopt = /采纳|采用.*意见|按所选|按勾选|按采纳|建议表|选中|勾选/.test(text);
   if (wantsAdopt && !adopted.length) {
     toast("请先勾选要采纳的建议（可先在建议卡片中编辑目标属性名/维度/hint）", "err");
     return;
   }
-  const wantsModify = /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改/.test(text);
+  const wantsModify = !fromButton && /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改|处理|建议表|选中/.test(text);
   const adoptMarks = [];
   if (adopted.length && wantsModify) {
     text = buildS16AdoptMessage(text, adopted);
