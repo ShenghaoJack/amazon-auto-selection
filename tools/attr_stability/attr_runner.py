@@ -133,14 +133,21 @@ def _normalize_got_row(row):
                 break
     attrs = out.get("attributes")
     if isinstance(attrs, Mapping):
+        # 2026-12-24 实测 Ice Makers step17: 补漏/定向修复时模型偶尔返回中文键的
+        # 逐属性对象 {"值": "...", "来源": "...", "依据": "..."} (不是平铺的
+        # 属性/_来源/_依据)。与英文 value/source/basis 等价，必须一并压平；
+        # 否则这些属性会被当成"漏依据键"反复拒收，定向补漏也写不进去。
+        def _is_value_obj(val):
+            return isinstance(val, Mapping) and ("value" in val or "值" in val)
+
         flat = {str(name): val for name, val in attrs.items()
-                if not isinstance(val, Mapping) or "value" not in val}
+                if not _is_value_obj(val)}
         for name, val in attrs.items():
             name = str(name)
-            if isinstance(val, Mapping) and "value" in val:
-                flat[name] = val["value"]
-                if "source" in val:
-                    flat.setdefault(name + "_来源", val["source"])
+            if _is_value_obj(val):
+                flat[name] = val["value"] if "value" in val else val.get("值")
+                if "source" in val or "来源" in val:
+                    flat.setdefault(name + "_来源", val.get("source", val.get("来源", "")))
                 if "basis" in val or "依据" in val:
                     flat.setdefault(name + "_依据", val.get("basis") or val.get("依据") or "")
         out["attributes"] = flat
@@ -1420,6 +1427,11 @@ def run_round(
         #   放在这里而不是闸门之后 —— 闸门是按"合法键"判的, 归一必须在它之前。
         #   `valid_names` 用于第 10 条模糊匹配（`配件_依据` → `配件数量_依据`）。
         try:
+            # 从 raw/checkpoint 直接读回的完整产出也会进入这里；重跑时同样要把
+            # 模型偶发返回的逐属性 value/值 对象压平（正常产出里已提前压过）。
+            for _rid, _row in list(rows.items()):
+                if isinstance(_row, Mapping):
+                    rows[_rid] = _normalize_got_row(_row)
             _known = {str(n) for n in (getattr(rules, "attrs", None) or {})}
             _nf = _normalize_attr_keys(rows, log=log, valid_names=_known)
             if _nf:

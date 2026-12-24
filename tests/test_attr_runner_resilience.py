@@ -159,6 +159,26 @@ def test_model_row_normalization_keeps_attributes_wrapper_and_evidence():
     assert nested["attributes"]["供电方式"]["value"] == "电池供电"
 
 
+def test_model_row_normalization_flattens_chinese_value_objects():
+    """模型偶发返回 {"值","来源","依据"} 对象时，同样要压平成步骤17的平铺键。"""
+    from tools.attr_stability.attr_runner import _normalize_got_row
+
+    nested = {
+        "xl_row": 401,
+        "attributes": {
+            "功率": {"值": "未明确", "来源": "", "依据": "证据不足"},
+            "安装方式": {"值": "台式", "来源": "标题", "依据": "Portable Ice Machine"},
+        },
+    }
+    actual = _normalize_got_row(nested)
+    assert actual["attributes"] == {
+        "功率": "未明确", "功率_来源": "", "功率_依据": "证据不足",
+        "安装方式": "台式", "安装方式_来源": "标题", "安装方式_依据": "Portable Ice Machine",
+    }
+    # 原对象不应被就地修改
+    assert nested["attributes"]["功率"]["值"] == "未明确"
+
+
 def test_run_round_isolates_producer_failure():
     """一份运行的产出抛异常(模拟 LLM 超时) → 只废这一份, 标 REJECT, 其余照常。"""
     class _FailProducer:
