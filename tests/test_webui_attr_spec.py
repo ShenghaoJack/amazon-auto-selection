@@ -414,6 +414,54 @@ def test_save_split_target_allowed_after_old_alias_owner_removed(server, ws_tmp)
     assert {a["name"] for a in disk["attributes"]} == {"饮水高度可调性", "高度调节档数", "饮水台高度"}
 
 
+def test_save_split_target_allowed_when_alias_owner_edited_in_same_save(server, ws_tmp):
+    """回归：旧属性保留但同名改写了口径/说明时，可拆出新属性并移除过时 alias。"""
+    _mk(ws_tmp)
+    old_hint = (
+        "形态：单选；按是否支持抬高或档位调节判定；取值：固定高度 / 多档可调 / 加高支架 / 不可调 / "
+        "3档可调 / 4档可调 / 4档高度可调 / 3档可调高度；未明确/空白填未明确"
+    )
+    new_hint = (
+        "形态：单选（闭集：固定高度/多档可调/加高支架；缺失填未明确）。"
+        "边界：档位数归「高度调节档数」；离地高度数值归「饮水台高度」"
+    )
+    platform = {"name": "饮水台高度",
+                "hint": "形态：数值；单一单位：in；记录饮水面离地高度，未标注填未明确",
+                "dim": "结构与规格"}
+    _write_spec(ws_tmp, [
+        {"name": "饮水高度带调性", "hint": old_hint, "dim": "结构与规格", "source": "llm",
+         "modified": False, "runs": 3, "aliases": ["饮水高度可调性", "高度带调性"]},
+        platform,
+    ])
+    h = _handler(server)
+    rev = h._api_attr_spec(_file_q())["revision"]
+
+    # 旧属性仍在提交里，但 hint 已被改写（口径收窄）→ 放行新属性「饮水高度可调性」
+    # 并移除旧属性里过时的同名 alias，后续再次保存不能继续被旧别名拦截。
+    attrs = [
+        {"name": "饮水高度带调性", "hint": new_hint, "dim": "结构与规格"},
+        {"name": "饮水高度可调性", "hint": new_hint, "dim": "结构与规格", "is_new": True},
+        platform,
+    ]
+    saved = h._api_attr_spec_save({
+        "config_file": f"data/{CAT}/config.yaml", "expected_revision": rev,
+        "attributes": attrs,
+    })
+    assert saved["ok"] is True and saved["count"] == 3
+    disk = json.loads(_spec_path(ws_tmp).read_text(encoding="utf-8"))
+    by_name = {a["name"]: a for a in disk["attributes"]}
+    assert set(by_name) == {"饮水高度带调性", "饮水高度可调性", "饮水台高度"}
+    assert by_name["饮水高度带调性"]["aliases"] == ["高度带调性"]
+    assert "饮水高度可调性" in by_name
+
+    # 用新 revision 原样再保存一次，仍应成功。
+    again = h._api_attr_spec_save({
+        "config_file": f"data/{CAT}/config.yaml", "expected_revision": saved["revision"],
+        "attributes": attrs,
+    })
+    assert again["ok"] is True and again["count"] == 3
+
+
 def test_save_preserves_is_new_for_manually_added_attribute(server, ws_tmp):
     """回归：手动新增或高价候选一键加入的属性保存后仍保留 is_new=True。"""
     _mk(ws_tmp)

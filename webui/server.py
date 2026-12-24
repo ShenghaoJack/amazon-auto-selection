@@ -5515,20 +5515,26 @@ class Handler(BaseHTTPRequestHandler):
         # 移除，然后新建目标名；目标名可能正好是旧属性的 aliases。原逻辑仍按上一版
         # spec 的别名拦截，导致 51 条已应用的建议保存失败（例如旧「饮水高度带调性」
         # 被拆成「饮水高度可调性」+「高度调节档数」后，新名被旧别名挡住）。
-        # 仅当旧属性在本次提交里已经不存在（被删/改名/split）时才放行；
-        # 旧属性仍保留时，继续拦截真正的重复建列。
+        # 仅当旧属性在本次提交里已经不存在（被删/改名/split），或旧属性的
+        # 定义在同一次保存里被明确改写（如从「联网监控方式」拆出「控制方式」，
+        # 同时把前者的 hint 收窄为只管联网制式）时才放行；旧属性原样保留时
+        # 继续拦截真正的重复建列。放行后会把该同名 alias 从旧属性中移除，
+        # 否则下一次保存仍会命中同一个别名拦截。
         incoming_attr_names: set[str] = set()
+        incoming_hint_by_name: dict[str, str] = {}
         for _it in raw:
             if not isinstance(_it, dict):
                 continue
             _nm = str(_it.get("name") or "").strip()
             if _nm:
                 incoming_attr_names.add(_nm)
+                incoming_hint_by_name[_nm] = str(_it.get("hint") or "").strip()
             for _ch in _it.get("group_members") or []:
                 if isinstance(_ch, dict):
                     _cn = str(_ch.get("name") or "").strip()
                     if _cn:
                         incoming_attr_names.add(_cn)
+                        incoming_hint_by_name[_cn] = str(_ch.get("hint") or "").strip()
         for child in iter_attribute_refs(prev_attrs):
             prev_by_name.setdefault(child["name"], child)
         prev_top_names = [a["name"] for a in prev_attrs]
@@ -5540,6 +5546,7 @@ class Handler(BaseHTTPRequestHandler):
 
         attrs: list[dict] = []
         seen: set[str] = set()
+        _released_aliases: dict[str, set[str]] = {}
         for it in raw:
             if not isinstance(it, dict):
                 continue
@@ -5592,9 +5599,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 # 新增属性若与现有属性的同义别名冲突，直接阻止重复建列
                 for _pn, _pa in prev_by_name.items():
-                    if (_pn != name and _pn in incoming_attr_names
-                            and name in {str(al).strip() for al in (_pa.get("aliases") or []) if str(al).strip()}):
-                        raise ValueError(f"属性「{name}」已是现有属性「{_pn}」的同义别名，请勿重复建列")
+                    if _pn == name or name not in {str(al).strip() for al in (_pa.get("aliases") or []) if str(al).strip()}:
+                        continue
+                    if _pn in incoming_attr_names:
+                        _old_hint = str(_pa.get("hint") or "").strip()
+                        _new_hint = incoming_hint_by_name.get(_pn)
+                        if _new_hint is None or _new_hint == _old_hint:
+                            raise ValueError(f"属性「{name}」已是现有属性「{_pn}」的同义别名，请勿重复建列")
+                        # 旧属性在同一次保存里被改名/收窄口径 → 新列接管该名称，
+                        # 旧属性的同名 alias 已过时，稍后从提交的属性集中移除。
+                        _released_aliases.setdefault(_pn, set()).add(name)
                 entry = {"name": name, "hint": hint, "source": "manual", "runs": 1, "modified": True}
                 if it.get("is_new") is True:
                     entry["is_new"] = True
@@ -5617,6 +5631,19 @@ class Handler(BaseHTTPRequestHandler):
                 if rs:
                     entry["hint_short"] = rs
             attrs.append(entry)
+        if _released_aliases:
+            def _drop_released_aliases(_entry: dict) -> None:
+                _drop = _released_aliases.get(str(_entry.get("name") or ""))
+                if _drop:
+                    _entry["aliases"] = [
+                        al for al in (_entry.get("aliases") or [])
+                        if str(al).strip() not in _drop
+                    ]
+                for _ch in _entry.get("group_members") or []:
+                    if isinstance(_ch, dict):
+                        _drop_released_aliases(_ch)
+            for _entry in attrs:
+                _drop_released_aliases(_entry)
         spec = dict(previous_spec or {})
         spec.update({"cat": cat, "status": ATTR_SPEC_PENDING, "attributes": step16_attributes(attrs)})
         committed = self._commit_attr_spec(
