@@ -752,6 +752,15 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     });
   }
 
+  function autoGrowS18SugTextareas() {
+    qa(".s18-sug-text").forEach(el => {
+      if (!el) return;
+      el.style.height = "auto";
+      const h = Math.min(360, Math.max(140, Number(el.scrollHeight || 0) + 2));
+      el.style.height = h + "px";
+    });
+  }
+
   function renderS18Suggestions(suggestions, ti) {
     if (!Array.isArray(suggestions) || !suggestions.length) return "";
     const rows = suggestions.map((s, si) => {
@@ -798,7 +807,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       return `<tr class="${adopted ? "is-adopted" : ""}" data-s18-sug-row="${key}">
         <td><label class="s18-sug-check"><input type="checkbox" data-s18-sug-adopt="${key}" ${adopted ? "checked" : ""}>采纳</label></td>
         <td><div class="s18-sug-attr">${esc(s.attribute)}</div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行</div></td>
-        <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="3" placeholder="该属性的诊断/规则/边界/人工确认点">${esc(ed.text)}</textarea></td>
+        <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="6" placeholder="该属性的诊断/规则/边界/人工确认点">${esc(ed.text)}</textarea></td>
         <td>
           ${mapRows}
           <button type="button" class="s18-sug-add" data-s18-sug-add-map="${key}">＋ 添加取值映射</button>
@@ -814,7 +823,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         <span class="s18-sug-count">${__s18SugAdopted.size ? `已勾选 ${__s18SugAdopted.size} 条建议` : "勾选/编辑后发送「采纳这些意见」"}</span>
       </div>
       <table class="s18-sug-table">
-        <thead><tr><th style="width:68px">采纳</th><th style="width:150px">属性</th><th>建议文本 / 边界</th><th style="width:46%">建议取值（旧值 → 新值）</th></tr></thead>
+        <thead><tr><th style="width:68px">采纳</th><th style="width:150px">属性</th><th>建议文本 / 边界</th><th style="width:42%">建议取值（旧值 → 新值）</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;
@@ -924,6 +933,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       btn.onclick = () => applyChatProposal();
     });
     if (stream && msgs.length) stream.scrollTop = stream.scrollHeight;
+    autoGrowS18SugTextareas();
     refreshS18SugCount();
     controls();
   }
@@ -1091,6 +1101,8 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         if (el.matches("[data-s18-sug-text]")) {
           const ed = __s18SugEdits.get(el.getAttribute("data-s18-sug-text"));
           if (ed) ed.text = el.value;
+          el.style.height = "auto";
+          el.style.height = Math.min(360, Math.max(140, Number(el.scrollHeight || 0) + 2)) + "px";
           return;
         }
         if (el.matches("[data-s18-sug-map]")) {
