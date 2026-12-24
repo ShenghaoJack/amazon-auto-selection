@@ -5,12 +5,14 @@ window.Step18Panel = (() => {
   let selectedChanges = null, pagedPreview = null;
   let gridData = null, gridPage = 0, gridSearch = "", gridOnlyChanged = false, activeSugAttr = "";
 let chatPending = null, activeChatJobId = "", chatSending = false, chatPollTimer = null;
+const __s18SugAdopted = new Set();
+const __s18SugEdits = new Map();
 const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一轮全面诊断并给出建议（mode 必须为 advise，不要改表、不要生成修改预览）：\n"
   + "1）逐属性检查当前唯一值：单位/写法格式不统一、同义或粒度混杂可归并、重复/异常取值、空值及「未明确」缺口，以及可能错判的取值；\n"
   + "2）对每个有问题的属性给出具体标准化建议：列出「旧值 → 建议新值」映射、归并/保留边界、需要人工确认的取舍及理由；\n"
   + "3）检查步骤17三次标注存在分歧、有视觉补充或原文证据不足的商品，指出建议逐行核查的属性与范围（确认后将结合标题、五点描述和全部图片链接多模态重判）；\n"
   + "4）按影响面和风险排序，给出建议执行顺序与注意事项；\n"
-  + "5）只输出诊断建议，不要输出 value_maps / cell_edits / rejudge_requests / delete_rows（保持为空）；最后提示我确认后回复「按上面执行」。回复使用严格 JSON。";
+  + "5）按「一个属性一条建议」把结构化建议写入 suggestions 数组（attribute=属性名、text=建议文本/边界、value_maps=旧值→建议新值、可带 cell_edits/rejudge_requests）；顶层 value_maps/cell_edits/rejudge_requests/delete_rows 保持为空；最后提示我确认后回复「按上面执行」。回复使用严格 JSON。";
   const GRID_PAGE_SIZE = 100;
   const exportingFiles = new Set();
   let loadPromise = null, loadFile = "";
@@ -388,7 +390,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     const epoch=++generation, selectedFile=options.getFile(), switching=file!==selectedFile;
     q("#s18ResumeClassification").hidden=true;active=true;file=selectedFile;invalidate();
     clearTimeout(exportTimer);
-    if(switching){data=null;gridData=null;gridPage=0;gridSearch="";gridOnlyChanged=false;activeSugAttr="";chatPending=null;activeChatJobId="";clearTimeout(chatPollTimer);const gs=q("#s18GridSearch");if(gs)gs.value="";const go=q("#s18GridOnlyChanged");if(go)go.checked=false;}
+    if(switching){data=null;gridData=null;gridPage=0;gridSearch="";gridOnlyChanged=false;activeSugAttr="";chatPending=null;activeChatJobId="";clearTimeout(chatPollTimer);resetS18SugState();const gs=q("#s18GridSearch");if(gs)gs.value="";const go=q("#s18GridOnlyChanged");if(go)go.checked=false;}
     controls();
     try {
       const exporting=await pollExport(selectedFile);
@@ -739,6 +741,131 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
   }
 
+  function resetS18SugState() {
+    __s18SugAdopted.clear();
+    __s18SugEdits.clear();
+  }
+
+  function refreshS18SugCount() {
+    qa("#s18ChatLog .s18-sug-count").forEach(el => {
+      el.textContent = __s18SugAdopted.size ? `已勾选 ${__s18SugAdopted.size} 条建议` : "勾选/编辑后发送「采纳这些意见」";
+    });
+  }
+
+  function renderS18Suggestions(suggestions, ti) {
+    if (!Array.isArray(suggestions) || !suggestions.length) return "";
+    const rows = suggestions.map((s, si) => {
+      const key = `${ti}:${si}`;
+      if (!__s18SugEdits.has(key)) {
+        const rawMaps = (s.value_maps && typeof s.value_maps === "object") ? s.value_maps : {};
+        __s18SugEdits.set(key, {
+          text: String(s.text || ""),
+          maps: Object.entries(rawMaps).map(([from, to]) => ({ from: String(from ?? ""), to: String(to ?? "") })),
+          cell_edits: (Array.isArray(s.cell_edits) ? s.cell_edits : []).map(ce => ({
+            asin: String(ce.asin || ""),
+            row_id: String(ce.row_id || ""),
+            attribute: String(ce.attribute || s.attribute || ""),
+            value: String(ce.value ?? ""),
+            reason: String(ce.reason || ""),
+          })),
+          rejudge_requests: Array.isArray(s.rejudge_requests) ? s.rejudge_requests.map(r => ({ ...r })) : [],
+        });
+      }
+      const ed = __s18SugEdits.get(key);
+      const adopted = __s18SugAdopted.has(key);
+      const mapRows = ed.maps.length
+        ? ed.maps.map((p, mi) => `<div class="s18-sug-map-row">
+            <input data-s18-sug-map="${key}:${mi}:from" value="${esc(p.from)}" placeholder="旧值" aria-label="${esc(s.attribute)}旧值">
+            <span>→</span>
+            <input data-s18-sug-map="${key}:${mi}:to" value="${esc(p.to)}" placeholder="建议新值" aria-label="${esc(s.attribute)}建议新值">
+            <button type="button" class="s18-sug-del" data-s18-sug-del-map="${key}:${mi}" title="删除该取值映射">×</button>
+          </div>`).join("")
+        : `<div class="s18-help" style="margin:0 0 3px">暂无取值映射，可在左侧建议文本中说明</div>`;
+      const cellRows = ed.cell_edits.length
+        ? `<div class="s18-sug-cell-label">逐行修正（ASIN / 行 → 建议值）</div>` + ed.cell_edits.map((ce, ci) => `<div class="s18-sug-cell-row">
+            <input data-s18-sug-cell="${key}:${ci}:asin" value="${esc(ce.asin || ce.row_id)}" placeholder="ASIN / 行" aria-label="ASIN或行号">
+            <span>→</span>
+            <input data-s18-sug-cell="${key}:${ci}:value" value="${esc(ce.value)}" placeholder="建议值" aria-label="逐行建议值">
+            <button type="button" class="s18-sug-del" data-s18-sug-del-cell="${key}:${ci}" title="删除该逐行修正">×</button>
+          </div>`).join("")
+        : "";
+      const rejudgeSummary = ed.rejudge_requests.length
+        ? `<div class="s18-help" style="margin-top:5px;color:#fbbf24">另需逐行多模态核查：${esc(ed.rejudge_requests.map(r => {
+            const attrs = Array.isArray(r.attributes) ? r.attributes.join("、") : "";
+            return [attrs, r.scope || "", r.requirement || ""].filter(Boolean).join(" · ");
+          }).join("；").slice(0, 260))}</div>`
+        : "";
+      return `<tr class="${adopted ? "is-adopted" : ""}" data-s18-sug-row="${key}">
+        <td><label class="s18-sug-check"><input type="checkbox" data-s18-sug-adopt="${key}" ${adopted ? "checked" : ""}>采纳</label></td>
+        <td><div class="s18-sug-attr">${esc(s.attribute)}</div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行</div></td>
+        <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="3" placeholder="该属性的诊断/规则/边界/人工确认点">${esc(ed.text)}</textarea></td>
+        <td>
+          ${mapRows}
+          <button type="button" class="s18-sug-add" data-s18-sug-add-map="${key}">＋ 添加取值映射</button>
+          ${cellRows}
+          ${rejudgeSummary}
+        </td>
+      </tr>`;
+    }).join("");
+    return `<div class="s18-sug-wrap" data-s18-sug-wrap="${ti}">
+      <div class="s18-sug-bar">
+        <b>按属性建议（一个属性一条）</b>
+        <span>可直接修改建议文本和取值；勾选后在对话中发送「采纳这些意见」生成修改预览</span>
+        <span class="s18-sug-count">${__s18SugAdopted.size ? `已勾选 ${__s18SugAdopted.size} 条建议` : "勾选/编辑后发送「采纳这些意见」"}</span>
+      </div>
+      <table class="s18-sug-table">
+        <thead><tr><th style="width:68px">采纳</th><th style="width:150px">属性</th><th>建议文本 / 边界</th><th style="width:46%">建议取值（旧值 → 新值）</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+  }
+
+  function collectS18AdoptedSuggestions() {
+    const msgs = gridData?.chat?.messages || [];
+    const out = [];
+    [...__s18SugAdopted].map(k => {
+      const [ti, si] = k.split(":").map(Number);
+      return { ti, si, k };
+    }).sort((a, b) => a.ti - b.ti || a.si - b.si).forEach(({ ti, si, k }) => {
+      const m = msgs[ti];
+      const s = m && Array.isArray(m.suggestions) ? m.suggestions[si] : null;
+      const ed = __s18SugEdits.get(k);
+      if (!s || !ed) return;
+      const maps = {};
+      ed.maps.forEach(p => {
+        const from = String(p.from || "").trim();
+        const to = String(p.to || "").trim();
+        if (from === to) return;
+        maps[from === "(空)" ? "" : from] = to;
+      });
+      const cellEdits = ed.cell_edits.filter(ce => String(ce.value || "").trim() !== "" && String(ce.asin || ce.row_id || "").trim()).map(ce => ({
+        asin: String(ce.asin || "").trim().toUpperCase(),
+        row_id: String(ce.row_id || "").trim(),
+        attribute: String(ce.attribute || s.attribute || "").trim(),
+        value: String(ce.value || "").trim(),
+        reason: String(ce.reason || "").trim(),
+      }));
+      out.push({
+        attribute: s.attribute,
+        text: String(ed.text || "").trim(),
+        value_maps: maps,
+        cell_edits: cellEdits,
+        rejudge_requests: ed.rejudge_requests || [],
+      });
+    });
+    return out;
+  }
+
+  function buildS18AdoptMessage(userText, adopted) {
+    return [
+      "用户明确要求：采纳以下已勾选并可能手工编辑过的属性标准化建议，生成修改预览（mode 必须为 apply）。",
+      "请严格按以下采纳方案输出 value_maps / cell_edits / rejudge_requests，必须保留用户编辑后的建议文本和取值，不要遗漏或擅自改回。",
+      "【已采纳建议】",
+      ...adopted.map((item, i) => `${i + 1}. ${JSON.stringify(item)}`),
+      `原始用户消息：${userText}`,
+    ].join("\n");
+  }
+
   function renderChatLog() {
     const log = q("#s18ChatLog"), stream = q("#s18ChatStream"), meta = q("#s18ChatSessionMeta");
     if (!log) return;
@@ -774,6 +901,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         <div class="s18-dsh-avatar">DS</div>
         <div class="s18-dsh-bubble is-full">
           <div class="s18-dsh-reply-text">${esc(m.text || "")}</div>
+          ${Array.isArray(m.suggestions) && m.suggestions.length ? renderS18Suggestions(m.suggestions, idx) : ""}
           ${renderUniqueDiffMarkup(diffs)}
           ${renderInlineDiffExcelMarkup(cells, dels)}
           ${actionsHtml}
@@ -796,6 +924,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       btn.onclick = () => applyChatProposal();
     });
     if (stream && msgs.length) stream.scrollTop = stream.scrollHeight;
+    refreshS18SugCount();
     controls();
   }
 
@@ -850,6 +979,9 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         if (gridData) {
           gridData.chat = { session_id: res.session_id || gridData.chat?.session_id || "", messages: res.messages || gridData.chat?.messages || [] };
         }
+        if (String(res.mode || "").toLowerCase() === "apply" || res.proposal) {
+          __s18SugAdopted.clear();
+        }
         chatPending = res.proposal ? {
           id: res.proposal.id,
           reply: res.reply,
@@ -889,12 +1021,20 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     const msg = (fromButton ? forcedText : (input?.value || "")).trim();
     if (!msg) { notice("请先在下方对话框输入标准化要求，或点击属性表头复制建议。", true); return; }
     if (options.isRunning()) { notice("当前有流水线运行，请结束后再操作步骤18。", true); return; }
+    const adopted = collectS18AdoptedSuggestions();
+    const wantsAdopt = /采纳|采用.*意见|按所选|按勾选|按采纳/.test(msg);
+    if (wantsAdopt && !adopted.length) {
+      notice("请先勾选要采纳的属性建议（可先编辑建议文本和取值）。", true);
+      return;
+    }
+    const wantsModify = /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改/.test(msg);
+    const sendMsg = (adopted.length && wantsModify) ? buildS18AdoptMessage(msg, adopted) : msg;
     chatSending = true;
     controls();
     const statusEl = q("#s18ChatStatus");
     if (statusEl) statusEl.textContent = "正在发送给 DeepSeek Harness CLI…";
     try {
-      const r = await post("dsh-chat", { message: msg, selected_attrs: activeSugAttr ? [activeSugAttr] : [] });
+      const r = await post("dsh-chat", { message: sendMsg, selected_attrs: activeSugAttr ? [activeSugAttr] : [] });
       chatPending = null;
       renderChatLog();
       renderExcelGrid();
@@ -943,6 +1083,74 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       }
     });
     q("#s18ChatClearInput")?.addEventListener("click", () => { const el = q("#s18ChatInput"); if (el) { el.value = ""; el.focus(); } });
+    const chatLogEl = q("#s18ChatLog");
+    if (chatLogEl) {
+      chatLogEl.addEventListener("input", e => {
+        const el = e.target;
+        if (!el || !el.matches) return;
+        if (el.matches("[data-s18-sug-text]")) {
+          const ed = __s18SugEdits.get(el.getAttribute("data-s18-sug-text"));
+          if (ed) ed.text = el.value;
+          return;
+        }
+        if (el.matches("[data-s18-sug-map]")) {
+          const parts = String(el.getAttribute("data-s18-sug-map") || "").split(":");
+          if (parts.length !== 4) return;
+          const key = parts[0] + ":" + parts[1], mi = Number(parts[2]), field = parts[3];
+          const ed = __s18SugEdits.get(key);
+          if (ed && ed.maps[mi]) ed.maps[mi][field] = el.value;
+          return;
+        }
+        if (el.matches("[data-s18-sug-cell]")) {
+          const parts = String(el.getAttribute("data-s18-sug-cell") || "").split(":");
+          if (parts.length !== 4) return;
+          const key = parts[0] + ":" + parts[1], ci = Number(parts[2]), field = parts[3];
+          const ed = __s18SugEdits.get(key);
+          if (ed && ed.cell_edits[ci]) {
+            ed.cell_edits[ci][field] = el.value;
+            if (field === "asin" && /^B0[A-Z0-9]{8}$/i.test(el.value.trim())) {
+              ed.cell_edits[ci].asin = el.value.trim().toUpperCase();
+            }
+          }
+        }
+      });
+      chatLogEl.addEventListener("change", e => {
+        const chk = e.target && e.target.matches && e.target.matches("[data-s18-sug-adopt]") ? e.target : null;
+        if (!chk) return;
+        const key = chk.getAttribute("data-s18-sug-adopt");
+        if (chk.checked) __s18SugAdopted.add(key); else __s18SugAdopted.delete(key);
+        const row = chk.closest("tr[data-s18-sug-row]");
+        if (row) row.classList.toggle("is-adopted", chk.checked);
+        refreshS18SugCount();
+      });
+      chatLogEl.addEventListener("click", e => {
+        const el = e.target && e.target.closest ? e.target : null;
+        if (!el) return;
+        const addBtn = el.closest("[data-s18-sug-add-map]");
+        if (addBtn) {
+          const ed = __s18SugEdits.get(addBtn.getAttribute("data-s18-sug-add-map"));
+          if (ed) { ed.maps.push({ from: "", to: "" }); renderChatLog(); }
+          return;
+        }
+        const delMap = el.closest("[data-s18-sug-del-map]");
+        if (delMap) {
+          const parts = String(delMap.getAttribute("data-s18-sug-del-map") || "").split(":");
+          if (parts.length === 3) {
+            const ed = __s18SugEdits.get(parts[0] + ":" + parts[1]);
+            if (ed) { ed.maps.splice(Number(parts[2]), 1); renderChatLog(); }
+          }
+          return;
+        }
+        const delCell = el.closest("[data-s18-sug-del-cell]");
+        if (delCell) {
+          const parts = String(delCell.getAttribute("data-s18-sug-del-cell") || "").split(":");
+          if (parts.length === 3) {
+            const ed = __s18SugEdits.get(parts[0] + ":" + parts[1]);
+            if (ed) { ed.cell_edits.splice(Number(parts[2]), 1); renderChatLog(); }
+          }
+        }
+      });
+    }
     const setChatExpanded = (on) => {
       const box = q("#s18ExcelWorkspace");
       const btn = q("#s18ChatExpand");
@@ -985,6 +1193,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       try {
         await post("dsh-chat-reset");
         chatPending = null;
+        resetS18SugState();
         if (gridData) gridData.chat = { session_id: "", messages: [] };
         renderChatLog();
         renderChatDiff();

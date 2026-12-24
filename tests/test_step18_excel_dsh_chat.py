@@ -678,3 +678,71 @@ def test_dsh_chat_advice_then_confirm_apply_and_prompt_contract(tmp_path: Path):
     applied = ws.apply(apply_res["proposal"]["id"], base_version)
     assert applied["version"] != base_version
     assert get_grid_payload(ws)["rows"][0]["values"]["材质"] == "不锈钢"
+
+
+def test_dsh_chat_advice_suggestions_normalized_one_per_attribute(tmp_path: Path):
+    """advise 轮 suggestions 按属性归一化：一个属性一条、可编辑文本/值映射随消息落盘，不生成 proposal。"""
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+    prompts: list[str] = []
+
+    def fake_runner(prompt, *, session_id=None, cwd=None, config_values=None):
+        prompts.append(prompt)
+        return {
+            "session_id": "session-sug-1",
+            "usage": {"totalTokens": 90},
+            "text": json.dumps(
+                {
+                    "mode": "advise",
+                    "reply": "共 2 个属性需要标准化。",
+                    "suggestions": [
+                        {
+                            "attribute": "材质",
+                            "text": "304 应归并为不锈钢",
+                            "value_maps": {"304不锈钢": "不锈钢"},
+                            "cell_edits": [
+                                {"asin": "b0001aaa01", "attribute": "材质", "value": "不锈钢", "reason": "304"}
+                            ],
+                        },
+                        {
+                            "attribute": "材质",
+                            "text": "ABS 应归并为塑料",
+                            "value_maps": {"ABS塑料": "塑料"},
+                        },
+                        {
+                            "attribute": "水箱容量",
+                            "issue": "单位不统一",
+                            "mappings": {"2500ml": "2.5L", "2.5 L": "2.5L"},
+                        },
+                        {
+                            "attribute": "不存在的属性",
+                            "text": "应被忽略",
+                            "value_maps": {"a": "b"},
+                        },
+                    ],
+                    # 即使误带顶层修改字段，advise 轮也不得生成预览/改版本
+                    "value_maps": {"材质": {"陶瓷": "陶瓷"}},
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    res = run_dsh_chat_turn(ws, "先给一轮结构化建议，不改表", expected_version=state["version"], runner=fake_runner)
+    assert res["mode"] == "advise"
+    assert res["proposal"] is None
+    assert res["changed_cells"] == 0
+    assert ws.open()["version"] == state["version"]
+    sugs = res["suggestions"]
+    assert [s["attribute"] for s in sugs] == ["材质", "水箱容量"]
+    mat = sugs[0]
+    assert "304 应归并为不锈钢" in mat["text"] and "ABS 应归并为塑料" in mat["text"]
+    assert mat["value_maps"] == {"304不锈钢": "不锈钢", "ABS塑料": "塑料"}
+    assert mat["cell_edits"][0]["asin"] == "B0001AAA01"
+    assert mat["cell_edits"][0]["value"] == "不锈钢"
+    cap = sugs[1]
+    assert cap["text"] == "单位不统一"
+    assert cap["value_maps"] == {"2500ml": "2.5L", "2.5 L": "2.5L"}
+    saved = load_dsh_chat_state(ws)
+    assert saved["messages"][-1]["suggestions"] == sugs
+    assert saved["pending_proposal_id"] == ""
+    assert "suggestions" in prompts[0] and "一个属性一条" in prompts[0]

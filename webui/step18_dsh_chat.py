@@ -1040,15 +1040,30 @@ def _build_dsh_prompt(
         "6. **逐行核查 / 解决分歧 / 重新判定规则（非常重要）**：当用户要求逐行核查、解决步骤17第1/2/3次分歧、补全未明确或重新判定具体商品时，**必须**输出 `rejudge_requests` 交由后端多模态视觉通道把「标题 + 五点描述 + 拆分后的全部图片链接 + 步骤17三次标注值」一起看后重新判定，不要仅凭文本猜测。\n"
         "7. **两阶段原则（先建议，确认后再改表）**：\n"
         "   - 当用户是在提问、诊断、查看哪些属性/取值需要标准化、征求意见、要求先给建议（例如「看看有什么问题」「先给一轮建议」「怎么统一比较好」），"
-        "或要求不够明确时，`mode` 必须为 `\"advise\"`：在 `reply` 中给出清晰诊断和具体建议（涉及属性、旧值→建议新值、规则/边界），"
-        "并提示用户确认后执行；此时 **禁止输出** `value_maps` / `cell_edits` / `rejudge_requests` / `delete_rows`（保持空对象/空数组或省略）。\n"
+        "或要求不够明确时，`mode` 必须为 `\"advise\"`：在 `reply` 给出总体诊断，并把具体建议按「一个属性一条」写入 `suggestions` 数组"
+        "（每条包含该属性的建议文本、旧值→建议新值映射、可选逐行修正/多模态核查范围），并提示用户确认后执行；"
+        "此时顶层 **禁止输出** `value_maps` / `cell_edits` / `rejudge_requests` / `delete_rows`（保持空对象/空数组或省略）。\n"
         "   - 仅当用户明确下达执行/修改指令（例如「按上面执行」「按建议执行」「直接改表」「确认执行」「把 A 统一为 B」），"
         "或明确要求逐行核查/解决分歧并修改时，`mode` 才为 `\"apply\"`，并把修改写入对应字段。\n"
         "   - 如果用户要求逐行核查/解决步骤17第1/2/3次分歧，属于明确执行请求：`mode=\"apply\"` 并输出 `rejudge_requests`。\n"
-        "8. 最终回复必须且只能输出一个合法 JSON 对象（不要包含多余解释文字），格式如下：\n"
+        "8. `suggestions` 的约束（advise 轮必须使用）：一个属性只能出现一条建议；`attribute` 必须是下方 `attributes[].name` 的精确属性名；"
+        "`text` 写该属性的诊断、归并/边界规则和需要人工确认的点（可包含多个旧值→新值说明）；"
+        "`value_maps` 写该属性的建议映射；需要按具体商品行修正的放 `cell_edits`；需要逐行多模态核查的放 `rejudge_requests`。\n"
+        "9. 最终回复必须且只能输出一个合法 JSON 对象（不要包含多余解释文字），格式如下：\n"
         '{\n'
         '  "mode": "advise | apply",\n'
         '  "reply": "给用户的简洁中文说明（概括改了哪些属性及规则）",\n'
+        '  "suggestions": [\n'
+        '    {\n'
+        '      "attribute": "属性名（精确）",\n'
+        '      "text": "该属性的建议文本/边界/人工确认点",\n'
+        '      "value_maps": {"旧取值": "建议新取值"},\n'
+        '      "cell_edits": [\n'
+        '        {"asin": "B0XXXX", "row_id": "可选", "attribute": "属性名", "value": "建议新值", "reason": "简短说明"}\n'
+        '      ],\n'
+        '      "rejudge_requests": []\n'
+        '    }\n'
+        '  ],\n'
         '  "value_maps": {\n'
         '    "属性名": {"旧取值": "标准新取值"}\n'
         '  },\n'
@@ -1315,6 +1330,72 @@ def _execute_multimodal_rejudge(
                 progress(f"多模态逐行核查进度：{done_count}/{total} 行（标题+五点+图片链接）…")
 
     return generated_edits, warnings
+
+
+def _normalize_dsh_suggestions(raw: Any, valid_attrs: set[str]) -> list[dict[str, Any]]:
+    """Normalize advise-mode per-attribute suggestions; enforce one suggestion per attribute."""
+    if not isinstance(raw, list):
+        return []
+    by_attr: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        attr = str(item.get("attribute") or item.get("name") or "").strip()
+        if not attr or attr not in valid_attrs:
+            continue
+        text_parts: list[str] = []
+        for key in ("text", "issue", "requirement", "reason", "action", "suggestion"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip() and val.strip() not in text_parts:
+                text_parts.append(val.strip())
+        text = "；".join(text_parts)
+        maps: dict[str, str] = {}
+        raw_maps = item.get("value_maps") if isinstance(item.get("value_maps"), dict) else (
+            item.get("mappings") if isinstance(item.get("mappings"), dict) else {}
+        )
+        for old, new in raw_maps.items():
+            if not isinstance(new, str):
+                continue
+            old_s = "" if str(old) == "(空)" else str(old).strip()
+            new_s = new.strip()
+            if old_s != new_s:
+                maps[old_s] = new_s
+        cell_edits: list[dict[str, str]] = []
+        raw_edits = item.get("cell_edits")
+        if isinstance(raw_edits, list):
+            for ce in raw_edits:
+                if not isinstance(ce, dict) or ce.get("value") is None:
+                    continue
+                ce_attr = str(ce.get("attribute") or attr).strip() or attr
+                cell_edits.append({
+                    "asin": str(ce.get("asin") or "").strip().upper(),
+                    "row_id": str(ce.get("row_id") or "").strip(),
+                    "attribute": ce_attr,
+                    "value": str(ce.get("value") or "").strip(),
+                    "reason": str(ce.get("reason") or "").strip()[:300],
+                })
+        rejudge = [
+            dict(r) for r in (item.get("rejudge_requests") or [])
+            if isinstance(r, dict)
+        ] if isinstance(item.get("rejudge_requests"), list) else []
+        if attr in by_attr:
+            cur = by_attr[attr]
+            if text and text not in cur["text"]:
+                cur["text"] = (cur["text"] + "；" + text).strip("；")
+            cur["value_maps"].update(maps)
+            cur["cell_edits"].extend(cell_edits)
+            cur["rejudge_requests"].extend(rejudge)
+            continue
+        by_attr[attr] = {
+            "attribute": attr,
+            "text": text or "建议按标准化规则调整该属性取值。",
+            "value_maps": maps,
+            "cell_edits": cell_edits,
+            "rejudge_requests": rejudge,
+        }
+        order.append(attr)
+    return [by_attr[a] for a in order]
 
 
 def compile_dsh_proposal(
@@ -1596,6 +1677,7 @@ def run_dsh_chat_turn(
 
     parsed = extract_json_object(raw_text)
     mode = "advise"
+    valid_attrs = {a["name"] for a in current.get("attributes") or []}
     if parsed is None:
         compiled = {
             "reply": raw_text or "DeepSeek Harness CLI 未返回可解析的 JSON，请重试或补充要求。",
@@ -1606,6 +1688,7 @@ def run_dsh_chat_turn(
             "warnings": [{"attribute": "-", "reason": "返回文本非 JSON，未生成修改预览"}],
             "changed_cells": 0,
             "changed_rows": 0,
+            "suggestions": [],
         }
     else:
         raw_mode = str(parsed.get("mode") or "").strip().lower()
@@ -1623,6 +1706,7 @@ def run_dsh_chat_turn(
 
         if mode == "advise":
             # 两阶段第一轮：只输出建议，强制忽略模型误带的修改字段，不生成 proposal。
+            suggestions = _normalize_dsh_suggestions(parsed.get("suggestions"), valid_attrs)
             compiled = {
                 "reply": str(parsed.get("reply") or raw_text or "当前先给出建议，未修改表格；如需执行请回复确认。").strip(),
                 "proposal": None,
@@ -1632,6 +1716,7 @@ def run_dsh_chat_turn(
                 "warnings": [],
                 "changed_cells": 0,
                 "changed_rows": 0,
+                "suggestions": suggestions,
             }
         else:
             extra_warnings: list[dict[str, str]] = []
@@ -1651,6 +1736,7 @@ def run_dsh_chat_turn(
                     existing_edits = list(parsed.get("cell_edits") or []) if isinstance(parsed.get("cell_edits"), list) else []
                     parsed = {**parsed, "cell_edits": [*existing_edits, *rejudge_edits]}
             compiled = compile_dsh_proposal(workspace, current, msg, parsed, job_id=job_id)
+            compiled.setdefault("suggestions", [])
             if extra_warnings:
                 compiled["warnings"] = [*(compiled.get("warnings") or []), *extra_warnings]
 
@@ -1667,6 +1753,7 @@ def run_dsh_chat_turn(
             "role": "assistant",
             "mode": mode,
             "text": compiled["reply"],
+            "suggestions": compiled.get("suggestions") or [],
             "ts": now,
             "proposal_id": new_pid,
             "changed_cells": compiled["changed_cells"],
