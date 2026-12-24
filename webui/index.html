@@ -2969,7 +2969,11 @@ function openWorkbenchPanel(id, mandatory=false, message="") {
   if(header) header.inert=true;
   document.body.style.overflow="hidden";
   $("workbenchBody").tabIndex=-1;
-  if(!$("workbenchOverlay").contains(document.activeElement)) $("workbenchBody").focus({preventScroll:true});
+  const active = document.activeElement;
+  // 放大对话时步骤16/18的对话盒会临时挂到 body 上（不在 workbenchOverlay 内）；
+  // 轮询/手动门禁刷新时不能把焦点抢回 workbenchBody，否则输入框会频繁失焦。
+  const inFloatingChat = !!(active && active.closest && active.closest("#s16DshBox.s16-expanded, #s18ExcelWorkspace.s18-expanded"));
+  if(!$("workbenchOverlay").contains(active) && !inFloatingChat) $("workbenchBody").focus({preventScroll:true});
 }
 let step15SettingsState = null;
 async function loadStep15Settings() {
@@ -3402,8 +3406,10 @@ function syncManualGate(data) {
   if(gate && GATE_PANELS[gate.kind]) {
     __mandatoryGate=gate.kind;
     __manualGateMessage=gate.message || "";
-    if (__dismissedManualGate !== selFile + "::" + gate.kind) {
-      openWorkbenchPanel(GATE_PANELS[gate.kind],true,gate.message);
+    const gatePanel = GATE_PANELS[gate.kind];
+    if (__dismissedManualGate !== selFile + "::" + gate.kind &&
+        (__openWorkbenchPanel !== gatePanel || $("workbenchOverlay").style.display !== "flex")) {
+      openWorkbenchPanel(gatePanel,true,gate.message);
     }
   } else if(gate && gate.kind==="error") {
     const msg=$("statusSwitchMessage"); if(msg){msg.hidden=false;msg.textContent=gate.message;}
