@@ -1055,8 +1055,10 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
     message = str(request.get("message") or "").strip()
     if not message:
         raise ValueError("请输入标准化对话指令")
-    if len(message) > 12000:
-        raise ValueError("对话内容过长（最多 12000 字）")
+    # 批量采纳属性建议时，前端会把多条已编辑的 attribute/text/value_maps/cell_edits
+    # 整理成结构化执行指令；51 个属性全部采纳时可能超过原 12000 字上限。
+    if len(message) > 200000:
+        raise ValueError("对话内容过长（最多 200000 字）")
     selected_attrs = request.get("selected_attrs")
     if selected_attrs is not None and not isinstance(selected_attrs, list):
         selected_attrs = None

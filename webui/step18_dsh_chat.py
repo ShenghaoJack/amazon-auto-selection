@@ -1615,8 +1615,9 @@ def run_dsh_chat_turn(
     msg = str(user_message or "").strip()
     if not msg:
         raise ValueError("请输入标准化对话指令")
-    if len(msg) > 12000:
-        raise ValueError("对话内容过长（最多 12000 字）")
+    # 批量采纳建议时可携带多条结构化建议（见 start_dsh_chat 注释）。
+    if len(msg) > 200000:
+        raise ValueError("对话内容过长（最多 200000 字）")
 
     current = workspace.open()
     workspace._fresh(current, expected_version)

@@ -746,3 +746,27 @@ def test_dsh_chat_advice_suggestions_normalized_one_per_attribute(tmp_path: Path
     assert saved["messages"][-1]["suggestions"] == sugs
     assert saved["pending_proposal_id"] == ""
     assert "suggestions" in prompts[0] and "一个属性一条" in prompts[0]
+
+
+def test_dsh_chat_accepts_large_adopted_suggestions_message(tmp_path: Path):
+    """批量采纳多个属性建议时，超过旧 12000 字上限的结构化指令仍应被接受。"""
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+
+    def fake_runner(prompt, *, session_id=None, cwd=None, config_values=None):
+        assert len(prompt) > 15000
+        return {
+            "session_id": "session-large-adopt",
+            "usage": {"totalTokens": 50},
+            "text": json.dumps(
+                {"mode": "apply", "reply": "已按采纳建议生成预览。", "value_maps": {"材质": {"304不锈钢": "不锈钢", "ABS塑料": "塑料"}}},
+                ensure_ascii=False,
+            ),
+        }
+
+    huge = "用户明确要求采纳以下建议（mode 必须为 apply）：\n" + ("【建议】材质：旧值→新值\n" * 1200)
+    assert len(huge) > 12000
+    res = run_dsh_chat_turn(ws, huge, expected_version=state["version"], runner=fake_runner)
+    assert res["mode"] == "apply"
+    assert res["proposal"] is not None
+    assert res["changed_cells"] == 2
