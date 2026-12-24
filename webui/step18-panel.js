@@ -875,9 +875,11 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     ].join("\n");
   }
 
-  function renderChatLog() {
+  function renderChatLog(opts = {}) {
     const log = q("#s18ChatLog"), stream = q("#s18ChatStream"), meta = q("#s18ChatSessionMeta");
     if (!log) return;
+    const keepScroll = !!(opts && opts.keepScroll);
+    const prevScrollTop = keepScroll && stream ? stream.scrollTop : 0;
     const msgs = gridData?.chat?.messages || [];
     const sid = gridData?.chat?.session_id || "";
     if (meta) meta.textContent = sid ? `会话 ${sid.slice(0, 18)}… · 上下对话结构 · 可先要建议再确认执行，支持多轮修改` : "上下对话结构 · 可先让 CLI 给一轮建议，确认后再执行修改；Excel 工作表与改动前后唯一值展示在对话流中";
@@ -932,8 +934,8 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     log.querySelectorAll("[data-chat-apply]").forEach(btn => {
       btn.onclick = () => applyChatProposal();
     });
-    if (stream && msgs.length) stream.scrollTop = stream.scrollHeight;
     autoGrowS18SugTextareas();
+    if (stream && msgs.length) stream.scrollTop = keepScroll ? prevScrollTop : stream.scrollHeight;
     refreshS18SugCount();
     controls();
   }
@@ -1140,8 +1142,18 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         if (!el) return;
         const addBtn = el.closest("[data-s18-sug-add-map]");
         if (addBtn) {
-          const ed = __s18SugEdits.get(addBtn.getAttribute("data-s18-sug-add-map"));
-          if (ed) { ed.maps.push({ from: "", to: "" }); renderChatLog(); }
+          const key = addBtn.getAttribute("data-s18-sug-add-map");
+          const ed = __s18SugEdits.get(key);
+          if (ed) {
+            ed.maps.push({ from: "", to: "" });
+            const newIndex = ed.maps.length - 1;
+            renderChatLog({ keepScroll: true });
+            const input = q(`[data-s18-sug-map="${key}:${newIndex}:from"]`);
+            if (input) {
+              input.scrollIntoView({ block: "nearest" });
+              input.focus();
+            }
+          }
           return;
         }
         const delMap = el.closest("[data-s18-sug-del-map]");
@@ -1149,7 +1161,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
           const parts = String(delMap.getAttribute("data-s18-sug-del-map") || "").split(":");
           if (parts.length === 3) {
             const ed = __s18SugEdits.get(parts[0] + ":" + parts[1]);
-            if (ed) { ed.maps.splice(Number(parts[2]), 1); renderChatLog(); }
+            if (ed) { ed.maps.splice(Number(parts[2]), 1); renderChatLog({ keepScroll: true }); }
           }
           return;
         }
@@ -1158,7 +1170,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
           const parts = String(delCell.getAttribute("data-s18-sug-del-cell") || "").split(":");
           if (parts.length === 3) {
             const ed = __s18SugEdits.get(parts[0] + ":" + parts[1]);
-            if (ed) { ed.cell_edits.splice(Number(parts[2]), 1); renderChatLog(); }
+            if (ed) { ed.cell_edits.splice(Number(parts[2]), 1); renderChatLog({ keepScroll: true }); }
           }
         }
       });
