@@ -31,7 +31,6 @@ _MARKET_DOMAINS = {
 _DSH_CHAT_FILENAME = "dsh_chat.json"
 _DSH_EVIDENCE_FILENAME = "dsh_context_evidence.json"
 _MAX_CHAT_HISTORY = 40
-_MAX_UNIQUE_IN_PROMPT = 40
 _MAX_INLINE_EVIDENCE_ROWS = 20
 
 _TEXT_INPUT_KEYS = (
@@ -930,7 +929,9 @@ def _build_dsh_prompt(
             "rule": str(attr.get("rule") or ""),
             "unit": str(attr.get("unit") or ""),
             "unique_count": len(uvals),
-            "values": [f"{u['value'] or '(空)'}×{u['count']}" for u in uvals[:_MAX_UNIQUE_IN_PROMPT]],
+            # 全量列出该属性的所有唯一值（只按出现次数排序，绝不截断）。
+            "values": [f"{u['value'] or '(空)'}×{u['count']}" for u in uvals],
+            "values_complete": True,
             "suggestion": sug,
         }
         if rstat.get("disagree_count"):
@@ -939,8 +940,6 @@ def _build_dsh_prompt(
             entry["round3_adjudicated_count"] = rstat["round3_count"]
         if rstat.get("vision_filled_count"):
             entry["vision_filled_count"] = rstat["vision_filled_count"]
-        if len(uvals) > _MAX_UNIQUE_IN_PROMPT:
-            entry["truncated"] = len(uvals) - _MAX_UNIQUE_IN_PROMPT
         attr_summaries.append(entry)
 
     # Inline compact row-level evidence (rounds 1/2/3 + text + images + vision) for:
@@ -1049,7 +1048,11 @@ def _build_dsh_prompt(
         "8. `suggestions` 的约束（advise 轮必须使用）：一个属性只能出现一条建议；`attribute` 必须是下方 `attributes[].name` 的精确属性名；"
         "`text` 写该属性的诊断、归并/边界规则和需要人工确认的点（可包含多个旧值→新值说明）；"
         "`value_maps` 写该属性的建议映射；需要按具体商品行修正的放 `cell_edits`；需要逐行多模态核查的放 `rejudge_requests`。\n"
-        "9. 最终回复必须且只能输出一个合法 JSON 对象（不要包含多余解释文字），格式如下：\n"
+        "9. **全量唯一值覆盖（强制）**：下方 `attributes[].values` 已列出每个属性的**全部唯一值**，没有截断（`values_complete=true`）；"
+        "不得以长尾、低频、英文或格式变体为由跳过任何值。只要建议改动某个旧值，就必须把它逐条写进该属性的 `value_maps`"
+        "（逐行修正写 `cell_edits`，需要多模态核查的写 `rejudge_requests`）；"
+        "禁止只在 `text` 里用「英文和格式变体归并」等概括代替具体映射，`text` 只补充口径、排序和边界。\n"
+        "10. 最终回复必须且只能输出一个合法 JSON 对象（不要包含多余解释文字），格式如下：\n"
         '{\n'
         '  "mode": "advise | apply",\n'
         '  "reply": "给用户的简洁中文说明（概括改了哪些属性及规则）",\n'

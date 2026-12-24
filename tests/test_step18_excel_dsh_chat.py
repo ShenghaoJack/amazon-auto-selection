@@ -12,6 +12,7 @@ from tools.attr_stability.spec_io import commit_attr_spec, make_annotation_contr
 from tools.attr_stability.step18_workspace import Workspace
 from webui.step18_api import get_grid_payload, job_status, start_dsh_chat
 from webui.step18_dsh_chat import (
+    _build_dsh_prompt,
     apply_cell_edit,
     asin_url,
     build_grid_payload,
@@ -770,6 +771,37 @@ def test_dsh_chat_accepts_large_adopted_suggestions_message(tmp_path: Path):
     assert res["mode"] == "apply"
     assert res["proposal"] is not None
     assert res["changed_cells"] == 2
+
+
+def test_dsh_prompt_lists_every_unique_value_without_truncation():
+    """每个属性必须把全部唯一值交给模型，不得再只给前 40 个。"""
+    values = [f"取值{i:02d}" for i in range(85)]
+    rows = [
+        {"id": str(i + 1), "attributes": {"材质": {"value": v}}}
+        for i, v in enumerate(values)
+    ]
+    # 低频值同样必须完整出现（旧逻辑按频次截断到 40 个）。
+    rows.append({"id": "86", "attributes": {"材质": {"value": "取值00"}}})
+    state = {
+        "attributes": [
+            {"name": "材质", "shape": "single_enum", "rule": "enum", "unit": "", "hint": ""},
+        ],
+        "rows": rows,
+    }
+    prompt = _build_dsh_prompt(state, "先给建议", is_followup=False)
+    context_json = prompt.split("【当前步骤18全量属性状态与证据摘要】\n", 1)[1].split(
+        "\n\n【用户指令】", 1
+    )[0]
+    context = json.loads(context_json)
+    attr = context["attributes"][0]
+
+    assert attr["unique_count"] == 85
+    assert attr["values_complete"] is True
+    assert "truncated" not in attr
+    assert len(attr["values"]) == 85
+    assert {item.rsplit("×", 1)[0] for item in attr["values"]} == set(values)
+    assert "取值00×2" in attr["values"]
+    assert "全量唯一值覆盖（强制）" in prompt
 
 
 def test_dsh_chat_adopt_marks_persist_on_suggestions(tmp_path: Path):
