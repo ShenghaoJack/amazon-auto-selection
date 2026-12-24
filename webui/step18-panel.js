@@ -60,10 +60,21 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
   }
   let expandedShell = null, expandedShellHome = null;
-  const q = s => host.querySelector(s) || (expandedShell ? expandedShell.querySelector(s) : null);
+  const q = s => {
+    const found = host.querySelector(s);
+    if (found) return found;
+    if (!expandedShell) return null;
+    // 放大时 #s18ExcelWorkspace 被临时移到 body；querySelector 不包含元素自身，
+    // 必须先 matches 再查后代，否则“还原对话”/Esc 找不到这个根节点而失效。
+    if (expandedShell.matches && expandedShell.matches(s)) return expandedShell;
+    return expandedShell.querySelector(s);
+  };
   const qa = s => {
     const res = [...host.querySelectorAll(s)];
-    if (expandedShell) res.push(...expandedShell.querySelectorAll(s));
+    if (expandedShell) {
+      if (expandedShell.matches && expandedShell.matches(s)) res.push(expandedShell);
+      res.push(...expandedShell.querySelectorAll(s));
+    }
     return res;
   };
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
