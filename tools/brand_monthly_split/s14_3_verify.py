@@ -133,7 +133,8 @@ def verify_candidate_record(
     bullets_raw = snap.get("bullets") or candidate.get("bullets") or []
     bullets = bullets_raw if isinstance(bullets_raw, list) else [str(bullets_raw)]
     bullets_text = " | ".join(str(x).strip() for x in bullets if str(x).strip())
-    page_brand = str(snap.get("page_brand") or candidate.get("page_brand") or "").strip()
+    from steps.step10_variants import _clean_page_brand
+    page_brand = _clean_page_brand(snap.get("page_brand") or candidate.get("page_brand") or "")
 
     raw_imgs = snap.get("image_urls") or snap.get("images") or candidate.get("image_urls") or ""
     if isinstance(raw_imgs, (list, tuple)):
@@ -361,6 +362,18 @@ def _normalize_cached_llm_keep(rec: dict) -> dict:
     return item
 
 
+def _is_dirty_brand_conflict_record(rec: dict) -> bool:
+    """历史断点里因未清洗 'See more ... products' 或脚本噪声被误判 brand_conflict 的记录。"""
+    flags = rec.get("flags") or []
+    if "brand_conflict" not in flags:
+        return False
+    raw_b = str(rec.get("page_brand") or "").strip()
+    if not raw_b:
+        return False
+    from steps.step10_variants import _clean_page_brand
+    return _clean_page_brand(raw_b) != raw_b
+
+
 def run_identity_verification(
     candidates: list[dict],
     out_dir,
@@ -391,7 +404,10 @@ def run_identity_verification(
                 obj = json.loads(ln)
                 if isinstance(obj, dict) and obj.get("input_asin"):
                     cached = _normalize_cached_llm_keep(obj)
-                    if retry_review and str(cached.get("status") or "").strip().lower() == "review":
+                    if retry_review and (
+                        str(cached.get("status") or "").strip().lower() == "review"
+                        or _is_dirty_brand_conflict_record(cached)
+                    ):
                         retryable_reviews += 1
                         retry_records[obj["input_asin"]] = cached
                         done_map.pop(obj["input_asin"], None)

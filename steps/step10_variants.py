@@ -254,24 +254,34 @@ _GENERIC_PAGE_BRANDS = frozenset({
 })
 
 
+def _strip_scripts_and_tags(raw: str) -> str:
+    s = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", str(raw or ""), flags=re.S | re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", unescape(s)).strip()
+
+
 def _clean_page_brand(raw: str) -> str:
-    text = unescape(re.sub(r"<[^>]+>", " ", str(raw or "")))
-    text = re.sub(r"\s+", " ", text).strip()
+    text = _strip_scripts_and_tags(raw)
+    # 截断混入的页面 UI/JS 尾随噪声（如 "Generic Search this page (function..."）
+    text = re.split(r"(?:Search\s+this\s+page|\(function\b|P\.when\s*\(|window\.|\|)", text, maxsplit=1, flags=re.I)[0].strip()
     text = re.sub(
-        r"^(?:Visit\s+the|Brand\s*:|Marke\s*:|Marque\s*:|Marca\s*:|ブランド\s*[:：]?|品牌\s*[:：]?|"
-        r"Besuche\s+den|Visiter\s+la\s+boutique|Visita\s+la\s+tienda\s+de|Visita\s+lo\s+Store\s+di)\s*",
+        r"^(?:Visit\s+the|See\s+more|Top\s+Brand\s*[:：]|Brand\s*[:：]|Marke\s*[:：]|Marque\s*[:：]|Marca\s*[:：]|"
+        r"ブランド\s*[:：]?|品牌\s*[:：]?|Besuche\s+den|Mehr\s+von|Visiter\s+la\s+boutique|"
+        r"Voir\s+plus\s+de\s+produits|Visita\s+la\s+tienda\s+de|Visita\s+lo\s+Store\s+di)\s*",
         "",
         text,
         flags=re.I,
     )
-    text = re.sub(r"(?:\s+Store|-Store|のストアを表示|\s*旗舰店)\s*$", "", text, flags=re.I).strip()
+    text = re.sub(r"(?:\s+Store|-Store|\s+products|のストアを表示|\s*旗舰店)\s*$", "", text, flags=re.I).strip()
     if not text or len(text) >= 80 or text.casefold() in _GENERIC_PAGE_BRANDS:
+        return ""
+    if any(tok in text for tok in ("{", "}", "function(", "=>")):
         return ""
     return text
 
 
 def _extract_page_brand(html: str) -> str:
-    """从亚马逊商品详情页 HTML 提取页面品牌（兼容嵌套 bylineInfo、产品概览表与多语种站点）。"""
+    """从亚马逊商品详情页 HTML 提取页面品牌（兼容标准/Premium byline、Top Brand、产品概览表与多语种站点）。"""
     if not html:
         return ""
     # 1) 标准 bylineInfo 节点（允许内部嵌套 <span> 等标签，如 <a><span>Visit the PETLIBRO Store</span></a>）
@@ -280,21 +290,47 @@ def _extract_page_brand(html: str) -> str:
         brand = _clean_page_brand(m.group(1))
         if brand:
             return brand
-    # 2) bylineInfo_feature_div 容器内兜底（处理 id 挂在父容器上的变体布局）
-    m_div = re.search(r'id=["\']bylineInfo_feature_div["\'][^>]*>(.{0,2000})', html, re.S | re.I)
-    if m_div:
-        snippet = unescape(re.sub(r"<[^>]+>", " ", m_div.group(1)))
-        snippet = re.sub(r"\s+", " ", snippet).strip()
+    # 2) 新版 Premium Byline 品牌 Logo（<img id="brandLogoHiResByline" title="Visit the PETLIBRO Store" />）
+    m_logo = re.search(r'<[^>]+id=["\']brandLogoHiResByline["\'][^>]*>', html, re.S | re.I)
+    if m_logo:
+        tag = m_logo.group(0)
+        for attr in ("title", "alt"):
+            m_attr = re.search(rf'\b{attr}=["\']([^"\']{{1,100}})["\']', tag, re.I)
+            if m_attr:
+                brand = _clean_page_brand(m_attr.group(1))
+                if brand:
+                    return brand
+    # 3) bylineInfo_feature_div / premiumBylineInfo_feature_div 容器内兜底（先剥离 script/style 防噪声泄漏）
+    for div_id in ("bylineInfo_feature_div", "premiumBylineInfo_feature_div"):
+        m_div = re.search(rf'id=["\']{div_id}["\'][^>]*>(.{{0,2500}})', html, re.S | re.I)
+        if not m_div:
+            continue
+        raw_div = m_div.group(1)
+        # 优先匹配容器内 title/alt 属性中的店铺文案
+        for m_ta in re.finditer(r'\b(?:title|alt)=["\']([^"\']{1,100})["\']', raw_div, re.I):
+            val = m_ta.group(1)
+            if re.search(r"(?:Visit\s+the|See\s+more|Store\b|Brand\s*:)", val, re.I):
+                brand = _clean_page_brand(val)
+                if brand:
+                    return brand
+        snippet = _strip_scripts_and_tags(raw_div)
         m_store = re.search(
-            r"(?:Visit\s+the\s+(.{1,60}?)\s+Store|(?:Brand|Marke|Marque|Marca|品牌)\s*[:：]\s*([^\n|<>]{1,60}))",
+            r"(?:Visit\s+the\s+(.{1,60}?)\s+Store|See\s+more\s+(.{1,60}?)\s+products|"
+            r"(?:Brand|Marke|Marque|Marca|品牌)\s*[:：]\s*([^\n|<>]{1,60}))",
             snippet,
             re.I,
         )
         if m_store:
-            brand = _clean_page_brand(m_store.group(1) or m_store.group(2) or "")
+            brand = _clean_page_brand(m_store.group(1) or m_store.group(2) or m_store.group(3) or "")
             if brand:
                 return brand
-    # 3) 产品概览 po-brand 行（<tr class="...po-brand...">...<td>...</td><td>BRAND</td></tr>）
+    # 4) Top Brand 徽标/标题兜底（如 <h2>Top Brand: PETLIBRO</h2>）
+    m_top = re.search(r"<(?:h[1-6]|span|div)[^>]*>\s*Top\s+Brand\s*[:：]\s*([^<]{1,60})</", html, re.S | re.I)
+    if m_top:
+        brand = _clean_page_brand(m_top.group(1))
+        if brand:
+            return brand
+    # 5) 产品概览 po-brand 行（<tr class="...po-brand...">...<td>...</td><td>BRAND</td></tr>）
     m_po = re.search(
         r'class=["\'][^"\']*\bpo-brand\b[^"\']*["\'][^>]*>.*?<td[^>]*>.*?</td>\s*<td[^>]*>(.*?)</td>',
         html,
@@ -304,7 +340,7 @@ def _extract_page_brand(html: str) -> str:
         brand = _clean_page_brand(m_po.group(1))
         if brand:
             return brand
-    # 4) 参数表 <th>Brand</th><td>...</td>（含多语种表头）
+    # 6) 参数表 <th>Brand</th><td>...</td>（含多语种表头）
     m_th = re.search(
         r"(?:Brand|Marke|Marque|Marca|ブランド|品牌)\s*</th>\s*<td[^>]*>(.*?)</td>",
         html,

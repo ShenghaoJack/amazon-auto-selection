@@ -1719,11 +1719,32 @@ def test_step10_extract_page_brand_and_s14_3_retry_review(tmp_path):
     html_generic = '<a id="bylineInfo">Brand: Generic</a>'
     assert _extract_page_brand(html_generic) == ""
 
-    # 2) 14.3 断点重核：仅重抓 review 队列，verified 与 excluded 保持断点命中不重抓
+    # 1b) See more ... products、script 噪声截断、Premium Byline 与 Top Brand 模板
+    html_see_more = '<a id="bylineInfo">See more GIOTOHUN products</a>'
+    assert _extract_page_brand(html_see_more) == "GIOTOHUN"
+
+    html_script_leak = (
+        '<div id="bylineInfo_feature_div"><span>Brand: Generic</span>'
+        '<script>(function(f){var x=1;})();</script><div>Search this page</div></div>'
+    )
+    assert _extract_page_brand(html_script_leak) == ""
+
+    html_premium = (
+        '<div id="premiumBylineInfo_feature_div">'
+        '<img id="brandLogoHiResByline" title="Visit the PETLIBRO Store" />'
+        '</div>'
+    )
+    assert _extract_page_brand(html_premium) == "PETLIBRO"
+
+    html_top_brand = '<div class="a-section"><h2>Top Brand: Cheerble</h2></div>'
+    assert _extract_page_brand(html_top_brand) == "Cheerble"
+
+    # 2) 14.3 断点重核：仅重抓 review 队列 + 脏 page_brand 的 brand_conflict，干净的 verified 与 excluded 保持断点命中不重抓
     candidates = [
         {"asin": "B0VERIFIED1", "brand_query": "PETLIBRO", "title": "PETLIBRO Cat Water Fountain", "page_brand": "PETLIBRO"},
         {"asin": "B0EXCLUDED1", "brand_query": "PETLIBRO", "title": "OtherBrand Cat Water Fountain", "page_brand": "OtherBrand"},
         {"asin": "B0REVIEW001", "brand_query": "PETLIBRO", "title": "PETLIBRO Cordless Cat Water Fountain"},
+        {"asin": "B0DIRTYBC01", "brand_query": "PETLIBRO", "title": "GIOTOHUN Cat Water Fountain"},
     ]
     fetched_first: list[str] = []
 
@@ -1742,31 +1763,53 @@ def test_step10_extract_page_brand_and_s14_3_retry_review(tmp_path):
 
     scope = {"related_title": ["cat water fountain"]}
     res1 = run_identity_verification(
-        candidates, tmp_path, product_scope=scope, target_brands=["PETLIBRO"],
+        candidates[:3], tmp_path, product_scope=scope, target_brands=["PETLIBRO", "GIOTOHUN"],
         page_fetcher=fetcher_v1, resume=False,
     )
     assert (len(res1["verified"]), len(res1["excluded"]), len(res1["review"])) == (1, 1, 1)
+
+    # 模拟旧版断点里写入了未清洗的 "See more GIOTOHUN products" 导致误判 brand_conflict
+    ckpt = tmp_path / "verify_checkpoint.jsonl"
+    with ckpt.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "input_asin": "B0DIRTYBC01",
+            "page_selected_asin": "B0DIRTYBC01",
+            "asin": "B0DIRTYBC01",
+            "parent_asin": "B0DIRTYBC01",
+            "child_asins": ["B0DIRTYBC01"],
+            "relation_source": "step10_live_http",
+            "target_brand": "PETLIBRO",
+            "page_brand": "See more GIOTOHUN products",
+            "title": "GIOTOHUN Cat Water Fountain",
+            "bullets": "automatic cat water fountain",
+            "status": "excluded",
+            "flags": ["brand_conflict"],
+            "reason": "非目标品牌冲突",
+        }, ensure_ascii=False) + "\n")
 
     fetched_retry: list[str] = []
 
     def fetcher_v2(asin: str) -> dict:
         fetched_retry.append(asin)
+        brand_map = {"B0REVIEW001": "PETLIBRO", "B0DIRTYBC01": "See more GIOTOHUN products"}
         return {
             "status_code": 200,
             "page_selected_asin": asin,
             "parent_asin": asin,
             "child_asins": [asin],
-            "title": "PETLIBRO Cordless Cat Water Fountain",
+            "title": next(c["title"] for c in candidates if c["asin"] == asin),
             "bullets": ["automatic cat water fountain"],
-            "page_brand": "PETLIBRO",  # 修复后成功提取品牌
+            "page_brand": brand_map[asin],
             "relation_source": "step10_live_http",
         }
 
     res2 = run_identity_verification(
-        candidates, tmp_path, product_scope=scope, target_brands=["PETLIBRO"],
+        candidates, tmp_path, product_scope=scope, target_brands=["PETLIBRO", "GIOTOHUN"],
         page_fetcher=fetcher_v2, resume=True, retry_review=True,
     )
-    assert fetched_retry == ["B0REVIEW001"]
-    assert (len(res2["verified"]), len(res2["excluded"]), len(res2["review"])) == (2, 1, 0)
+    assert fetched_retry == ["B0REVIEW001", "B0DIRTYBC01"]
+    assert (len(res2["verified"]), len(res2["excluded"]), len(res2["review"])) == (3, 1, 0)
+    by_asin = {r["input_asin"]: r for r in res2["verified"]}
+    assert by_asin["B0DIRTYBC01"]["page_brand"] == "GIOTOHUN"
 
 
