@@ -1129,7 +1129,10 @@ class Step12CompetitorSubmit(BaseStep):
         state_selector = ".is-checked" if keep else ":not(.is-checked)"
         desired = "勾选" if keep else "取消勾选"
         try:
-            label.wait_for(state="visible", timeout=8000)
+            # 2026-12-23 实测: 1000-ASIN 大查询时 _wait_query_results 可能先命中仍有
+            # export_btn(结果行/勾选框还没渲染出来)，8s 仍会 Timeout；放宽到 30s。
+            # （本地热修；上游 ca6dfef 未包含，升级时需保留这一段。）
+            label.wait_for(state="visible", timeout=30000)
             classes = label.get_attribute("class", timeout=5000) or ""
             if ("is-checked" in classes.split()) != keep:
                 click_verified(page, selector, what="'展示所有变体'勾选框", timeout=5000,
