@@ -1062,6 +1062,11 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
     selected_attrs = request.get("selected_attrs")
     if selected_attrs is not None and not isinstance(selected_attrs, list):
         selected_attrs = None
+    adopt_marks = request.get("adopt_marks")
+    if not isinstance(adopt_marks, list):
+        adopt_marks = None
+    elif len(adopt_marks) > 200:
+        raise ValueError("一次最多采纳 200 条建议")
 
     ident = token("J")
     path = workspace._path("jobs", ident, "J")
@@ -1091,6 +1096,7 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
         "request": {
             "message": message,
             "selected_attrs": selected_attrs or [],
+            "adopt_marks": adopt_marks or [],
         },
         "timings_ms": {"prepare": round((time.perf_counter() - started_at) * 1000, 1)},
     }
@@ -1120,6 +1126,7 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
                 expected_version=current["version"],
                 selected_attrs=selected_attrs,
                 std_plan=load_std_plan(workspace),
+                adopt_marks=adopt_marks,
                 config_values=config_values,
                 job_id=ident,
                 progress=progress,

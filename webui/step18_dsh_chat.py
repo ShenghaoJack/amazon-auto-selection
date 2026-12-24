@@ -1598,6 +1598,71 @@ def compile_dsh_proposal(
     }
 
 
+def _mark_s18_suggestions_adopted(messages: list[dict[str, Any]], marks: list[Any], ts: str) -> list[dict[str, Any]]:
+    """Persist adopted flags (and edited text/mappings) on previous advise-mode suggestions."""
+    marks_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    for mk in marks or []:
+        if not isinstance(mk, dict):
+            continue
+        try:
+            ti = int(mk.get("turn"))
+            si = int(mk.get("suggestion"))
+        except (TypeError, ValueError):
+            continue
+        marks_by_key[(ti, si)] = mk
+    if not marks_by_key:
+        return [dict(m) if isinstance(m, dict) else m for m in messages]
+    out: list[dict[str, Any]] = []
+    for ti, m in enumerate(messages):
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        mm = dict(m)
+        sugs = mm.get("suggestions")
+        if m.get("role") == "assistant" and isinstance(sugs, list):
+            new_sugs = []
+            changed = False
+            for si, s in enumerate(sugs):
+                mk = marks_by_key.get((ti, si))
+                if mk is None or not isinstance(s, dict):
+                    new_sugs.append(s)
+                    continue
+                sn = dict(s)
+                sn["adopted"] = True
+                sn["adopted_at"] = ts
+                if isinstance(mk.get("text"), str):
+                    sn["text"] = mk["text"].strip()
+                raw_maps = mk.get("value_maps")
+                if isinstance(raw_maps, dict):
+                    maps: dict[str, str] = {}
+                    for k, v in raw_maps.items():
+                        if isinstance(v, str):
+                            maps["" if str(k) == "(空)" else str(k).strip()] = v.strip()
+                    sn["value_maps"] = maps
+                raw_ce = mk.get("cell_edits")
+                if isinstance(raw_ce, list):
+                    ce_out = []
+                    for ce in raw_ce:
+                        if not isinstance(ce, dict) or ce.get("value") is None:
+                            continue
+                        ce_out.append({
+                            "asin": str(ce.get("asin") or "").strip().upper(),
+                            "row_id": str(ce.get("row_id") or "").strip(),
+                            "attribute": str(ce.get("attribute") or sn.get("attribute") or "").strip(),
+                            "value": str(ce.get("value") or "").strip(),
+                            "reason": str(ce.get("reason") or "").strip()[:300],
+                        })
+                    sn["cell_edits"] = ce_out
+                if isinstance(mk.get("rejudge_requests"), list):
+                    sn["rejudge_requests"] = [dict(r) for r in mk["rejudge_requests"] if isinstance(r, dict)]
+                new_sugs.append(sn)
+                changed = True
+            if changed:
+                mm["suggestions"] = new_sugs
+        out.append(mm)
+    return out
+
+
 def run_dsh_chat_turn(
     workspace: Workspace,
     user_message: str,
@@ -1605,6 +1670,7 @@ def run_dsh_chat_turn(
     expected_version: str,
     selected_attrs: list[str] | None = None,
     std_plan: dict | None = None,
+    adopt_marks: list[dict[str, Any]] | None = None,
     config_values: dict | None = None,
     job_id: str | None = None,
     progress: Callable[[str], None] | None = None,
@@ -1749,6 +1815,8 @@ def run_dsh_chat_turn(
         if int(latest_chat.get("generation") or 0) != start_generation:
             return _reset_response()
         messages = list(latest_chat.get("messages") or [])
+        if mode == "apply" and isinstance(adopt_marks, list) and adopt_marks:
+            messages = _mark_s18_suggestions_adopted(messages, adopt_marks, now)
         messages.append({"role": "user", "text": msg, "ts": now})
         messages.append({
             "role": "assistant",

@@ -758,6 +758,7 @@
   .s16-op-card.is-adopted{border-color:rgba(94,234,212,.55);background:rgba(15,23,42,.86);box-shadow:0 0 0 1px rgba(94,234,212,.18)}
   .s16-op-adopt{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#7dd3fc;cursor:pointer;margin-right:6px;font-weight:600;user-select:none}
   .s16-op-adopt input{accent-color:#5eead4;cursor:pointer}
+  .s16-op-adopt.is-adopted{color:#6ee7b7;cursor:default;border:1px solid rgba(52,211,153,.4);border-radius:999px;padding:0 7px;background:rgba(52,211,153,.1)}
   .s16-op-target.is-editable{border:1px solid rgba(122,162,255,.28);background:rgba(122,162,255,.055);padding:8px 10px}
   .s16-op-target-head{display:flex;align-items:center;gap:6px;margin-bottom:5px}
   .s16-op-edit-name{flex:1;min-width:0;font-weight:700;color:var(--txt);background:rgba(7,10,18,.6);border:1px solid rgba(255,255,255,.14);border-radius:6px;padding:4px 7px;font-size:12.5px}
@@ -1226,8 +1227,8 @@
 .workbench-actions{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
 #workbenchClose[hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="/step18-panel.css?v=20261224-s18-suggestions3">
-<script src="/step18-panel.js?v=20261224-s18-suggestions3"></script>
+<link rel="stylesheet" href="/step18-panel.css?v=20261224-s18-suggestions4">
+<script src="/step18-panel.js?v=20261224-s18-suggestions4"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -6233,7 +6234,8 @@ function renderS16DshMessages(messages) {
     const opsHtml = ops.length
       ? `<div class="s16-dsh-ops">` + ops.map((op, oi) => {
           const adoptKey = `${ti}:${oi}`;
-          const editable = isAdvise && !autoApplied;
+          const opAdopted = op.adopted === true;
+          const editable = isAdvise && !autoApplied && !opAdopted;
           const checked = editable && __s16DshAdopted.has(adoptKey);
           const srcs = (op.sources || []).length ? `<div class="tiny" style="color:var(--dim);margin-top:3px">原属性：${esc((op.sources || []).join("、"))}</div>` : "";
           const tgts = (op.targets || []).map((t, tIdx) => {
@@ -6261,11 +6263,13 @@ function renderS16DshMessages(messages) {
           const stateBadge = autoApplied
             ? `<span class="tiny" style="color:#6ee7b7">✓ 已写入表格</span>`
             : (isAdvise
-                ? `<span class="tiny" style="color:#fbbf24">建议方案（${checked ? "已勾选，待采纳" : "未改表"}）</span>`
+                ? `<span class="tiny" style="color:${opAdopted ? "#6ee7b7" : "#fbbf24"}">建议方案（${opAdopted ? "已采纳" : (checked ? "已勾选，待采纳" : "未采纳")}）</span>`
                 : `<span class="tiny" style="color:var(--dim)">历史记录</span>`);
           return `<div class="s16-op-card${checked ? " is-adopted" : ""}" data-s16-op-card="${adoptKey}">
             <div class="s16-op-head">
-              <div>${editable ? `<label class="s16-op-adopt" title="勾选后可批量采纳此条建议（可先编辑目标属性名/维度/hint）"><input type="checkbox" data-s16-adopt="${adoptKey}" ${checked ? "checked" : ""}>采纳</label>` : ""}<span class="s16-op-badge ${esc(op.op || "")}">${esc(opLabel[op.op] || op.op || "")}</span><b>${esc(op.title || "")}</b></div>
+              <div>${isAdvise ? (opAdopted
+                ? `<span class="s16-op-adopt is-adopted" title="该建议已采纳并应用，不可再次勾选">✓ 已采纳</span>`
+                : `<label class="s16-op-adopt" title="勾选后可批量采纳此条建议（可先编辑目标属性名/维度/hint）"><input type="checkbox" data-s16-adopt="${adoptKey}" ${checked ? "checked" : ""}>${checked ? "已勾选" : "采纳"}</label>`) : ""}<span class="s16-op-badge ${esc(op.op || "")}">${esc(opLabel[op.op] || op.op || "")}</span><b>${esc(op.title || "")}</b></div>
               ${stateBadge}
             </div>
             ${op.reason ? `<div class="tiny" style="color:var(--dim);margin-top:3px">${esc(op.reason)}</div>` : ""}
@@ -6511,8 +6515,24 @@ async function sendS16DshChat(forcedText) {
     return;
   }
   const wantsModify = /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改/.test(text);
+  const adoptMarks = [];
   if (adopted.length && wantsModify) {
     text = buildS16AdoptMessage(text, adopted);
+    [...__s16DshAdopted].forEach(k => {
+      const [ti, oi] = k.split(":").map(Number);
+      const m = __s16DshMessages[ti];
+      const op = m && Array.isArray(m.operations) ? m.operations[oi] : null;
+      if (!op) return;
+      const targets = (op.targets || []).map((t, tIdx) => {
+        const e = __s16DshEdits.get(`${ti}:${oi}:${tIdx}`) || {};
+        return {
+          name: String(e.name != null ? e.name : (t.name || "")).trim(),
+          dim: String(e.dim != null ? e.dim : (t.dim || "核心功能")).trim() || "核心功能",
+          hint: String(e.hint != null ? e.hint : (t.hint || "")).trim(),
+        };
+      }).filter(t => t.name);
+      adoptMarks.push({ turn: ti, op: oi, targets });
+    });
   }
   if (__s16DshPendingNotices.length) {
     text = `【系统状态更新】\n${__s16DshPendingNotices.splice(0).join("\n")}\n\n${text}`;
@@ -6526,7 +6546,7 @@ async function sendS16DshChat(forcedText) {
   try {
     const d = await api("/api/attr-spec/dsh-chat", {
       method: "POST",
-      body: { config_file: file, message: text, attributes: beforeAttrs, high_price_candidates: hpCands, excluded_attrs: exAttrs },
+      body: { config_file: file, message: text, attributes: beforeAttrs, high_price_candidates: hpCands, excluded_attrs: exAttrs, adopted_marks: adoptMarks },
     });
     if (file !== selFile) return;
     setS16DshBadge(d.dsh_available !== false);

@@ -275,6 +275,62 @@ def _build_step16_prompt(
     )
 
 
+def _mark_step16_adopted(messages: list[dict[str, Any]], marks: list[Any], ts: str) -> list[dict[str, Any]]:
+    """Persist adopted flags (and edited targets) on previously returned suggestion operations."""
+    marks_by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    for mk in marks or []:
+        if not isinstance(mk, dict):
+            continue
+        try:
+            ti = int(mk.get("turn"))
+            oi = int(mk.get("op"))
+        except (TypeError, ValueError):
+            continue
+        marks_by_key[(ti, oi)] = mk
+    if not marks_by_key:
+        return [dict(m) if isinstance(m, dict) else m for m in messages]
+    out: list[dict[str, Any]] = []
+    for ti, m in enumerate(messages):
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        mm = dict(m)
+        ops = mm.get("operations")
+        if m.get("role") == "assistant" and isinstance(ops, list):
+            new_ops = []
+            changed = False
+            for oi, op in enumerate(ops):
+                mk = marks_by_key.get((ti, oi))
+                if mk is None or not isinstance(op, dict):
+                    new_ops.append(op)
+                    continue
+                opn = dict(op)
+                opn["adopted"] = True
+                opn["adopted_at"] = ts
+                raw_targets = mk.get("targets")
+                if isinstance(raw_targets, list):
+                    targets = []
+                    for t in raw_targets:
+                        if not isinstance(t, dict):
+                            continue
+                        name = str(t.get("name") or "").strip()
+                        if not name:
+                            continue
+                        targets.append({
+                            "name": name,
+                            "dim": str(t.get("dim") or "核心功能").strip() or "核心功能",
+                            "hint": str(t.get("hint") or "").strip(),
+                        })
+                    if targets:
+                        opn["targets"] = targets
+                new_ops.append(opn)
+                changed = True
+            if changed:
+                mm["operations"] = new_ops
+        out.append(mm)
+    return out
+
+
 def run_step16_dsh_chat(
     cat_root: Path,
     cat: str,
@@ -283,6 +339,7 @@ def run_step16_dsh_chat(
     *,
     high_price_candidates: list[dict[str, Any]] | None = None,
     excluded_attrs: list[Any] | None = None,
+    adopted_marks: list[Any] | None = None,
     config_values: dict | None = None,
     invoker: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -332,7 +389,10 @@ def run_step16_dsh_chat(
         "usage": raw_res.get("usage") or {},
         "created_at": ts,
     }
-    messages = list(state["messages"]) + [user_turn, asst_turn]
+    messages = list(state["messages"])
+    if mode == "apply" and isinstance(adopted_marks, list) and adopted_marks:
+        messages = _mark_step16_adopted(messages, adopted_marks, ts)
+    messages = messages + [user_turn, asst_turn]
     saved = _save_chat_state(cat_root, {"session_id": new_sid, "messages": messages})
     return {
         "ok": True,

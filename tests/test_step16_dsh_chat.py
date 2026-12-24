@@ -181,3 +181,59 @@ def test_step16_dsh_chat_injects_review_acceptance_excluded_and_evidence(tmp_pat
     assert "高度调节结构 ↔ 支架高度调节" in p
     assert "控制方式与造型混排" in p
     assert "阻断 1 项" in p and "单次加水续航天数" in p and "悬空跨属性规则 1 条" in p
+
+
+def test_step16_adopted_marks_persist_and_lock_suggestion(tmp_path):
+    """勾选采纳后后端在历史建议操作上持久化 adopted 状态与编辑后的 targets。"""
+    cat_root = tmp_path / "Cat-US"
+    cat_root.mkdir()
+    attrs = [{"name": "出水模式", "dim": "核心功能", "hint": "多选：感应/定时/喷泉/瀑布"}]
+    calls = {"n": 0}
+
+    def fake_invoker(prompt, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            payload = {
+                "mode": "advise",
+                "reply": "建议拆分出水模式",
+                "operations": [{
+                    "op": "split",
+                    "title": "拆分出水模式",
+                    "sources": ["出水模式"],
+                    "targets": [
+                        {"name": "出水控制方式", "dim": "核心功能", "hint": "原 hint A"},
+                        {"name": "出水口形态", "dim": "结构与规格", "hint": "原 hint B"},
+                    ],
+                }],
+            }
+        else:
+            payload = {
+                "mode": "apply",
+                "reply": "已按采纳意见修改",
+                "operations": [{
+                    "op": "split",
+                    "title": "拆分出水模式",
+                    "sources": ["出水模式"],
+                    "targets": [
+                        {"name": "出水控制方式", "dim": "核心功能", "hint": "编辑 hint A"},
+                        {"name": "出水口形态", "dim": "结构与规格", "hint": "编辑 hint B"},
+                    ],
+                }],
+            }
+        return {"session_id": "s16-mark", "text": json.dumps(payload, ensure_ascii=False), "usage": {}}
+
+    r1 = run_step16_dsh_chat(cat_root, "Cat-US", "先给建议", attrs, invoker=fake_invoker)
+    assert r1["messages"][1]["operations"][0].get("adopted") is not True
+    r2 = run_step16_dsh_chat(
+        cat_root, "Cat-US", "采纳这些意见", attrs, invoker=fake_invoker,
+        adopted_marks=[{"turn": 1, "op": 0, "targets": [
+            {"name": "出水控制方式", "dim": "核心功能", "hint": "编辑 hint A"},
+            {"name": "出水口形态", "dim": "结构与规格", "hint": "编辑 hint B"},
+        ]}],
+    )
+    op = r2["messages"][1]["operations"][0]
+    assert op["adopted"] is True and op.get("adopted_at")
+    assert op["targets"][0]["hint"] == "编辑 hint A"
+    assert op["targets"][1]["hint"] == "编辑 hint B"
+    loaded = load_step16_dsh_chat(cat_root)
+    assert loaded["messages"][1]["operations"][0]["adopted"] is True

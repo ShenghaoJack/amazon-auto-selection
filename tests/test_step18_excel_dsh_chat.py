@@ -770,3 +770,49 @@ def test_dsh_chat_accepts_large_adopted_suggestions_message(tmp_path: Path):
     assert res["mode"] == "apply"
     assert res["proposal"] is not None
     assert res["changed_cells"] == 2
+
+
+def test_dsh_chat_adopt_marks_persist_on_suggestions(tmp_path: Path):
+    """采纳后持久化 suggestions[].adopted=True 与编辑文本/值映射，未采纳建议保持未标记。"""
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+    base = state["version"]
+    calls = {"n": 0}
+
+    def fake_runner(prompt, *, session_id=None, cwd=None, config_values=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            payload = {
+                "mode": "advise",
+                "reply": "建议如下",
+                "suggestions": [
+                    {"attribute": "材质", "text": "原建议", "value_maps": {"304不锈钢": "不锈钢"}},
+                    {"attribute": "水箱容量", "text": "容量建议", "value_maps": {"2500ml": "2.5L"}},
+                ],
+            }
+        else:
+            payload = {
+                "mode": "apply",
+                "reply": "已按采纳建议生成预览",
+                "value_maps": {"材质": {"304不锈钢": "不锈钢"}},
+            }
+        return {"session_id": "s18-mark", "text": json.dumps(payload, ensure_ascii=False), "usage": {}}
+
+    r1 = run_dsh_chat_turn(ws, "先给建议", expected_version=base, runner=fake_runner)
+    assert r1["suggestions"][0].get("adopted") is not True
+    assert len(r1["suggestions"]) == 2
+    r2 = run_dsh_chat_turn(
+        ws, "采纳材质建议", expected_version=base, runner=fake_runner,
+        adopt_marks=[{
+            "turn": 1, "suggestion": 0, "text": "用户编辑后的材质建议",
+            "value_maps": {"304不锈钢": "不锈钢"},
+        }],
+    )
+    assert r2["proposal"] is not None
+    advice = r2["messages"][1]["suggestions"]
+    assert advice[0]["adopted"] is True and advice[0]["adopted_at"]
+    assert advice[0]["text"] == "用户编辑后的材质建议"
+    assert advice[1].get("adopted") is not True
+    saved = load_dsh_chat_state(ws)
+    assert saved["messages"][1]["suggestions"][0]["adopted"] is True
+    assert saved["messages"][1]["suggestions"][1].get("adopted") is not True

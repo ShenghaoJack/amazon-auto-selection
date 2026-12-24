@@ -781,21 +781,24 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         });
       }
       const ed = __s18SugEdits.get(key);
-      const adopted = __s18SugAdopted.has(key);
+      const persistedAdopted = s.adopted === true;
+      if (persistedAdopted) __s18SugAdopted.delete(key);
+      const adopted = !persistedAdopted && __s18SugAdopted.has(key);
+      const locked = persistedAdopted ? "disabled" : "";
       const mapRows = ed.maps.length
         ? ed.maps.map((p, mi) => `<div class="s18-sug-map-row">
-            <input data-s18-sug-map="${key}:${mi}:from" value="${esc(p.from)}" placeholder="旧值" aria-label="${esc(s.attribute)}旧值">
+            <input data-s18-sug-map="${key}:${mi}:from" value="${esc(p.from)}" placeholder="旧值" aria-label="${esc(s.attribute)}旧值" ${locked}>
             <span>→</span>
-            <input data-s18-sug-map="${key}:${mi}:to" value="${esc(p.to)}" placeholder="建议新值" aria-label="${esc(s.attribute)}建议新值">
-            <button type="button" class="s18-sug-del" data-s18-sug-del-map="${key}:${mi}" title="删除该取值映射">×</button>
+            <input data-s18-sug-map="${key}:${mi}:to" value="${esc(p.to)}" placeholder="建议新值" aria-label="${esc(s.attribute)}建议新值" ${locked}>
+            ${persistedAdopted ? "" : `<button type="button" class="s18-sug-del" data-s18-sug-del-map="${key}:${mi}" title="删除该取值映射">×</button>`}
           </div>`).join("")
         : `<div class="s18-help" style="margin:0 0 3px">暂无取值映射，可在左侧建议文本中说明</div>`;
       const cellRows = ed.cell_edits.length
         ? `<div class="s18-sug-cell-label">逐行修正（ASIN / 行 → 建议值）</div>` + ed.cell_edits.map((ce, ci) => `<div class="s18-sug-cell-row">
-            <input data-s18-sug-cell="${key}:${ci}:asin" value="${esc(ce.asin || ce.row_id)}" placeholder="ASIN / 行" aria-label="ASIN或行号">
+            <input data-s18-sug-cell="${key}:${ci}:asin" value="${esc(ce.asin || ce.row_id)}" placeholder="ASIN / 行" aria-label="ASIN或行号" ${locked}>
             <span>→</span>
-            <input data-s18-sug-cell="${key}:${ci}:value" value="${esc(ce.value)}" placeholder="建议值" aria-label="逐行建议值">
-            <button type="button" class="s18-sug-del" data-s18-sug-del-cell="${key}:${ci}" title="删除该逐行修正">×</button>
+            <input data-s18-sug-cell="${key}:${ci}:value" value="${esc(ce.value)}" placeholder="建议值" aria-label="逐行建议值" ${locked}>
+            ${persistedAdopted ? "" : `<button type="button" class="s18-sug-del" data-s18-sug-del-cell="${key}:${ci}" title="删除该逐行修正">×</button>`}
           </div>`).join("")
         : "";
       const rejudgeSummary = ed.rejudge_requests.length
@@ -804,13 +807,15 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
             return [attrs, r.scope || "", r.requirement || ""].filter(Boolean).join(" · ");
           }).join("；").slice(0, 260))}</div>`
         : "";
-      return `<tr class="${adopted ? "is-adopted" : ""}" data-s18-sug-row="${key}">
-        <td><label class="s18-sug-check"><input type="checkbox" data-s18-sug-adopt="${key}" ${adopted ? "checked" : ""}>采纳</label></td>
-        <td><div class="s18-sug-attr">${esc(s.attribute)}</div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行</div></td>
-        <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="6" placeholder="该属性的诊断/规则/边界/人工确认点">${esc(ed.text)}</textarea></td>
+      return `<tr class="${persistedAdopted ? "is-adopted is-locked" : (adopted ? "is-adopted" : "")}" data-s18-sug-row="${key}" data-s18-sug-persisted="${persistedAdopted ? "1" : "0"}">
+        <td>${persistedAdopted
+          ? `<label class="s18-sug-check is-locked" title="该建议已采纳并应用，不可再次勾选"><input type="checkbox" checked disabled>已采纳</label>`
+          : `<label class="s18-sug-check"><input type="checkbox" data-s18-sug-adopt="${key}" ${adopted ? "checked" : ""}>${adopted ? "已勾选" : "采纳"}</label>`}</td>
+        <td><div class="s18-sug-attr">${esc(s.attribute)} <span class="s18-sug-status ${persistedAdopted ? "adopted" : "pending"}">${persistedAdopted ? "已采纳" : "未采纳"}</span></div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行</div></td>
+        <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="6" placeholder="该属性的诊断/规则/边界/人工确认点" ${persistedAdopted ? "readonly" : ""}>${esc(ed.text)}</textarea></td>
         <td>
           ${mapRows}
-          <button type="button" class="s18-sug-add" data-s18-sug-add-map="${key}">＋ 添加取值映射</button>
+          ${persistedAdopted ? "" : `<button type="button" class="s18-sug-add" data-s18-sug-add-map="${key}">＋ 添加取值映射</button>`}
           ${cellRows}
           ${rejudgeSummary}
         </td>
@@ -856,6 +861,43 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       }));
       out.push({
         attribute: s.attribute,
+        text: String(ed.text || "").trim(),
+        value_maps: maps,
+        cell_edits: cellEdits,
+        rejudge_requests: ed.rejudge_requests || [],
+      });
+    });
+    return out;
+  }
+
+  function collectS18AdoptMarks() {
+    const msgs = gridData?.chat?.messages || [];
+    const out = [];
+    [...__s18SugAdopted].map(k => {
+      const [ti, si] = k.split(":").map(Number);
+      return { ti, si, k };
+    }).sort((a, b) => a.ti - b.ti || a.si - b.si).forEach(({ ti, si, k }) => {
+      const m = msgs[ti];
+      const s = m && Array.isArray(m.suggestions) ? m.suggestions[si] : null;
+      const ed = __s18SugEdits.get(k);
+      if (!s || !ed || s.adopted === true) return;
+      const maps = {};
+      ed.maps.forEach(p => {
+        const from = String(p.from || "").trim();
+        const to = String(p.to || "").trim();
+        if (from === to) return;
+        maps[from === "(空)" ? "" : from] = to;
+      });
+      const cellEdits = ed.cell_edits.filter(ce => String(ce.value || "").trim() !== "" && String(ce.asin || ce.row_id || "").trim()).map(ce => ({
+        asin: String(ce.asin || "").trim().toUpperCase(),
+        row_id: String(ce.row_id || "").trim(),
+        attribute: String(ce.attribute || s.attribute || "").trim(),
+        value: String(ce.value || "").trim(),
+        reason: String(ce.reason || "").trim(),
+      }));
+      out.push({
+        turn: ti,
+        suggestion: si,
         text: String(ed.text || "").trim(),
         value_maps: maps,
         cell_edits: cellEdits,
@@ -1041,12 +1083,13 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
     const wantsModify = /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改/.test(msg);
     const sendMsg = (adopted.length && wantsModify) ? buildS18AdoptMessage(msg, adopted) : msg;
+    const adoptMarks = (adopted.length && wantsModify) ? collectS18AdoptMarks() : [];
     chatSending = true;
     controls();
     const statusEl = q("#s18ChatStatus");
     if (statusEl) statusEl.textContent = "正在发送给 DeepSeek Harness CLI…";
     try {
-      const r = await post("dsh-chat", { message: sendMsg, selected_attrs: activeSugAttr ? [activeSugAttr] : [] });
+      const r = await post("dsh-chat", { message: sendMsg, selected_attrs: activeSugAttr ? [activeSugAttr] : [], adopt_marks: adoptMarks });
       chatPending = null;
       renderChatLog();
       renderExcelGrid();

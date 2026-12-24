@@ -128,6 +128,13 @@
 .s18-sug-table tr.is-adopted{background:rgba(94,234,212,.07)}
 .s18-sug-check{display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:#7dd3fc;font-weight:600;user-select:none}
 .s18-sug-check input{accent-color:#5eead4;cursor:pointer}
+.s18-sug-check.is-locked{color:#6ee7b7;cursor:default}
+.s18-sug-check.is-locked input{cursor:default;opacity:.85}
+.s18-sug-status{display:inline-block;margin-left:5px;padding:0 5px;border-radius:999px;font-size:10.5px;font-weight:600;vertical-align:middle}
+.s18-sug-status.adopted{color:#6ee7b7;border:1px solid rgba(52,211,153,.45);background:rgba(52,211,153,.1)}
+.s18-sug-status.pending{color:#fbbf24;border:1px solid rgba(251,191,36,.4);background:rgba(251,191,36,.08)}
+.s18-sug-table tr.is-locked{background:rgba(52,211,153,.075)}
+.s18-sug-table tr.is-locked .s18-sug-text,.s18-sug-table tr.is-locked .s18-sug-map-row input,.s18-sug-table tr.is-locked .s18-sug-cell-row input{opacity:.9;background:rgba(2,6,23,.35)}
 .s18-sug-attr{font-weight:700;color:var(--txt);word-break:break-word}
 .s18-sug-text{width:100%;box-sizing:border-box;min-height:140px;height:auto;max-height:360px;resize:vertical;overflow:auto;background:rgba(7,10,18,.55);border:1px solid rgba(255,255,255,.14);border-radius:6px;color:var(--txt-2);font:12.5px/1.7 inherit;padding:8px 10px}
 .s18-sug-text:focus,.s18-sug-map-row input:focus,.s18-sug-cell-row input:focus{border-color:rgba(122,162,255,.65);outline:none;box-shadow:0 0 0 2px rgba(122,162,255,.15)}

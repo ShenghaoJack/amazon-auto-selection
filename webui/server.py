@@ -5696,6 +5696,7 @@ class Handler(BaseHTTPRequestHandler):
             body.get("attributes") if isinstance(body.get("attributes"), list) else [],
             high_price_candidates=body.get("high_price_candidates") if isinstance(body.get("high_price_candidates"), list) else None,
             excluded_attrs=body.get("excluded_attrs") if isinstance(body.get("excluded_attrs"), list) else None,
+            adopted_marks=body.get("adopted_marks") if isinstance(body.get("adopted_marks"), list) else None,
             config_values=cfg_vals,
         )
 
