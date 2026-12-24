@@ -364,6 +364,56 @@ def test_attr_spec_requires_cat(server, ws_tmp):
         h._api_attr_spec_save({"config_file": "config.yaml", "attributes": [{"name": "x"}]})
 
 
+def test_save_split_target_allowed_after_old_alias_owner_removed(server, ws_tmp):
+    """回归：DSH split 把旧属性换成旧 alias 同名的新属性后，旧 spec 的别名不应再挡保存。"""
+    _mk(ws_tmp)
+    old_hint = (
+        "形态：单选；按是否支持抬高或档位调节判定；取值：固定高度 / 多档可调 / 加高支架 / 不可调 / "
+        "3档可调 / 4档可调 / 4档高度可调 / 3档可调高度；未明确/空白填未明确"
+    )
+    _write_spec(ws_tmp, [
+        {"name": "饮水高度带调性", "hint": old_hint, "dim": "结构与规格", "source": "llm",
+         "modified": False, "runs": 3, "aliases": ["饮水高度可调性"]},
+        {"name": "饮水台高度", "hint": "形态：数值；单一单位：in；记录饮水面离地高度，未标注填未明确",
+         "dim": "结构与规格", "source": "llm", "modified": False, "runs": 3},
+    ])
+    h = _handler(server)
+    rev = h._api_attr_spec(_file_q())["revision"]
+    new_hint = (
+        "形态：单选（闭集：固定高度/多档可调/加高支架；缺失填未明确）。"
+        "边界：档位数归「高度调节档数」；离地高度数值归「饮水台高度」"
+    )
+    count_hint = (
+        "形态：数值；单一单位：档（输出须带单位 档）；记录多档可调支架/升降结构的档位数量，"
+        "如3档、4档；范围规则：保留区间（如 lo-hi）"
+    )
+    old_attr = {"name": "饮水高度带调性", "hint": old_hint, "dim": "结构与规格"}
+    platform = {"name": "饮水台高度",
+                "hint": "形态：数值；单一单位：in；记录饮水面离地高度，未标注填未明确",
+                "dim": "结构与规格"}
+
+    # 旧属性还在提交里 → 同名 alias 仍按重复建列拦截
+    with pytest.raises(ValueError, match="同义别名"):
+        h._api_attr_spec_save({
+            "config_file": f"data/{CAT}/config.yaml", "expected_revision": rev,
+            "attributes": [old_attr, platform,
+                           {"name": "饮水高度可调性", "hint": new_hint, "dim": "结构与规格"}],
+        })
+
+    # split：旧属性被移除，新目标是旧 alias 同名 → 放行
+    saved = h._api_attr_spec_save({
+        "config_file": f"data/{CAT}/config.yaml", "expected_revision": rev,
+        "attributes": [
+            {"name": "饮水高度可调性", "hint": new_hint, "dim": "结构与规格", "is_new": True},
+            {"name": "高度调节档数", "hint": count_hint, "dim": "结构与规格", "is_new": True},
+            platform,
+        ],
+    })
+    assert saved["ok"] is True and saved["count"] == 3
+    disk = json.loads(_spec_path(ws_tmp).read_text(encoding="utf-8"))
+    assert {a["name"] for a in disk["attributes"]} == {"饮水高度可调性", "高度调节档数", "饮水台高度"}
+
+
 def test_save_preserves_is_new_for_manually_added_attribute(server, ws_tmp):
     """回归：手动新增或高价候选一键加入的属性保存后仍保留 is_new=True。"""
     _mk(ws_tmp)

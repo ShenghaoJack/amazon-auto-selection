@@ -5511,6 +5511,24 @@ class Handler(BaseHTTPRequestHandler):
         prev_attrs = step16_attributes((previous_spec or {}).get("attributes"))
         prev_by_name = {a["name"]: a for a in prev_attrs}
         from tools.attr_stability.feature_groups import iter_attribute_refs
+        # 2026-12-24 local hotfix(ca6dfef): DSH 的 split/merge 会把旧属性从提交表里
+        # 移除，然后新建目标名；目标名可能正好是旧属性的 aliases。原逻辑仍按上一版
+        # spec 的别名拦截，导致 51 条已应用的建议保存失败（例如旧「饮水高度带调性」
+        # 被拆成「饮水高度可调性」+「高度调节档数」后，新名被旧别名挡住）。
+        # 仅当旧属性在本次提交里已经不存在（被删/改名/split）时才放行；
+        # 旧属性仍保留时，继续拦截真正的重复建列。
+        incoming_attr_names: set[str] = set()
+        for _it in raw:
+            if not isinstance(_it, dict):
+                continue
+            _nm = str(_it.get("name") or "").strip()
+            if _nm:
+                incoming_attr_names.add(_nm)
+            for _ch in _it.get("group_members") or []:
+                if isinstance(_ch, dict):
+                    _cn = str(_ch.get("name") or "").strip()
+                    if _cn:
+                        incoming_attr_names.add(_cn)
         for child in iter_attribute_refs(prev_attrs):
             prev_by_name.setdefault(child["name"], child)
         prev_top_names = [a["name"] for a in prev_attrs]
@@ -5574,7 +5592,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 # 新增属性若与现有属性的同义别名冲突，直接阻止重复建列
                 for _pn, _pa in prev_by_name.items():
-                    if _pn != name and name in {str(al).strip() for al in (_pa.get("aliases") or []) if str(al).strip()}:
+                    if (_pn != name and _pn in incoming_attr_names
+                            and name in {str(al).strip() for al in (_pa.get("aliases") or []) if str(al).strip()}):
                         raise ValueError(f"属性「{name}」已是现有属性「{_pn}」的同义别名，请勿重复建列")
                 entry = {"name": name, "hint": hint, "source": "manual", "runs": 1, "modified": True}
                 if it.get("is_new") is True:
