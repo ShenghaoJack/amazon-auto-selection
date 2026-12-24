@@ -67,36 +67,6 @@ def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-class SubtaskLogger:
-    """将 14.1–14.6 每步执行细节实时追加写入 `<out_dir>/run.log` 并回显终端。"""
-
-    def __init__(self, log_path, *, echo: bool = True):
-        self.path = Path(log_path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.echo = echo
-
-    def log(self, tag: str, msg: str, level: str = "INFO") -> None:
-        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        line = f"{ts} [{level}] [{tag}] {msg}"
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-            fh.flush()
-        if self.echo:
-            print(line, flush=True)
-
-    def info(self, tag: str, msg: str) -> None:
-        self.log(tag, msg, "INFO")
-
-    def warn(self, tag: str, msg: str) -> None:
-        self.log(tag, msg, "WARN")
-
-    def error(self, tag: str, msg: str) -> None:
-        self.log(tag, msg, "ERROR")
-
-    def bound(self, tag: str):
-        return lambda msg: self.info(tag, msg)
-
-
 def file_sha256(path) -> str:
     p = Path(path)
     if not p.is_file():

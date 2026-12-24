@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import os
 import time
 from pathlib import Path
@@ -13,7 +14,6 @@ from tools.brand_monthly_split.config import (
     OUTPUT_DIR_NAME,
     SPLIT_FILENAME,
     SUBTASK_IDS,
-    SubtaskLogger,
     SubtaskStateStore,
     TaskConfig,
     norm_asin,
@@ -31,6 +31,30 @@ from tools.brand_monthly_split.s14_5_traffic import (
 from tools.brand_monthly_split.s14_6_estimate import run_plan_e_estimation
 
 
+class _MainLoggerBridge:
+    """把 14.x 子任务的 [tag] 风格日志统一写入主 pipeline logger。
+
+    主 logger 同时写 ``20_备份与监控/pipeline-progress.log`` 和控制台，
+    因此 14.1–14.6 的细节会出现在前端「实时日志」里，不再另写
+    ``14_品牌扩搜月度拆分/run.log``。
+    """
+
+    def __init__(self, logger: logging.Logger):
+        self._logger = logger
+
+    def info(self, tag: str, msg: str) -> None:
+        self._logger.info("[%s] %s", tag, msg)
+
+    def warn(self, tag: str, msg: str) -> None:
+        self._logger.warning("[%s] %s", tag, msg)
+
+    def error(self, tag: str, msg: str) -> None:
+        self._logger.error("[%s] %s", tag, msg)
+
+    def bound(self, tag: str):
+        return lambda msg: self.info(tag, msg)
+
+
 def run_step14_branch(ctx) -> Path:
     """兼容主表导出后的旧调用，只返回计划路径。实际采集由编排器在 15 确认后启动。"""
     return Path(ctx.paths.cat_root) / OUTPUT_DIR_NAME / SPLIT_FILENAME
@@ -42,7 +66,10 @@ def run_branch_step(ctx, sid: str, *, before_run=None) -> dict:
         raise ValueError(f"未知扩搜子任务 {sid}")
     branch = BranchRun(ctx)
     branch.begin(sid, explicit=True, before_run=before_run)
-    return run_isolated_pipeline(branch.cfg, only=sid, live=True, live_ctx=ctx, resume=False)[sid]
+    return run_isolated_pipeline(
+        branch.cfg, only=sid, live=True, live_ctx=ctx, resume=False,
+        logger=getattr(ctx, "log", None),
+    )[sid]
 
 
 def collect_after_review(ctx, *, reuse_completed=False, log=None) -> Path:
@@ -62,7 +89,8 @@ def collect_after_review(ctx, *, reuse_completed=False, log=None) -> Path:
         )
         branch.begin(start)
         result = run_isolated_pipeline(
-            branch.cfg, from_subtask=start, live=True, live_ctx=ctx, resume=same_branch_resume
+            branch.cfg, from_subtask=start, live=True, live_ctx=ctx, resume=same_branch_resume,
+            logger=getattr(ctx, "log", None),
         )
         path = Path(result["14.6"]["files"]["monthly_workbook"])
     else:
@@ -215,10 +243,9 @@ def run_isolated_pipeline(
     expand_dir: str | Path | None = None,
     monthly_ss_dir: str | Path | None = None,
     monthly_traffic_dir: str | Path | None = None,
-    logger: SubtaskLogger | None = None,
-    echo_log: bool = True,
+    logger: logging.Logger | None = None,
 ) -> dict:
-    """按 14.1→14.6 执行隔离月度拆分；支持详细 run.log、在线适配器绑定与断点续跑。"""
+    """按 14.1→14.6 执行隔离月度拆分；详细日志统一写主 logger（pipeline-progress.log）。"""
     if only and only not in SUBTASK_IDS:
         raise ValueError(f"未知子任务 {only}，可选: {SUBTASK_IDS}")
     if from_subtask and from_subtask not in SUBTASK_IDS:
@@ -227,7 +254,10 @@ def run_isolated_pipeline(
     out_dir = cfg.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     store = SubtaskStateStore(out_dir)
-    log_obj = logger or SubtaskLogger(out_dir / "run.log", echo=echo_log)
+    if logger is None:
+        from core.logger import setup_logger
+        logger = setup_logger(str(Path(cfg.cat_root) / "20_备份与监控" / "pipeline-progress.log"))
+    log_obj = _MainLoggerBridge(logger)
     fresh = live and not resume
 
     if only:

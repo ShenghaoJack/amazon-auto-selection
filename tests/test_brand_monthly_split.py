@@ -625,8 +625,10 @@ def test_14_6_plan_e_math_tiers_rounding_and_12m_workbook(tmp_path):
     only_res = run_isolated_pipeline(cfg, only="14.6")
     assert "14.6" in only_res
 
-    run_log_path = cfg.out_dir / "run.log"
+    # 2026-12-24: 14.x 日志已并入主 pipeline-progress.log，不再另写 run.log。
+    run_log_path = Path(cfg.cat_root) / "20_备份与监控" / "pipeline-progress.log"
     assert run_log_path.is_file()
+    assert not (cfg.out_dir / "run.log").exists()
     log_txt = run_log_path.read_text(encoding="utf-8")
     for tag in ("[RUNNER]", "[14.1]", "[14.2]", "[14.3]", "[14.4]", "[14.5]", "[14.6]"):
         assert tag in log_txt
@@ -1811,5 +1813,4 @@ def test_step10_extract_page_brand_and_s14_3_retry_review(tmp_path):
     assert (len(res2["verified"]), len(res2["excluded"]), len(res2["review"])) == (3, 1, 0)
     by_asin = {r["input_asin"]: r for r in res2["verified"]}
     assert by_asin["B0DIRTYBC01"]["page_brand"] == "GIOTOHUN"
-
 

@@ -232,7 +232,9 @@ def test_reset_removes_registered_products_but_preserves_sources(branch):
     assert user_file.read_bytes() == b"manual" and raw.read_bytes() == b"source"
     assert (root / STEP14_XLSX_REL).exists() and (root / "15_选品报告确认.json").exists()
     assert (work / "parent_child_map.json").exists()
-    assert (work / "run.log").exists()
+    # 2026-12-24: 14.x 日志统一写主 pipeline-progress.log（不再写 work/run.log）。
+    assert not (work / "run.log").exists()
+    assert (root / "20_备份与监控" / "pipeline-progress.log").exists()
     assert json.loads((work / STATE_FILE_NAME).read_text(encoding="utf8"))["subtasks"]["14.4"]["status"] == "PENDING"
     runner.collect_after_review(ctx)
     assert [m.call_count for m in calls] == [1, 1, 2, 2]
