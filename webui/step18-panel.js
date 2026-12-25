@@ -753,12 +753,12 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
   }
 
   function autoGrowS18SugTextareas() {
-    qa(".s18-sug-text").forEach(el => {
-      if (!el) return;
-      el.style.height = "auto";
-      const h = Math.min(360, Math.max(140, Number(el.scrollHeight || 0) + 2));
-      el.style.height = h + "px";
-    });
+    // 只读取一次布局：此前每个 textarea 交替写 height=auto、读 scrollHeight，
+    // 95 条建议会强制 95 次整页重排，点发送/确认时把主线程卡成“页面无响应”。
+    const els = [...qa(".s18-sug-text")];
+    els.forEach(el => { el.style.height = "auto"; });
+    const heights = els.map(el => Math.min(360, Math.max(140, Number(el.scrollHeight || 0) + 2)));
+    els.forEach((el, i) => { el.style.height = heights[i] + "px"; });
   }
 
   function renderS18Suggestions(suggestions, ti) {
@@ -929,14 +929,29 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       log.innerHTML = `<div class="s18-chat-empty">在下方输入框发送自然语言要求，或直接点击「先给建议」让 CLI 先诊断且不改表；也可点击上方 Excel 表格的任意属性表头将标准化建议一键复制过来。例如：<br>• 点击「先给建议」看一轮诊断 → 确认后回复「按上面执行」生成修改预览<br>• 直接说「把『材质』中的 304不锈钢/不锈钢统一为『不锈钢』，同时把『水箱容量』全部统一为 L 单位」，生成预览后点击确认应用<br>• 逐行核查「整机结构形态」第1/2/3次分歧的商品，结合标题、五点描述和图片链接重新判定</div>`;
       return;
     }
+    // 多轮对话后历史建议/唯一值 diff 会累积到数万 DOM 节点（实测 4.3 万）。
+    // 只展开最后一条 assistant 结果和最一轮 advise 建议；历史消息保留正文
+    // 与操作摘要，不再为每一轮都重建完整映射/预览表。否则每次发送或确认
+    // 预览都要同步重建整页，Chrome 会报“页面无响应”。
+    let lastAssistantIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i] && msgs[i].role === "assistant") { lastAssistantIdx = i; break; }
+    }
+    let lastAdviceIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const mm = msgs[i] || {};
+      if (mm.role === "assistant" && String(mm.mode || "").toLowerCase() === "advise"
+          && Array.isArray(mm.suggestions) && mm.suggestions.length) { lastAdviceIdx = i; break; }
+    }
     log.innerHTML = msgs.map((m, idx) => {
       if (m.role === "user") {
         return `<div class="s18-dsh-turn user"><div class="s18-dsh-bubble">${esc(m.text || "")}</div></div>`;
       }
       const isPending = Boolean(chatPending?.id && m.proposal_id && chatPending.id === m.proposal_id);
-      const diffs = isPending ? (chatPending.unique_value_diff || []) : (m.unique_value_diff || []);
-      const cells = isPending ? (chatPending.cell_preview || []) : (m.cell_preview || []);
-      const dels = isPending ? (chatPending.deleted_rows || []) : (m.deleted_rows || []);
+      const detailed = isPending || idx === lastAssistantIdx || idx === lastAdviceIdx;
+      const diffs = detailed ? (isPending ? (chatPending.unique_value_diff || []) : (m.unique_value_diff || [])) : [];
+      const cells = detailed ? (isPending ? (chatPending.cell_preview || []) : (m.cell_preview || [])) : [];
+      const dels = detailed ? (isPending ? (chatPending.deleted_rows || []) : (m.deleted_rows || [])) : [];
       const isAdvice = String(m.mode || "").toLowerCase() === "advise";
       const actionsHtml = isPending
         ? `<div class="s18-dsh-actions">
@@ -954,7 +969,8 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         <div class="s18-dsh-avatar">DS</div>
         <div class="s18-dsh-bubble is-full">
           <div class="s18-dsh-reply-text">${esc(m.text || "")}</div>
-          ${Array.isArray(m.suggestions) && m.suggestions.length ? renderS18Suggestions(m.suggestions, idx) : ""}
+          ${!detailed && Array.isArray(m.suggestions) && m.suggestions.length ? `<div class="s18-help">历史建议（${m.suggestions.length} 个属性）已折叠；只展开最新一轮建议与最新一条结果。</div>` : ""}
+          ${detailed && Array.isArray(m.suggestions) && m.suggestions.length ? renderS18Suggestions(m.suggestions, idx) : ""}
           ${renderUniqueDiffMarkup(diffs)}
           ${renderInlineDiffExcelMarkup(cells, dels)}
           ${actionsHtml}
@@ -1004,7 +1020,6 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       renderAttrSuggestion(activeSugAttr);
       renderExcelGrid();
       renderChatLog();
-      renderChatDiff();
       controls();
     } catch (e) {
       if (epoch === generation) {
@@ -1051,7 +1066,6 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
           ? `预览已生成（${chatPending.changed_cells} 格），请核对改动前后唯一值后确认应用。`
           : (resultMode === "advise" ? "已给出建议（未修改表格）；如需执行请回复确认，例如「按上面执行」。" : "已回复（无单元格变更）。");
         renderChatLog();
-        renderChatDiff();
         renderExcelGrid();
       } else {
         if (statusEl) statusEl.textContent = `失败：${job.message || job.status}`;
@@ -1268,7 +1282,6 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         resetS18SugState();
         if (gridData) gridData.chat = { session_id: "", messages: [] };
         renderChatLog();
-        renderChatDiff();
         renderExcelGrid();
         const statusEl = q("#s18ChatStatus");
         if (statusEl) statusEl.textContent = "已开启新会话";
