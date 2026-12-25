@@ -1310,6 +1310,7 @@ def _execute_multimodal_rejudge(
                     "value": new_val,
                     "source": src,
                     "reason": basis,
+                    "_origin": "multimodal_rejudge",
                 })
         return rid, edits, ""
 
@@ -1496,6 +1497,26 @@ def compile_dsh_proposal(
             for trow in targets:
                 cur_val = cell_value((trow["attributes"].get(attr_name) or {}).get("value")).strip()
                 if cur_val != new_val:
+                    # 用户口径（2026-12-25）：某个旧值已被 value_maps 明确指定目标时，
+                    # 多模态重判不得覆盖它。重判独立成轮后通常不会同时出现两个字段；
+                    # 这里再留一道确定性防线，防手工/旧接口把两者拼在同一轮。
+                    # 这里 trow 可能刚被 value_maps 改过；冲突判断要用映射前
+                    # 的原始值，才能找到“旧值→映射目标”这条明确映射。
+                    before_row = row_by_id.get(trow["id"]) or {}
+                    before_val = cell_value(
+                        (before_row.get("attributes") or {}).get(attr_name, {}).get("value")
+                    ).strip()
+                    mapped_target = (applied_value_maps.get(attr_name) or {}).get(before_val)
+                    if (str(item.get("_origin") or "") == "multimodal_rejudge"
+                            and mapped_target is not None and mapped_target != new_val):
+                        warnings.append({
+                            "attribute": attr_name,
+                            "reason": (
+                                f"重判结果「{new_val}」与已采纳的 value_maps "
+                                f"「{cur_val}→{mapped_target}」冲突，已保留映射目标"
+                            ),
+                        })
+                        continue
                     trow["attributes"][attr_name] = {
                         "value": new_val,
                         "source": str(item.get("source") or "DeepSeek CLI对话").strip(),
@@ -1747,6 +1768,7 @@ def run_dsh_chat_turn(
 
     parsed = extract_json_object(raw_text)
     mode = "advise"
+    rejudge_only = False
     valid_attrs = {a["name"] for a in current.get("attributes") or []}
     if parsed is None:
         compiled = {
@@ -1802,9 +1824,25 @@ def run_dsh_chat_turn(
                 )
                 if int(load_dsh_chat_state(workspace).get("generation") or 0) != start_generation:
                     return _reset_response()
-                if rejudge_edits:
-                    existing_edits = list(parsed.get("cell_edits") or []) if isinstance(parsed.get("cell_edits"), list) else []
-                    parsed = {**parsed, "cell_edits": [*existing_edits, *rejudge_edits]}
+                # 2026-12-25 用户口径「先重判、后映射」：同一轮里如果带
+                # rejudge_requests，就只执行多模态逐行重判；本轮模型返回的
+                # value_maps / 手工 cell_edits 一律先不应用（避免重判结果覆盖
+                # 已采纳映射，也避免把基于重判前旧唯一值的映射套到新值上）。
+                # 用户确认重判预览应用后，应重新要一轮针对最新唯一值的映射建议。
+                # 注意：这类只重判轮不能把 suggestions 标成 adopted（映射尚未执行）。
+                rejudge_only = True
+                parsed = {
+                    "mode": "apply",
+                    "reply": (
+                        "按「先重判、后映射」本轮只提交逐行多模态重判结果，未应用任何 "
+                        "value_maps / cell_edits。请先确认本预览；确认后再重新给一轮建议，"
+                        "基于重判后的最新唯一值生成映射。"
+                    ),
+                    "value_maps": {},
+                    "cell_edits": rejudge_edits,
+                    "delete_rows": [],
+                    "rejudge_requests": [],
+                }
             compiled = compile_dsh_proposal(workspace, current, msg, parsed, job_id=job_id)
             compiled.setdefault("suggestions", [])
             if extra_warnings:
@@ -1818,7 +1856,7 @@ def run_dsh_chat_turn(
         if int(latest_chat.get("generation") or 0) != start_generation:
             return _reset_response()
         messages = list(latest_chat.get("messages") or [])
-        if mode == "apply" and isinstance(adopt_marks, list) and adopt_marks:
+        if mode == "apply" and not rejudge_only and isinstance(adopt_marks, list) and adopt_marks:
             messages = _mark_s18_suggestions_adopted(messages, adopt_marks, now)
         messages.append({"role": "user", "text": msg, "ts": now})
         messages.append({

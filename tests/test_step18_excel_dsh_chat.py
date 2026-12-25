@@ -16,6 +16,7 @@ from webui.step18_dsh_chat import (
     apply_cell_edit,
     asin_url,
     build_grid_payload,
+    compile_dsh_proposal,
     extract_json_object,
     infer_market,
     load_dsh_chat_state,
@@ -472,6 +473,72 @@ def test_dsh_chat_multimodal_rejudge_uses_title_bullets_and_all_split_image_urls
     assert row1_cell["value"] == "不锈钢"
     assert row1_cell["source"] == "标题+五点+图片"
     assert "主图及附图2" in row1_cell["basis"]
+
+
+def test_dsh_chat_rejudge_runs_as_separate_phase_from_value_maps(tmp_path: Path):
+    """先重判后映射：同一轮响应同时带两者时，只生成重判预览，不套用旧 value_maps。"""
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+    base = state["version"]
+
+    class Vision:
+        def vision(self, prompt, image_urls, **kwargs):
+            return {"attributes": {"材质": {"value": "陶瓷", "source": "标题+五点+图片",
+                                             "basis": "图片显示陶瓷"}}}
+
+        def chat_json(self, prompt, **kwargs):
+            return self.vision(prompt, [])
+
+    def fake_dsh(prompt, *, session_id=None, cwd=None, config_values=None):
+        return {
+            "session_id": "session-mm-split",
+            "usage": {},
+            "text": json.dumps({
+                "mode": "apply",
+                "reply": "同时收到映射与重判",
+                "value_maps": {"水箱容量": {"2500ml": "2.5L"}},
+                "rejudge_requests": [{
+                    "attributes": ["材质"], "scope": "explicit", "row_ids": ["1"],
+                    "requirement": "结合图片重新判定材质",
+                }],
+            }, ensure_ascii=False),
+        }
+
+    out = run_dsh_chat_turn(
+        ws, "执行已采纳建议", expected_version=base,
+        runner=fake_dsh, vision_client=Vision(),
+    )
+    # 只有重判结果进入本轮预览（第1行材质 304不锈钢→陶瓷）
+    assert out["mode"] == "apply"
+    assert out["changed_cells"] == 1
+    assert out["cell_preview"][0]["attribute"] == "材质"
+    assert out["cell_preview"][0]["after"] == "陶瓷"
+    # 同轮的 value_maps 不得在同一轮生效（第2行水箱容量仍是原值）
+    assert not any(d["attribute"] == "水箱容量" for d in out["unique_value_diff"])
+    applied = ws.apply(out["proposal"]["id"], base)
+    assert applied["rows"][0]["attributes"]["材质"]["value"] == "陶瓷"
+    assert applied["rows"][1]["attributes"]["水箱容量"]["value"] == "2500ml"
+
+
+def test_dsh_chat_rejudge_cannot_override_explicit_value_map(tmp_path: Path):
+    """防线：即使有人绕过分流把重判与 value_maps 拼在一起，重判也不得覆盖映射目标。"""
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+    parsed = {
+        "mode": "apply",
+        "reply": "冲突测试",
+        "value_maps": {"材质": {"304不锈钢": "不锈钢"}},
+        "cell_edits": [{
+            "row_id": "1", "attribute": "材质", "value": "陶瓷",
+            "source": "标题+五点+图片", "reason": "重判", "_origin": "multimodal_rejudge",
+        }],
+    }
+    out = compile_dsh_proposal(ws, state, "冲突测试", parsed)
+    assert out["proposal"] is not None
+    after = next(r for r in ws.apply(out["proposal"]["id"], state["version"])["rows"]
+                 if r["id"] == "1")
+    assert after["attributes"]["材质"]["value"] == "不锈钢"
+    assert any("保留映射目标" in w.get("reason", "") for w in out["warnings"])
 
 
 def test_pending_proposal_survives_refresh_and_clears_on_apply_or_discard(tmp_path: Path):
