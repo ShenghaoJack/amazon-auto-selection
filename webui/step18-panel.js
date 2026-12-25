@@ -930,9 +930,9 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       return;
     }
     // 多轮对话后历史建议/唯一值 diff 会累积到数万 DOM 节点（实测 4.3 万）。
-    // 只展开最后一条 assistant 结果和最一轮 advise 建议；历史消息保留正文
-    // 与操作摘要，不再为每一轮都重建完整映射/预览表。否则每次发送或确认
-    // 预览都要同步重建整页，Chrome 会报“页面无响应”。
+    // 默认只显示“上一轮对话”和“最近一轮建议表”（以及其紧邻的用户消息）；
+    // 其他更早的对话整体放进 <details> 折叠。历史轮次不重建完整映射/预览表，
+    // 否则每次发送或确认预览都要同步重建整页，Chrome 会报“页面无响应”。
     let lastAssistantIdx = -1;
     for (let i = msgs.length - 1; i >= 0; i--) {
       if (msgs[i] && msgs[i].role === "assistant") { lastAssistantIdx = i; break; }
@@ -943,12 +943,25 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       if (mm.role === "assistant" && String(mm.mode || "").toLowerCase() === "advise"
           && Array.isArray(mm.suggestions) && mm.suggestions.length) { lastAdviceIdx = i; break; }
     }
-    log.innerHTML = msgs.map((m, idx) => {
+    const visible = new Set();
+    const keepRound = (assistantIdx) => {
+      if (assistantIdx < 0) return;
+      visible.add(assistantIdx);
+      if (assistantIdx > 0 && msgs[assistantIdx - 1] && msgs[assistantIdx - 1].role === "user") {
+        visible.add(assistantIdx - 1);
+      }
+    };
+    keepRound(lastAssistantIdx);
+    keepRound(lastAdviceIdx);
+    msgs.forEach((m, idx) => {
+      if (chatPending?.id && m.proposal_id && chatPending.id === m.proposal_id) keepRound(idx);
+    });
+    const rendered = msgs.map((m, idx) => {
       if (m.role === "user") {
         return `<div class="s18-dsh-turn user"><div class="s18-dsh-bubble">${esc(m.text || "")}</div></div>`;
       }
       const isPending = Boolean(chatPending?.id && m.proposal_id && chatPending.id === m.proposal_id);
-      const detailed = isPending || idx === lastAssistantIdx || idx === lastAdviceIdx;
+      const detailed = visible.has(idx);
       const diffs = detailed ? (isPending ? (chatPending.unique_value_diff || []) : (m.unique_value_diff || [])) : [];
       const cells = detailed ? (isPending ? (chatPending.cell_preview || []) : (m.cell_preview || [])) : [];
       const dels = detailed ? (isPending ? (chatPending.deleted_rows || []) : (m.deleted_rows || [])) : [];
@@ -969,14 +982,26 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         <div class="s18-dsh-avatar">DS</div>
         <div class="s18-dsh-bubble is-full">
           <div class="s18-dsh-reply-text">${esc(m.text || "")}</div>
-          ${!detailed && Array.isArray(m.suggestions) && m.suggestions.length ? `<div class="s18-help">历史建议（${m.suggestions.length} 个属性）已折叠；只展开最新一轮建议与最新一条结果。</div>` : ""}
           ${detailed && Array.isArray(m.suggestions) && m.suggestions.length ? renderS18Suggestions(m.suggestions, idx) : ""}
           ${renderUniqueDiffMarkup(diffs)}
           ${renderInlineDiffExcelMarkup(cells, dels)}
           ${actionsHtml}
         </div>
       </div>`;
-    }).join("");
+    });
+    const parts = [];
+    for (let i = 0; i < msgs.length;) {
+      if (visible.has(i)) {
+        parts.push(rendered[i]);
+        i += 1;
+        continue;
+      }
+      const start = i;
+      while (i < msgs.length && !visible.has(i)) i += 1;
+      const n = i - start;
+      parts.push(`<details class="s18-history-fold"><summary>更早的历史对话 · ${n} 条（已折叠，点击展开）</summary><div class="s18-history-fold-body">${rendered.slice(start, i).join("")}</div></details>`);
+    }
+    log.innerHTML = parts.join("");
 
     log.querySelectorAll("[data-chat-discard]").forEach(btn => {
       btn.onclick = async () => {
