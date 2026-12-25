@@ -118,6 +118,8 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
   function controls() {
     const exporting=exportingFiles.has(file);
     qa("button,input,textarea,select").forEach(el => { el.disabled = active || exporting || el.dataset.unavailable === "true"; });
+    // 已持久化采纳的建议是锁定只读的；controls() 的全局禁用/启用不能把它们的 locked 状态重新打开。
+    qa("#s18ChatLog .is-locked input, #s18ChatLog .is-locked textarea, #s18ChatLog .is-locked button").forEach(el => { el.disabled = true; });
     q("#s18Reload").disabled = false;
     if (!active && !exporting) {
       if (q("#s18Export")) q("#s18Export").disabled = !data?.ready || data.stale || !!(data.export?.filename && !data.export.stale);
@@ -831,6 +833,8 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       }
       const ed = __s18SugEdits.get(key);
       const persistedAdopted = s.adopted === true;
+      const rejudgeOnlyAdopted = persistedAdopted && s.adoption_stage === "rejudge_only";
+      const adoptedLabel = rejudgeOnlyAdopted ? "已采纳（先重判）" : "已采纳";
       if (persistedAdopted) __s18SugAdopted.delete(key);
       const adopted = !persistedAdopted && __s18SugAdopted.has(key);
       const locked = persistedAdopted ? "disabled" : "";
@@ -858,9 +862,9 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         : "";
       return `<tr class="${persistedAdopted ? "is-adopted is-locked" : (adopted ? "is-adopted" : "")}" data-s18-sug-row="${key}" data-s18-sug-persisted="${persistedAdopted ? "1" : "0"}">
         <td>${persistedAdopted
-          ? `<label class="s18-sug-check is-locked" title="该建议已采纳并应用，不可再次勾选"><input type="checkbox" checked disabled>已采纳</label>`
+          ? `<label class="s18-sug-check is-locked" title="${rejudgeOnlyAdopted ? "该建议已采纳；本轮只执行逐行重判，value_maps 尚未应用，重判后请再采纳新建议" : "该建议已采纳并应用，不可再次勾选"}"><input type="checkbox" checked disabled>${adoptedLabel}</label>`
           : `<label class="s18-sug-check"><input type="checkbox" data-s18-sug-adopt="${key}" ${adopted ? "checked" : ""}>${adopted ? "已勾选" : "采纳"}</label>`}</td>
-        <td><div class="s18-sug-attr">${esc(s.attribute)} <span class="s18-sug-status ${persistedAdopted ? "adopted" : "pending"}">${persistedAdopted ? "已采纳" : "未采纳"}</span></div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行</div></td>
+        <td><div class="s18-sug-attr">${esc(s.attribute)} <span class="s18-sug-status ${persistedAdopted ? "adopted" : "pending"}">${persistedAdopted ? adoptedLabel : "未采纳"}</span></div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行</div></td>
         <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="6" placeholder="该属性的诊断/规则/边界/人工确认点" ${persistedAdopted ? "readonly" : ""}>${esc(ed.text)}</textarea></td>
         <td>
           ${mapRows}

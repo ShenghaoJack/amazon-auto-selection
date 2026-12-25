@@ -1701,7 +1701,13 @@ def compile_dsh_proposal(
     }
 
 
-def _mark_s18_suggestions_adopted(messages: list[dict[str, Any]], marks: list[Any], ts: str) -> list[dict[str, Any]]:
+def _mark_s18_suggestions_adopted(
+    messages: list[dict[str, Any]],
+    marks: list[Any],
+    ts: str,
+    *,
+    adoption_stage: str | None = None,
+) -> list[dict[str, Any]]:
     """Persist adopted flags (and edited text/mappings) on previous advise-mode suggestions."""
     marks_by_key: dict[tuple[int, int], dict[str, Any]] = {}
     for mk in marks or []:
@@ -1733,6 +1739,8 @@ def _mark_s18_suggestions_adopted(messages: list[dict[str, Any]], marks: list[An
                 sn = dict(s)
                 sn["adopted"] = True
                 sn["adopted_at"] = ts
+                if adoption_stage:
+                    sn["adoption_stage"] = adoption_stage
                 if isinstance(mk.get("text"), str):
                     sn["text"] = mk["text"].strip()
                 raw_maps = mk.get("value_maps")
@@ -1908,7 +1916,10 @@ def run_dsh_chat_turn(
                 # value_maps / 手工 cell_edits 一律先不应用（避免重判结果覆盖
                 # 已采纳映射，也避免把基于重判前旧唯一值的映射套到新值上）。
                 # 用户确认重判预览应用后，应重新要一轮针对最新唯一值的映射建议。
-                # 注意：这类只重判轮不能把 suggestions 标成 adopted（映射尚未执行）。
+                # 这种只重判轮还没有应用用户采纳的 value_maps，不能把建议当成
+                # “已应用映射”；但用户确实已经勾选采纳，必须持久化采纳标记，
+                # 否则任务结束/刷新后这些建议又会全部显示成「未采纳」。
+                # adoption_stage=rejudge_only 让 UI 明确显示这是“已采纳·先重判”。
                 rejudge_only = True
                 parsed = {
                     "mode": "apply",
@@ -1935,8 +1946,13 @@ def run_dsh_chat_turn(
         if int(latest_chat.get("generation") or 0) != start_generation:
             return _reset_response()
         messages = list(latest_chat.get("messages") or [])
-        if mode == "apply" and not rejudge_only and isinstance(adopt_marks, list) and adopt_marks:
-            messages = _mark_s18_suggestions_adopted(messages, adopt_marks, now)
+        if mode == "apply" and isinstance(adopt_marks, list) and adopt_marks:
+            messages = _mark_s18_suggestions_adopted(
+                messages,
+                adopt_marks,
+                now,
+                adoption_stage="rejudge_only" if rejudge_only else None,
+            )
         messages.append({"role": "user", "text": msg, "ts": now})
         messages.append({
             "role": "assistant",

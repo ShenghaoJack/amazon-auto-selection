@@ -915,3 +915,65 @@ def test_dsh_chat_adopt_marks_persist_on_suggestions(tmp_path: Path):
     saved = load_dsh_chat_state(ws)
     assert saved["messages"][1]["suggestions"][0]["adopted"] is True
     assert saved["messages"][1]["suggestions"][1].get("adopted") is not True
+
+
+def test_dsh_chat_rejudge_round_persists_adopted_mark(tmp_path: Path):
+    """只重判轮不套用映射，但用户已勾选采纳的建议不能重新显示成「未采纳」。"""
+    ws = _make_workspace(tmp_path)
+    state = ws.open()
+    base = state["version"]
+    calls = {"n": 0}
+
+    class Vision:
+        def vision(self, prompt, image_urls, **kwargs):
+            return {"attributes": {"材质": {"value": "陶瓷", "source": "标题+五点+图片",
+                                             "basis": "图片显示陶瓷"}}}
+
+        def chat_json(self, prompt, **kwargs):
+            return self.vision(prompt, [])
+
+    def fake_dsh(prompt, *, session_id=None, cwd=None, config_values=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            payload = {
+                "mode": "advise",
+                "reply": "建议先重判材质",
+                "suggestions": [{
+                    "attribute": "材质",
+                    "text": "原材质建议",
+                    "value_maps": {"304不锈钢": "陶瓷"},
+                    "rejudge_requests": [{"attributes": ["材质"], "scope": "explicit",
+                                          "row_ids": ["1"], "requirement": "图片重判材质"}],
+                }],
+            }
+        else:
+            payload = {
+                "mode": "apply",
+                "reply": "收到采纳建议",
+                "value_maps": {"水箱容量": {"2500ml": "2.5L"}},
+                "rejudge_requests": [{"attributes": ["材质"], "scope": "explicit",
+                                      "row_ids": ["1"], "requirement": "图片重判材质"}],
+            }
+        return {"session_id": "s18-rejudge-mark", "text": json.dumps(payload, ensure_ascii=False), "usage": {}}
+
+    r1 = run_dsh_chat_turn(ws, "先给建议", expected_version=base, runner=fake_dsh, vision_client=Vision())
+    assert r1["suggestions"][0].get("adopted") is not True
+    r2 = run_dsh_chat_turn(
+        ws, "采纳材质建议", expected_version=base, runner=fake_dsh,
+        vision_client=Vision(),
+        adopt_marks=[{
+            "turn": 1, "suggestion": 0, "text": "用户编辑后的材质建议",
+            "value_maps": {"304不锈钢": "陶瓷"},
+            "rejudge_requests": [{"attributes": ["材质"], "scope": "explicit",
+                                  "row_ids": ["1"], "requirement": "图片重判材质"}],
+        }],
+    )
+    assert r2["proposal"] is not None
+    assert not any(d["attribute"] == "水箱容量" for d in r2["unique_value_diff"])
+    sn = r2["messages"][1]["suggestions"][0]
+    assert sn["adopted"] is True and sn["adopted_at"]
+    assert sn["adoption_stage"] == "rejudge_only"
+    assert sn["text"] == "用户编辑后的材质建议"
+    saved = load_dsh_chat_state(ws)
+    assert saved["messages"][1]["suggestions"][0]["adopted"] is True
+    assert saved["messages"][1]["suggestions"][0]["adoption_stage"] == "rejudge_only"
