@@ -887,10 +887,12 @@ def build_product_type_profile(state, key_attributes=None) -> dict:
         if name == "产品细分类型":
             continue
         counts: dict[str, int] = {}
+        all_counts: dict[str, int] = {}
         known_n = 0
         for row in rows:
             cell = (row.get("attributes") or {}).get(name) or {}
             v = value(cell.get("value"))
+            all_counts[v] = all_counts.get(v, 0) + 1
             if unknown(v):
                 continue
             known_n += 1
@@ -906,6 +908,8 @@ def build_product_type_profile(state, key_attributes=None) -> dict:
             "coverage": round(known_n / total, 3),
             "distinct_count": len(counts),
             "top_values": [{"value": k, "count": c} for k, c in sorted_vals[:10]],
+            "all_values": [{"value": k, "count": c} for k, c in
+                           sorted(all_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
         })
 
     if locked:
@@ -971,7 +975,7 @@ def build_product_type_profile(state, key_attributes=None) -> dict:
         "cat": str(state.get("cat") or ""),
         "total_rows": total,
         "locked_key_attributes": locked,
-        "candidate_attributes": candidates[:25],
+        "candidate_attributes": candidates,
         "combo_attributes": combo_attrs,
         "top_combos": top_combos,
         "current_distribution": cur_dist,
@@ -979,16 +983,17 @@ def build_product_type_profile(state, key_attributes=None) -> dict:
 
 
 def define_product_types_from_attrs(llm, state, *, key_attributes=None, guidance="", progress=None) -> dict:
-    """基于全表已标关键属性分布与高频组合，让大模型设计互斥且有明确判定边界的产品类型体系。"""
+    """把全表全部属性和全部唯一值交给大模型，设计互斥且有明确判定边界的产品类型体系。"""
     profile = build_product_type_profile(state, key_attributes=key_attributes)
     if progress:
-        progress("正在汇总全表关键属性分布并归纳互斥产品类型")
+        progress("正在汇总全部属性和全部唯一值并归纳互斥产品类型")
 
     attr_names = {a["name"] for a in (state.get("attributes") or []) if isinstance(a, dict) and a.get("name")}
     locked = profile["locked_key_attributes"]
     cand_lines = [
         f"- {c['name']}（覆盖 {c['coverage']*100:.0f}%，{c['distinct_count']} 种值）："
-        + " / ".join(f"{tv['value']}({tv['count']})" for tv in c["top_values"][:6])
+        + " / ".join(f"{tv['value']}({tv['count']})" for tv in
+                     (c.get("all_values") or c.get("top_values") or []))
         for c in profile["candidate_attributes"]
     ]
     combo_lines = [
@@ -998,16 +1003,16 @@ def define_product_types_from_attrs(llm, state, *, key_attributes=None, guidance
     ]
     cur_lines = " / ".join(f"{d['value']}({d['count']})" for d in profile["current_distribution"]) or "无"
     lock_rule = (
-        f"必须严格锁定使用以下关键属性（原样填入 key_attributes，不得增删）：{_json(locked)}"
+        f"如果业务指定主要判别属性：{_json(locked)}，请原样写入 key_attributes；但仍须综合全部属性定义类型"
         if locked else
-        "从上方候选属性中挑选 2~5 个最能区分整机形态/工作原理/核心用途的关键属性写入 key_attributes（禁止选颜色/尺寸/重量等外观参数，且不得选「产品类型」自身）"
+        "可从上方全部属性中挑选 2~5 个最有代表性的主要判别属性写入 key_attributes 作为摘要参考；最终分类判定必须综合全部属性，不限于这几个"
     )
     guide_block = f"\n## 业务补充要求（优先遵循）\n{guidance.strip()}\n" if str(guidance or "").strip() else ""
 
     prompt = f"""你是资深亚马逊品类结构化专家。现在类目【{profile['cat']}】（共 {profile['total_rows']} 个商品）已经完成了全部属性的逐行标注。
-请你**基于全表真实的属性值分布和组合共现情况**，重新定义一套**互斥且穷尽（MECE）、判定口径完全由关键属性组合决定**的二级产品类型体系（包含一级「产品大类 `parent_type`」与二级「产品细分类型 `name`」），修正原先杂乱或重叠的产品类型。
+请你**基于全表所有属性、全部唯一值及组合共现情况**，重新定义一套**互斥且穷尽（MECE）**的二级产品类型体系（包含一级「产品大类 `parent_type`」与二级「产品细分类型 `name`」），修正原先杂乱或重叠的产品类型。分类时必须综合全部已标属性，不能只看少数几个关键属性。
 
-## 1. 全表候选属性分布（已排除「产品类型」自身）
+## 1. 全表全部属性及全部唯一值（含频次；已排除「产品类型」自身）
 {chr(10).join(cand_lines)}
 
 ## 2. 高频属性组合分布（按 {' × '.join(profile['combo_attributes'])} 聚合）
@@ -1021,10 +1026,10 @@ def define_product_types_from_attrs(llm, state, *, key_attributes=None, guidance
 2. 定义 3~10 个简洁规范的中文二级细分类型 `name`（若业务补充要求另行指定了数量或分类维度，以补充要求为准），并为每个细分类型指定上位一级产品大类 `parent_type`（若该形态本身无须细分，`parent_type` 可与 `name` 相同）；
 3. 严禁按品牌、颜色或单一尺寸/容量档位划分类型；
 4. 给出明确的互斥优先级 `priority`（从 1 开始，数字越小优先级越高；高阶/复合特征靠前，基础通用款兜底）；
-5. 严禁交叉重叠：每个类型必须给出 `criteria`，明确写出由哪些关键属性的什么取值（或组合/优先级规则）判定为该类，遇到多特征兼有时给出明确的优先归类边界。
+5. 严禁交叉重叠：每个类型必须给出 `criteria`，明确写出由全部属性中的哪些取值（或组合/优先级规则）判定为该类，遇到多特征兼有时给出明确的优先归类边界。
 
 严格输出 JSON：
-{{"key_attributes": ["属性1", "属性2"], "rationale": "30~80字说明为何选这些关键属性划分", "types": [{{"priority": 1, "name": "二级细分类型名", "parent_type": "一级产品大类名", "criteria": "明确的判定条件与互斥边界"}}]}}
+{{"key_attributes": ["主要判别属性1", "主要判别属性2"], "rationale": "30~80字说明分类思路", "types": [{{"priority": 1, "name": "二级细分类型名", "parent_type": "一级产品大类名", "criteria": "明确的判定条件与互斥边界"}}]}}
 """
     raw = llm.chat_json(prompt, temperature=0, max_tokens=3000)
     raw = raw if isinstance(raw, dict) else {}
@@ -1063,71 +1068,6 @@ def define_product_types_from_attrs(llm, state, *, key_attributes=None, guidance
             key_attrs = list(profile["combo_attributes"])
 
     rationale = str(raw.get("rationale") or "").strip()
-    # 第二轮只使用已经选出的核心属性及其**全部唯一值**生成最终体系。
-    # 第一轮广泛看候选属性是为了选对判别维度；最终定义不能依赖未入选属性
-    # （也不能只凭各属性前 6 个值猜长尾边界）。
-    if key_attrs:
-        core_rows = list(state.get("rows") or [])
-        core_lines: list[str] = []
-        for k in key_attrs:
-            counts: dict[str, int] = {}
-            for row in core_rows:
-                v = value((((row.get("attributes") or {}).get(k) or {}).get("value")))
-                if not unknown(v):
-                    counts[v] = counts.get(v, 0) + 1
-            vals = " / ".join(f"{v}({c})" for v, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
-            core_lines.append(f"- {k}（{len(counts)}种值）：{vals}")
-        core_profile = build_product_type_profile(state, key_attributes=key_attrs)
-        core_combo_lines = [
-            f"- [{g['count']}个] " + " | ".join(f"{k}={v}" for k, v in g["attrs"].items())
-            for g in core_profile["top_combos"][:25]
-        ]
-        core_prompt = f"""你是资深亚马逊品类结构化专家。上一轮已选定以下核心属性（key_attributes）：
-{_json(key_attrs)}
-现在请你**只使用这些核心属性的取值**，重新定义一套最终的互斥且穷尽（MECE）二级产品类型体系（一级产品大类 parent_type + 二级产品细分类型 name）。不得引入其他属性。
-
-## 核心属性的全部唯一值及全表频次
-{chr(10).join(core_lines)}
-
-## 核心属性取值的高频组合（最多25组）
-{chr(10).join(core_combo_lines)}
-
-## 上一版草案（可修订）
-{_json(types)}
-
-## 要求
-1. key_attributes 必须保持为 {_json(key_attrs)}，不得增删；
-2. 每个类型的 criteria 必须只引用上面列出的核心属性的真实取值；形状/容量档位等不能作为唯一分类依据；
-3. 类型定义要互斥且穷尽、给出 priority（越小越优先）、parent_type、criteria；
-4. 目标 3~10 个二级细分类型；若上一版草案已合理可沿用，但必须用本轮给出的完整核心属性值核对所有取值。
-
-严格输出 JSON：{{"key_attributes": {_json(key_attrs)}, "rationale": "...", "types": [{{"priority": 1, "name": "...", "parent_type": "...", "criteria": "..."}}]}}
-"""
-        core_raw = llm.chat_json(core_prompt, temperature=0, max_tokens=3000)
-        core_types: list[dict] = []
-        if isinstance(core_raw, dict):
-            seen_core: set[str] = set()
-            for idx, t in enumerate(core_raw.get("types") or [], 1):
-                if not isinstance(t, dict):
-                    continue
-                nm = str(t.get("name") or "").strip()
-                cr = str(t.get("criteria") or "").strip()
-                if not nm or nm in seen_core or unknown(nm):
-                    continue
-                seen_core.add(nm)
-                parent = str(t.get("parent_type") or "").strip()
-                if not parent or unknown(parent):
-                    parent = nm
-                try:
-                    prio = int(t.get("priority") or idx)
-                except (TypeError, ValueError):
-                    prio = idx
-                core_types.append({"priority": prio, "name": nm, "parent_type": parent, "criteria": cr})
-        if len(core_types) >= 2:
-            core_types.sort(key=lambda x: (x["priority"], x["name"]))
-            types = core_types
-            rationale = str(core_raw.get("rationale") or rationale).strip() or rationale
-
     has_hierarchy = any(t["parent_type"] != t["name"] for t in types)
     return {
         "key_attributes": key_attrs,
@@ -1202,7 +1142,7 @@ def build_product_type_correction_report(before_state, after_state, taxonomy, *,
 
 
 def reclassify_product_types(llm, state, taxonomy, *, progress=None, batch=25) -> tuple[dict[str, tuple[str, str]], list[dict]]:
-    """严格依据新定义的产品类型体系及每行已标注的关键属性值，逐批重分类全部商品。"""
+    """严格依据新定义的产品类型体系及每行全部已标注属性值，逐批重分类全部商品。"""
     types = list(taxonomy.get("types") or [])
     if not types:
         raise ValueError("产品类型体系为空，无法重分类")
@@ -1219,33 +1159,34 @@ def reclassify_product_types(llm, state, taxonomy, *, progress=None, batch=25) -
         payload = []
         for row in part:
             rattrs = row.get("attributes") or {}
-            key_vals = {}
-            for k in key_attrs:
-                v = value((rattrs.get(k) or {}).get("value"))
-                key_vals[k] = "未明确" if unknown(v) else v
-            # 只用已经选定的核心属性取值。此前还会夹带最多 12 个其他已标
-            # 属性（实测 435/442 行被夹带，5759 个值）；这会绕开核心判定
-            # 边界，也让分类口径不可复现。标题仍仅作为关键属性全缺失时
-            # 的兜底辅助。
+            # 用户口径：5 个核心属性不够，逐行分类把该行全部已标属性值都给
+            # 大模型（仅排除产品类型本身，原产品类型单独提供）。不再用
+            # key_attributes 限制分类时能看到的属性。
+            all_vals = {}
+            for a_name, cell in rattrs.items():
+                if a_name in _META_TYPE_ATTRS:
+                    continue
+                v = value((cell or {}).get("value"))
+                all_vals[a_name] = "未明确" if unknown(v) else v
             payload.append({
                 "row_id": row["id"],
                 "标题": str((row.get("input") or {}).get("标题") or "")[:160],
                 "原产品类型": value((rattrs.get("产品类型") or {}).get("value")),
-                "关键属性": key_vals,
+                "全部属性": all_vals,
             })
 
-        prompt = f"""你是严谨的电商商品归类专家。请**严格依据下方已定义的产品类型体系**，结合每行商品已经标注好的「关键属性」取值，为每行判定新的「产品类型」。
+        prompt = f"""你是严谨的电商商品归类专家。请**严格依据下方已定义的产品类型体系**，综合每行商品已经标注好的「全部属性」取值，为每行判定新的「产品类型」。
 
 ## 允许输出的新「产品类型」清单（必须逐字匹配其中之一，或信息全缺失时填「未明确」）
 {type_block}
 
 ## 归类规则
-1. 必须只依据「关键属性」的组合取值套用上述判定边界；「标题」仅在关键属性均缺失时作兜底辅助，不得用其他属性改写核心边界；
-2. 严禁自造清单以外的新类型名；只有当决定归类的关键属性均未明确且标题也无法判断时才填「未明确」；
-3. `basis` 用 30 字以内简述所依据的关键属性取值。
+1. 必须综合该行「全部属性」的取值套用上述判定边界，不要只看少数几个属性；「标题」仅在全部属性均不足以判断时作兜底辅助；
+2. 严禁自造清单以外的新类型名；只有当全部属性和标题都无法判断时才填「未明确」；
+3. `basis` 用 30 字以内简述所依据的属性取值。
 
 严格输出 JSON（必须覆盖每一条 row_id）：
-{{"items": [{{"row_id": "行号", "value": "精确匹配的新类型名", "basis": "引用的关键属性依据"}}]}}
+{{"items": [{{"row_id": "行号", "value": "精确匹配的新类型名", "basis": "引用的属性依据"}}]}}
 
 待归类商品（共 {len(part)} 条）：
 {_json(payload)}
@@ -1282,7 +1223,7 @@ def reclassify_product_types(llm, state, taxonomy, *, progress=None, batch=25) -
                 "basis": "",
             })
         if progress:
-            progress("按关键属性重分类产品类型：%d/%d" % (min(i + batch, len(rows)), len(rows)))
+            progress("按全部属性重分类产品类型：%d/%d" % (min(i + batch, len(rows)), len(rows)))
 
     return results, warnings
 

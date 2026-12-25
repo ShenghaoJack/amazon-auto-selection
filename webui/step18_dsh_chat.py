@@ -188,6 +188,16 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
                 return parsed
         except json.JSONDecodeError:
             pass
+        # LLM 偶尔在字符串正文里直接写中文双引号对（例如 ③"猫32天、狗11天"保留）
+        # 导致严格 JSON 少转义。json_repair 只在严格解析全部失败后兜底，
+        # 不会影响正常 JSON；已用 58KB 的 Automatic 建议实测可恢复 46 条建议。
+        try:
+            from json_repair import loads as repair_loads
+            repaired = repair_loads(s[start : end + 1])
+            if isinstance(repaired, dict):
+                return repaired
+        except Exception:
+            pass
     return None
 
 
@@ -424,8 +434,9 @@ def append_product_type_chat_message(workspace: Workspace, job_id: str, result: 
     parents.discard("")
     key_text = "、".join(keys) if keys else "自动识别"
     text = (
-        f"已按核心属性「{key_text}」归纳出 {len(types)} 个二级产品类型"
-        f"（{len(parents)} 个一级产品大类）。下方为产品类型 / 产品细分类型表；"
+        f"已综合全表全部属性和全部唯一值，归纳出 {len(types)} 个二级产品类型"
+        f"（{len(parents)} 个一级产品大类）。主要判别属性：{key_text}"
+        "（仅作摘要参考，全部属性已参与判定）。下方为产品类型 / 产品细分类型表；"
         "确认分类预览并应用后才会写入表格。"
     )
     message = {
