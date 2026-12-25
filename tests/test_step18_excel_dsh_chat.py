@@ -977,3 +977,79 @@ def test_dsh_chat_rejudge_round_persists_adopted_mark(tmp_path: Path):
     saved = load_dsh_chat_state(ws)
     assert saved["messages"][1]["suggestions"][0]["adopted"] is True
     assert saved["messages"][1]["suggestions"][0]["adoption_stage"] == "rejudge_only"
+
+
+def test_step18_atom_maps_deterministic_format_and_baseline_diff(tmp_path: Path):
+    """验证原子词展开、确定性格式/防跨概念换算、以及 build_grid_payload 的改动前后唯一值对比。"""
+    from webui.step18_dsh_chat import (
+        _deterministic_format_map,
+        _expand_atom_maps,
+        _extract_atomic_tokens,
+    )
+
+    # 1) 复合多选原子词拆分与确定性展开
+    uvals = [
+        {"value": "防滑橡胶脚垫、防倾倒宽底座", "count": 5},
+        {"value": "防滑垫、防夹保护", "count": 3},
+        {"value": "未明确", "count": 10},
+    ]
+    atoms = _extract_atomic_tokens(uvals)
+    assert any(a["token"] == "防滑橡胶脚垫" and a["count"] == 5 for a in atoms)
+    expanded = _expand_atom_maps(
+        uvals,
+        {"防滑橡胶脚垫": "防滑底座", "防滑垫": "防滑底座", "防倾倒宽底座": "防倾倒设计", "防夹保护": "防夹感应"},
+    )
+    assert expanded == {
+        "防滑橡胶脚垫、防倾倒宽底座": "防滑底座、防倾倒设计",
+        "防滑垫、防夹保护": "防滑底座、防夹感应",
+    }
+
+    # 2) 商品尺寸确定性格式化（跳过残缺/1x1x1）+ 保鲜时长跳过储粮可喂天数噪声
+    size_map = _deterministic_format_map(
+        {"name": "商品尺寸", "rule": "open", "unit": ""},
+        [
+            {"value": "10×8×12 Inch", "count": 2},
+            {"value": "1x1x1 inches", "count": 1},
+            {"value": "缺 x 8 x 12 inches", "count": 1},
+        ],
+    )
+    assert size_map == {"10×8×12 Inch": "10 x 8 x 12 inches"}
+
+    fresh_map = _deterministic_format_map(
+        {"name": "保鲜时长", "rule": "numeric", "unit": "小时"},
+        [
+            {"value": "48H", "count": 2},
+            {"value": "猫32天、狗11天", "count": 2},
+            {"value": "最长14天（单猫）", "count": 1},
+        ],
+    )
+    assert "猫32天、狗11天" not in fresh_map
+    assert "最长14天（单猫）" not in fresh_map
+
+    # 3) build_grid_payload 返回改动前后唯一值对比（baseline vs current）
+    ws = _make_workspace(tmp_path)
+    base_state = ws.open()
+    g0 = get_grid_payload(ws)
+    assert g0["suggestions"]["材质"]["changed_from_baseline"] is False
+    assert g0["suggestions"]["材质"]["baseline_unique_count"] == g0["suggestions"]["材质"]["unique_count"]
+
+    r = run_dsh_chat_turn(
+        ws,
+        "将材质归并",
+        expected_version=base_state["version"],
+        runner=lambda prompt, **kw: {
+            "session_id": "s-atom",
+            "usage": {},
+            "text": json.dumps(
+                {"mode": "apply", "reply": "已按原子词归并", "atom_maps": {"材质": {"304不锈钢": "不锈钢", "ABS塑料": "塑料"}}},
+                ensure_ascii=False,
+            ),
+        },
+    )
+    assert r["proposal"] is not None
+    assert r["changed_cells"] == 2
+    ws.apply(r["proposal"]["id"], base_state["version"])
+    g1 = get_grid_payload(ws)
+    assert g1["suggestions"]["材质"]["changed_from_baseline"] is True
+    assert g1["suggestions"]["材质"]["baseline_unique_count"] > g1["suggestions"]["材质"]["unique_count"]
+

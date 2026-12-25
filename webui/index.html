@@ -1227,8 +1227,8 @@
 .workbench-actions{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
 #workbenchClose[hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="/step18-panel.css?v=20261225-s18-fold1">
-<script src="/step18-panel.js?v=20261225-s18-adoptmark2"></script>
+<link rel="stylesheet" href="/step18-panel.css?v=20261225-s18-inspector1">
+<script src="/step18-panel.js?v=20261225-s18-inspector1"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -1892,11 +1892,15 @@
                 </div>
               </div>
 
-              <!-- 点击属性名后展开的标准化建议与唯一值卡片 -->
+              <!-- 属性快选条：一屏查看全部属性及其唯一值数量，点击即可展开唯一值工作区 -->
+              <div id="s18AttrQuickBar" class="s18-attr-quickbar" hidden></div>
+
+              <!-- 点击属性名后展开的「属性与唯一值工作区」（唯一值多选 / ASIN链接 / 删列删行 / 复核 / 前后唯一值对比） -->
               <div id="s18AttrSugCard" class="s18-sug-card" hidden>
                 <div class="s18-row s18-between">
                   <strong id="s18AttrSugTitle">属性标准化建议</strong>
                   <div class="s18-row">
+                    <button id="s18AttrDeleteCol" type="button" class="btn-sm btn-ghost s18-btn-danger" title="从工作区删除该整列属性（可在操作记录中回滚）">删除整列属性</button>
                     <button id="s18AttrSugCopy" type="button" class="btn-sm btn-ok">一键复制到对话框</button>
                     <button id="s18AttrSugClose" type="button" class="btn-sm btn-ghost">关闭</button>
                   </div>

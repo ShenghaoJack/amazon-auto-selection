@@ -246,6 +246,129 @@ def _unique_value_counts(rows: list[dict], attr_name: str) -> list[dict[str, Any
     return items
 
 
+_ATOM_SPLIT_RE = re.compile(r"[、；;,]+")
+_SIZE_LXWXH_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(?:[xX×*]|by)\s*(\d+(?:\.\d+)?)\s*(?:[xX×*]|by)\s*(\d+(?:\.\d+)?)\s*"
+    r"(inches|inch|in\.?|cm|mm|ft|m)?\s*$",
+    re.I,
+)
+_FEED_DURATION_NOISE_RE = re.compile(r"(?:单猫|猫\d+|狗\d+|粮桶|可喂|每日|杯|小型宠物|大型宠物)")
+
+
+def _extract_atomic_tokens(unique_values: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split composite multi-value strings into atomic tokens with row-weighted counts."""
+    counter: Counter[str] = Counter()
+    multi_entries = 0
+    for u in unique_values:
+        raw = str(u.get("value") or "").strip()
+        cnt = int(u.get("count") or 0)
+        if not raw or raw in ("未明确", "无", "不适用"):
+            continue
+        parts = [p.strip() for p in _ATOM_SPLIT_RE.split(raw) if p.strip()]
+        if len(parts) > 1:
+            multi_entries += 1
+        for p in parts:
+            counter[p] += cnt
+    if multi_entries == 0:
+        return []
+    items = [{"token": tok, "count": cnt} for tok, cnt in counter.items()]
+    items.sort(key=lambda x: (-x["count"], x["token"]))
+    return items
+
+
+def _expand_atom_maps(
+    unique_values: list[dict[str, Any]],
+    atom_map: dict[str, str],
+    *,
+    join_sep: str = "、",
+    canonical_order: list[str] | None = None,
+) -> dict[str, str]:
+    """Deterministically expand an atomic-token map into full unique-value mappings."""
+    clean_atoms = {
+        str(k).strip(): str(v).strip()
+        for k, v in (atom_map or {}).items()
+        if str(k).strip() and isinstance(v, str)
+    }
+    if not clean_atoms:
+        return {}
+    order_idx = {str(v).strip(): i for i, v in enumerate(canonical_order or [])}
+    expanded: dict[str, str] = {}
+    for u in unique_values:
+        raw = str(u.get("value") or "").strip()
+        if not raw or raw in ("未明确", "无", "不适用"):
+            continue
+        parts = [p.strip() for p in _ATOM_SPLIT_RE.split(raw) if p.strip()]
+        if not parts:
+            continue
+        mapped: list[str] = []
+        changed = False
+        for p in parts:
+            if p in clean_atoms:
+                nv = clean_atoms[p]
+                if nv != p:
+                    changed = True
+                if nv:
+                    for sub in (x.strip() for x in _ATOM_SPLIT_RE.split(nv) if x.strip()):
+                        if sub not in mapped:
+                            mapped.append(sub)
+            else:
+                if p not in mapped:
+                    mapped.append(p)
+        if order_idx and len(mapped) > 1:
+            sorted_mapped = sorted(mapped, key=lambda x: (order_idx.get(x, len(order_idx)), mapped.index(x)))
+            if sorted_mapped != mapped:
+                changed = True
+                mapped = sorted_mapped
+        new_val = join_sep.join(mapped) if mapped else "未明确"
+        if changed and new_val != raw:
+            expanded[raw] = new_val
+    return expanded
+
+
+def _deterministic_format_map(attr: dict[str, Any], unique_values: list[dict[str, Any]]) -> dict[str, str]:
+    """Generate safe deterministic format/unit mappings for size or numeric attributes."""
+    name = str(attr.get("name") or "")
+    rule = str(attr.get("rule") or "")
+    unit = str(attr.get("unit") or "").strip()
+    out: dict[str, str] = {}
+
+    if "尺寸" in name or str((attr.get("params") or {}).get("normalizer") or "") == "size_lxwxh":
+        for u in unique_values:
+            raw = str(u.get("value") or "").strip()
+            if not raw or "缺" in raw:
+                continue
+            m = _SIZE_LXWXH_RE.match(raw)
+            if not m:
+                continue
+            a, b, c, u_raw = m.groups()
+            if a == b == c == "1":
+                continue
+            u_norm = ""
+            if u_raw:
+                ul = u_raw.lower().rstrip(".")
+                u_norm = "inches" if ul in ("inch", "inches") else ul
+            norm_val = f"{a} x {b} x {c}" + (f" {u_norm}" if u_norm else "")
+            if norm_val != raw:
+                out[raw] = norm_val
+        return out
+
+    if rule == "numeric" and unit:
+        from tools.attr_stability.numeric_values import normalize_numeric
+        params = dict(attr.get("params") or {})
+        params.setdefault("unit", unit)
+        is_fresh_time = "保鲜" in name
+        for u in unique_values:
+            raw = str(u.get("value") or "").strip()
+            if not raw or raw in ("未明确", "无", "不适用"):
+                continue
+            if is_fresh_time and _FEED_DURATION_NOISE_RE.search(raw):
+                continue
+            val, st = normalize_numeric(raw, params)
+            if st == "normalized" and val and val != raw:
+                out[raw] = val
+    return out
+
+
 def build_unique_value_diff(
     before_state: dict[str, Any],
     after_state: dict[str, Any],
@@ -587,10 +710,17 @@ def build_grid_payload(
             },
         })
 
+    chain = workspace.chain(state)
+    baseline = chain[-1] if chain else state
+    baseline_rows = baseline.get("rows") or []
+    is_baseline = baseline.get("version") == state.get("version")
+
     suggestions: dict[str, dict[str, Any]] = {}
     for attr in attrs:
         name = attr["name"]
         unique_values = _unique_value_counts(rows, name)
+        baseline_values = unique_values if is_baseline else _unique_value_counts(baseline_rows, name)
+        det_map = _deterministic_format_map(attr, unique_values)
         plan_item = plan_by_attr.get(name)
         if plan_item:
             sug = {
@@ -609,6 +739,10 @@ def build_grid_payload(
         sug["hint"] = str(attr.get("hint") or "")
         sug["unique_count"] = len(unique_values)
         sug["unique_values"] = unique_values
+        sug["baseline_unique_count"] = len(baseline_values)
+        sug["baseline_unique_values"] = baseline_values
+        sug["changed_from_baseline"] = (not is_baseline) and (baseline_values != unique_values)
+        sug["deterministic_map_count"] = len(det_map)
         sug["copy_prompt"] = _build_copy_prompt(name, sug, unique_values)
         suggestions[name] = sug
 
@@ -1013,6 +1147,13 @@ def _build_dsh_prompt(
             "values_complete": True,
             "suggestion": sug,
         }
+        if len(uvals) >= 15:
+            atoms = _extract_atomic_tokens(uvals)
+            if atoms:
+                entry["atomic_tokens"] = [f"{t['token']}×{t['count']}" for t in atoms[:80]]
+        det_map = _deterministic_format_map(attr, uvals)
+        if det_map:
+            entry["deterministic_format_count"] = len(det_map)
         if rstat.get("disagree_count"):
             entry["round_disagree_count"] = rstat["disagree_count"]
         if rstat.get("round3_count"):
@@ -1127,10 +1268,13 @@ def _build_dsh_prompt(
         "8. `suggestions` 的约束（advise 轮必须使用）：一个属性只能出现一条建议；`attribute` 必须是下方 `attributes[].name` 的精确属性名；"
         "`text` 写该属性的诊断、归并/边界规则和需要人工确认的点（可包含多个旧值→新值说明）；"
         "`value_maps` 写该属性的建议映射；需要按具体商品行修正的放 `cell_edits`；需要逐行多模态核查的放 `rejudge_requests`。\n"
-        "9. **全量唯一值覆盖（强制）**：下方 `attributes[].values` 已列出每个属性的**全部唯一值**，没有截断（`values_complete=true`）；"
-        "不得以长尾、低频、英文或格式变体为由跳过任何值。只要建议改动某个旧值，就必须把它逐条写进该属性的 `value_maps`"
-        "（逐行修正写 `cell_edits`，需要多模态核查的写 `rejudge_requests`）；"
-        "禁止只在 `text` 里用「英文和格式变体归并」等概括代替具体映射，`text` 只补充口径、排序和边界。\n"
+        "9. **全量唯一值覆盖（强制）与高质量护栏**：下方 `attributes[].values` 已列出每个属性的**全部唯一值**，没有截断（`values_complete=true`）；\n"
+        "   - **高基数复合多选列优先用 `atom_maps`（原子词级归并）**：若某属性带 `atomic_tokens`（如安全防护设计、控制方式、告警提醒、密封防潮设计），可输出 `atom_maps: {\"旧原子词\": \"标准原子词\"}`（空串表示移除噪声项），系统会自动将 `atom_maps` 确定性展开覆盖全部组合唯一值并去重排序，避免漏掉长句或同词在不同组合里映射不一致！\n"
+        "   - **禁止无依据升级具体结构/产品形态**：泛称绝不能脑补成具体结构或产品形态（例如 `防卡粮/Anti-Jam` 不得硬改 `宽出粮口`，`多宠家庭适用/多宠共用/多宠同时进食` 不得硬改 `多宠独立喂食器`）；拿不准的请写入 `rejudge_requests` 走原文/图片核查，或保留原值并在 `text` 标明待人工确认。\n"
+        "   - **禁止跨语义强塞闭集**：语义不同的词（例如 `漏餐提醒 ≠ 缺粮告警`、`24小时离家提醒 ≠ 运动检测提醒`）不得强塞进近似闭集词；应在 `text` 明确提示「建议扩展词表或人工确认」。\n"
+        "   - **禁止跨物理概念硬换算**：同一数值列若混入不同物理概念（例如 `保鲜时长` 混入「单猫满桶可喂 15 天 / 32 天」这类储粮续航而非湿粮保鲜），**禁止**按 24 小时硬换算，必须转 `rejudge_requests` 或标 `未明确` 并提示人工复核。\n"
+        "   - **同批映射 100% 自洽**：同一个子词在同一属性的所有组合值里必须映射一致（禁止一边把 `低电量告警` 改 `低电量提醒`，另一边又把 `低粮告警、低电量告警` 原样保留）。\n"
+        "   - 禁止只在 `text` 里用「英文和格式变体归并」等概括代替具体映射，必须把映射写进 `atom_maps` 或 `value_maps`。\n"
         "10. 最终回复必须且只能输出一个合法 JSON 对象（不要包含多余解释文字），格式如下：\n"
         '{\n'
         '  "mode": "advise | apply",\n'
@@ -1139,6 +1283,7 @@ def _build_dsh_prompt(
         '    {\n'
         '      "attribute": "属性名（精确）",\n'
         '      "text": "该属性的建议文本/边界/人工确认点",\n'
+        '      "atom_maps": {"可选·旧原子词": "标准原子词（高基数复合多选优先用）"},\n'
         '      "value_maps": {"旧取值": "建议新取值"},\n'
         '      "cell_edits": [\n'
         '        {"asin": "B0XXXX", "row_id": "可选", "attribute": "属性名", "value": "建议新值", "reason": "简短说明"}\n'
@@ -1146,6 +1291,9 @@ def _build_dsh_prompt(
         '      "rejudge_requests": []\n'
         '    }\n'
         '  ],\n'
+        '  "atom_maps": {\n'
+        '    "可选·复合多选属性名": {"旧原子词": "标准原子词"}\n'
+        '  },\n'
         '  "value_maps": {\n'
         '    "属性名": {"旧取值": "标准新取值"}\n'
         '  },\n'
@@ -1415,7 +1563,12 @@ def _execute_multimodal_rejudge(
     return generated_edits, warnings
 
 
-def _normalize_dsh_suggestions(raw: Any, valid_attrs: set[str]) -> list[dict[str, Any]]:
+def _normalize_dsh_suggestions(
+    raw: Any,
+    valid_attrs: set[str],
+    *,
+    uvals_by_attr: dict[str, list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
     """Normalize advise-mode per-attribute suggestions; enforce one suggestion per attribute."""
     if not isinstance(raw, list):
         return []
@@ -1434,6 +1587,9 @@ def _normalize_dsh_suggestions(raw: Any, valid_attrs: set[str]) -> list[dict[str
                 text_parts.append(val.strip())
         text = "；".join(text_parts)
         maps: dict[str, str] = {}
+        raw_atom_maps = item.get("atom_maps")
+        if isinstance(raw_atom_maps, dict) and raw_atom_maps and uvals_by_attr and attr in uvals_by_attr:
+            maps.update(_expand_atom_maps(uvals_by_attr[attr], raw_atom_maps))
         raw_maps = item.get("value_maps") if isinstance(item.get("value_maps"), dict) else (
             item.get("mappings") if isinstance(item.get("mappings"), dict) else {}
         )
@@ -1491,12 +1647,26 @@ def compile_dsh_proposal(
 ) -> dict[str, Any]:
     """Compile structured multi-attribute JSON from `dsh` into a Workspace proposal with before/after unique diff."""
     reply = str(parsed_response.get("reply") or "").strip()
+    raw_atom_maps = parsed_response.get("atom_maps")
     raw_value_maps = parsed_response.get("value_maps")
     raw_cell_edits = parsed_response.get("cell_edits")
     raw_delete_rows = parsed_response.get("delete_rows")
 
     valid_attrs = {a["name"] for a in current.get("attributes") or []}
     rows = current.get("rows") or []
+    # 先将 atom_maps 确定性展开并合入 value_maps（显式 value_maps 优先覆盖）
+    if isinstance(raw_atom_maps, dict) and raw_atom_maps:
+        merged_vmaps: dict[str, dict[str, str]] = {}
+        for aname, amap in raw_atom_maps.items():
+            if aname in valid_attrs and isinstance(amap, dict) and amap:
+                expanded = _expand_atom_maps(_unique_value_counts(rows, aname), amap)
+                if expanded:
+                    merged_vmaps[aname] = expanded
+        if isinstance(raw_value_maps, dict):
+            for aname, vmap in raw_value_maps.items():
+                if isinstance(vmap, dict):
+                    merged_vmaps.setdefault(aname, {}).update(vmap)
+        raw_value_maps = merged_vmaps
     row_by_id = {r["id"]: r for r in rows}
     rows_by_asin: dict[str, list[dict]] = {}
     for r in rows:
@@ -1872,7 +2042,7 @@ def run_dsh_chat_turn(
     else:
         raw_mode = str(parsed.get("mode") or "").strip().lower()
         has_changes_payload = any(
-            parsed.get(k) for k in ("value_maps", "cell_edits", "rejudge_requests", "delete_rows")
+            parsed.get(k) for k in ("atom_maps", "value_maps", "cell_edits", "rejudge_requests", "delete_rows")
         )
         if raw_mode in ("advise", "apply"):
             mode = raw_mode
@@ -1885,7 +2055,8 @@ def run_dsh_chat_turn(
 
         if mode == "advise":
             # 两阶段第一轮：只输出建议，强制忽略模型误带的修改字段，不生成 proposal。
-            suggestions = _normalize_dsh_suggestions(parsed.get("suggestions"), valid_attrs)
+            uvals_by_attr = {a["name"]: _unique_value_counts(current.get("rows") or [], a["name"]) for a in current.get("attributes") or []}
+            suggestions = _normalize_dsh_suggestions(parsed.get("suggestions"), valid_attrs, uvals_by_attr=uvals_by_attr)
             compiled = {
                 "reply": str(parsed.get("reply") or raw_text or "当前先给出建议，未修改表格；如需执行请回复确认。").strip(),
                 "proposal": None,

@@ -4,15 +4,16 @@ window.Step18Panel = (() => {
   let proposal = null, active = false;
   let selectedChanges = null, pagedPreview = null;
   let gridData = null, gridPage = 0, gridSearch = "", gridOnlyChanged = false, activeSugAttr = "";
+  let selectedSugVals = new Set(), sugValFilter = "", sugAsinExpanded = false;
 let chatPending = null, activeChatJobId = "", chatSending = false, chatPollTimer = null;
 const __s18SugAdopted = new Set();
 const __s18SugEdits = new Map();
 const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一轮全面诊断并给出建议（mode 必须为 advise，不要改表、不要生成修改预览）：\n"
-  + "1）逐属性检查当前唯一值：单位/写法格式不统一、同义或粒度混杂可归并、重复/异常取值、空值及「未明确」缺口，以及可能错判的取值；\n"
-  + "2）对每个有问题的属性给出具体标准化建议：列出「旧值 → 建议新值」映射、归并/保留边界、需要人工确认的取舍及理由；\n"
-  + "3）检查步骤17三次标注存在分歧、有视觉补充或原文证据不足的商品，指出建议逐行核查的属性与范围（确认后将结合标题、五点描述和全部图片链接多模态重判）；\n"
-  + "4）按影响面和风险排序，给出建议执行顺序与注意事项；\n"
-  + "5）按「一个属性一条建议」把结构化建议写入 suggestions 数组（attribute=属性名、text=建议文本/边界、value_maps=旧值→建议新值、可带 cell_edits/rejudge_requests）；顶层 value_maps/cell_edits/rejudge_requests/delete_rows 保持为空；最后提示我确认后回复「按上面执行」。回复使用严格 JSON。";
+  + "1）逐属性检查全量唯一值：单位/写法格式不统一、同义或粒度混杂可归并、重复/异常取值、空值及「未明确」缺口，以及可能错判的取值；\n"
+  + "2）对高基数复合多选列（带 atomic_tokens 的属性，如安全防护设计/控制方式/告警提醒/密封防潮设计），优先输出 atom_maps（原子词级归并，空串表示移除噪声项），由系统确定性展开覆盖全部组合值并去重排序，保证同批 100% 自洽；\n"
+  + "3）严守质量红线：①禁止无依据把泛称升级为具体结构或产品形态（如防卡粮≠宽出粮口、多宠共用≠多宠独立喂食器）；②禁止把语义不同的词硬塞进近似闭集（如漏餐提醒≠缺粮告警）；③禁止跨物理概念硬换算（如保鲜时长混入单猫满桶可喂天数不可按24小时换算），这类异常值应放入 rejudge_requests 或标待人工确认；\n"
+  + "4）检查步骤17三次标注存在分歧、有视觉补充或原文证据不足的商品，指出建议逐行核查的属性与范围（确认后将结合标题、五点描述和全部图片链接多模态重判）；\n"
+  + "5）按「一个属性一条建议」把结构化建议写入 suggestions 数组（attribute=属性名、text=建议文本/边界、可带 atom_maps / value_maps / cell_edits / rejudge_requests）；顶层 atom_maps/value_maps/cell_edits/rejudge_requests/delete_rows 保持为空；最后提示我确认后回复「按上面执行」。回复使用严格 JSON。";
   const GRID_PAGE_SIZE = 100;
   const exportingFiles = new Set();
   let loadPromise = null, loadFile = "";
@@ -507,30 +508,193 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     return { cellMap, deletedSet };
   }
 
+  function renderAttrQuickBar() {
+    const bar = q("#s18AttrQuickBar");
+    if (!bar) return;
+    const cols = gridData?.columns || [];
+    if (!cols.length) {
+      bar.hidden = true;
+      bar.innerHTML = "";
+      return;
+    }
+    const sugs = gridData?.suggestions || {};
+    bar.hidden = false;
+    bar.innerHTML = `<span class="s18-help" style="margin:0 4px 0 0;white-space:nowrap">属性与唯一值（${cols.length}）：</span>` + cols.map(name => {
+      const sug = sugs[name] || {};
+      const activeCls = activeSugAttr === name ? " is-active" : "";
+      const changedTag = sug.changed_from_baseline ? ` title="已变更：初始 ${sug.baseline_unique_count} 种 → 当前 ${sug.unique_count} 种"` : ` title="点击查看「${esc(name)}」的全部唯一值、ASIN链接、删列/删行与复核"`;
+      return `<button type="button" class="s18-attr-quick-btn${activeCls}" data-quick-attr="${esc(name)}"${changedTag}><span class="s18-attr-dot ${sug.needs_fix ? "" : "is-clean"}"></span>${esc(name)} <span class="s18-unique-count">${esc(sug.unique_count ?? 0)}</span></button>`;
+    }).join("");
+    bar.querySelectorAll("[data-quick-attr]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const name = btn.getAttribute("data-quick-attr") || "";
+        renderAttrSuggestion(activeSugAttr === name ? "" : name);
+        renderExcelGrid();
+      });
+    });
+  }
+
+  function matchingRowsForSelectedValues(attrName, valSet) {
+    if (!attrName || !valSet || !valSet.size || !gridData?.rows) return [];
+    return gridData.rows.filter(r => {
+      const v = String(r.values?.[attrName] ?? "").trim();
+      return valSet.has(v);
+    });
+  }
+
   function renderAttrSuggestion(attrName) {
     const card = q("#s18AttrSugCard");
     if (!card) return;
     const sug = attrName && gridData?.suggestions ? gridData.suggestions[attrName] : null;
     if (!sug) {
       activeSugAttr = "";
+      selectedSugVals.clear();
+      sugValFilter = "";
+      sugAsinExpanded = false;
       card.hidden = true;
+      renderAttrQuickBar();
       return;
+    }
+    if (activeSugAttr !== attrName) {
+      selectedSugVals.clear();
+      sugValFilter = "";
+      sugAsinExpanded = false;
     }
     activeSugAttr = attrName;
     card.hidden = false;
-    q("#s18AttrSugTitle").innerHTML = `${esc(attrName)} <span class="s18-plan-badge ${sug.needs_fix ? "fix" : "clean"}">${sug.needs_fix ? "建议标准化" : "较规范"}</span> <span class="s18-help" style="margin:0">（${sug.unique_count || 0} 种唯一值${sug.unit ? ` · 目标单位 ${esc(sug.unit)}` : ""}）</span>`;
-    const chips = (sug.unique_values || []).map(u => `<span class="s18-sug-chip">${esc(u.value || "(空)")} ×${esc(u.count)}</span>`).join("");
+    renderAttrQuickBar();
+
+    const uvals = sug.unique_values || [];
+    const validVals = new Set(uvals.map(u => String(u.value ?? "").trim()));
+    for (const v of [...selectedSugVals]) {
+      if (!validVals.has(v)) selectedSugVals.delete(v);
+    }
+
+    const baseDiffBadge = sug.changed_from_baseline
+      ? ` <span class="s18-plan-badge edited">初始 ${esc(sug.baseline_unique_count)} 种 → 当前 ${esc(sug.unique_count)} 种</span>`
+      : "";
+    q("#s18AttrSugTitle").innerHTML = `${esc(attrName)} <span class="s18-plan-badge ${sug.needs_fix ? "fix" : "clean"}">${sug.needs_fix ? "建议标准化" : "较规范"}</span>${baseDiffBadge} <span class="s18-help" style="margin:0">（${sug.unique_count || 0} 种唯一值${sug.unit ? ` · 目标单位 ${esc(sug.unit)}` : ""}${sug.deterministic_map_count ? ` · 可确定性格式化 ${sug.deterministic_map_count} 项` : ""}）</span>`;
+
+    const qStr = sugValFilter.trim().toLocaleLowerCase();
+    const visibleVals = qStr ? uvals.filter(u => (u.value || "(空)").toLocaleLowerCase().includes(qStr)) : uvals;
+    const matchedRows = matchingRowsForSelectedValues(attrName, selectedSugVals);
+    const uniqueAsinsMap = new Map();
+    for (const r of matchedRows) {
+      const a = String(r.asin || "").trim();
+      if (a && !uniqueAsinsMap.has(a)) {
+        uniqueAsinsMap.set(a, { asin: a, url: r.url || "", val: String(r.values?.[attrName] ?? "").trim(), row_id: r.row_id });
+      }
+    }
+    const uniqueAsins = [...uniqueAsinsMap.values()];
+
+    const chips = visibleVals.map((u, idx) => {
+      const rawVal = String(u.value ?? "").trim();
+      const checked = selectedSugVals.has(rawVal);
+      return `<label class="s18-sug-chip${checked ? " is-selected" : ""}" data-sug-val-idx="${idx}"><input type="checkbox" data-sug-val-cb="${esc(rawVal)}" ${checked ? "checked" : ""}><span>${esc(rawVal || "(空)")}</span><span class="s18-unique-count">×${esc(u.count)}</span></label>`;
+    }).join("");
+
+    const shownAsins = sugAsinExpanded ? uniqueAsins : uniqueAsins.slice(0, 30);
+    const asinPanelHtml = selectedSugVals.size
+      ? `<div class="s18-asin-panel">
+          <div class="s18-row s18-between">
+            <strong>已选 ${selectedSugVals.size} 个唯一值 · 命中 ${matchedRows.length} 行 · 唯一 ASIN 链接（${uniqueAsins.length} 个）</strong>
+            ${uniqueAsins.length > 30 ? `<button type="button" class="btn-sm btn-ghost" id="s18ToggleMoreAsins">${sugAsinExpanded ? "收起" : `展开全部 ${uniqueAsins.length} 个`}</button>` : ""}
+          </div>
+          <div class="s18-asin-chips">${shownAsins.map(x => x.url
+            ? `<a class="s18-asin-chip" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" title="${esc(x.asin)} · 当前值：${esc(x.val || "(空)")}">${esc(x.asin)} ↗</a>`
+            : `<span class="s18-asin-chip">${esc(x.asin)}</span>`
+          ).join("") || `<span class="s18-help" style="margin:0">暂无可展示的 ASIN 链接</span>`}</div>
+        </div>`
+      : `<div class="s18-help" style="margin:6px 0 2px">勾选上方任意唯一值，即可查看对应的唯一 ASIN 链接、执行多模态复核，或删除选中值所在商品行。</div>`;
+
+    const baselineDiffHtml = sug.changed_from_baseline
+      ? `<details class="s18-baseline-diff"><summary>对比改动前后唯一值（初始 ${esc(sug.baseline_unique_count)} 种 → 当前 ${esc(sug.unique_count)} 种）</summary>
+          <div class="s18-diff-cols" style="margin-top:6px">
+            <div class="s18-diff-col"><div class="s18-diff-col-title">改动前 / 初始版本（${esc(sug.baseline_unique_count)} 种）</div>${(sug.baseline_unique_values || []).map(u => `<div class="s18-diff-item"><span>${esc(u.value || "(空)")}</span><span>×${esc(u.count)}</span></div>`).join("")}</div>
+            <div class="s18-diff-col"><div class="s18-diff-col-title">改动后 / 当前版本（${esc(sug.unique_count)} 种）</div>${uvals.map(u => `<div class="s18-diff-item"><span>${esc(u.value || "(空)")}</span><span>×${esc(u.count)}</span></div>`).join("")}</div>
+          </div>
+        </details>`
+      : "";
+
     q("#s18AttrSugBody").innerHTML =
-      `<div><strong>全表唯一值 · 商品行数</strong><div class="s18-sug-chips" tabindex="0" aria-label="全表唯一值与频次">${chips || "暂无取值"}</div></div>` +
-      `<div><strong>诊断：</strong>${esc(sug.diagnosis || "无")}</div>` +
+      `<div class="s18-val-toolbar">
+        <div class="s18-row">
+          <input id="s18ValFilter" type="search" class="s18-val-filter" value="${esc(sugValFilter)}" placeholder="筛选唯一值…">
+          <button type="button" class="btn-sm btn-ghost" id="s18ValSelectAll">全选可见</button>
+          <button type="button" class="btn-sm btn-ghost" id="s18ValClearSel" ${selectedSugVals.size ? "" : "disabled"}>清空勾选</button>
+        </div>
+        <div class="s18-row">
+          <button type="button" class="btn-sm btn-ok" id="s18ValRejudge" ${selectedSugVals.size && !chatSending ? "" : "disabled"} title="对选中唯一值命中的商品行，结合标题、五点、详细参数与全部图片链接执行多模态复核">复核选中值${selectedSugVals.size ? `（${matchedRows.length} 行）` : ""}</button>
+          <button type="button" class="btn-sm btn-ghost s18-btn-danger" id="s18ValDeleteRows" ${selectedSugVals.size ? "" : "disabled"} title="删除选中唯一值所在的全部商品行（可在操作记录中回滚）">删除选中值所在行${selectedSugVals.size ? `（${matchedRows.length} 行）` : ""}</button>
+        </div>
+      </div>` +
+      `<div><strong>全表唯一值 · 商品行数（勾选可看 ASIN 链接 / 复核 / 删行）</strong><div class="s18-sug-chips" tabindex="0" aria-label="全表唯一值与频次">${chips || "暂无匹配取值"}</div></div>` +
+      asinPanelHtml +
+      baselineDiffHtml +
+      `<div style="margin-top:8px"><strong>诊断：</strong>${esc(sug.diagnosis || "无")}</div>` +
       `<div style="margin-top:4px"><strong>建议方案：</strong>${esc(sug.recommended_plan || "按需规范")}</div>` +
       (sug.std_values?.length ? `<div style="margin-top:4px"><strong>建议标准值：</strong>${esc(sug.std_values.join("、"))}</div>` : "");
+
+    const bodyEl = q("#s18AttrSugBody");
+    bodyEl.querySelector("#s18ValFilter")?.addEventListener("input", e => {
+      sugValFilter = e.target.value;
+      renderAttrSuggestion(activeSugAttr);
+      const nf = q("#s18ValFilter");
+      if (nf) { nf.focus(); nf.setSelectionRange(nf.value.length, nf.value.length); }
+    });
+    bodyEl.querySelector("#s18ValSelectAll")?.addEventListener("click", () => {
+      visibleVals.forEach(u => selectedSugVals.add(String(u.value ?? "").trim()));
+      renderAttrSuggestion(activeSugAttr);
+    });
+    bodyEl.querySelector("#s18ValClearSel")?.addEventListener("click", () => {
+      selectedSugVals.clear();
+      renderAttrSuggestion(activeSugAttr);
+    });
+    bodyEl.querySelectorAll("[data-sug-val-cb]").forEach(cb => {
+      cb.addEventListener("change", () => {
+        const val = cb.getAttribute("data-sug-val-cb") ?? "";
+        if (cb.checked) selectedSugVals.add(val);
+        else selectedSugVals.delete(val);
+        renderAttrSuggestion(activeSugAttr);
+      });
+    });
+    bodyEl.querySelector("#s18ToggleMoreAsins")?.addEventListener("click", () => {
+      sugAsinExpanded = !sugAsinExpanded;
+      renderAttrSuggestion(activeSugAttr);
+    });
+    bodyEl.querySelector("#s18ValRejudge")?.addEventListener("click", () => {
+      if (!activeSugAttr || !selectedSugVals.size) return;
+      const valsList = [...selectedSugVals];
+      const rowsToCheck = matchingRowsForSelectedValues(activeSugAttr, selectedSugVals);
+      const asins = [...new Set(rowsToCheck.map(r => String(r.asin || "").trim()).filter(Boolean))];
+      const rowIds = rowsToCheck.map(r => String(r.row_id || "").trim()).filter(Boolean);
+      const valsPreview = valsList.map(v => v || "(空)").join("、");
+      const reqMsg = `请对属性「${activeSugAttr}」中当前取值为【${valsPreview}】的 ${rowsToCheck.length} 行商品（ASIN：${asins.slice(0, 60).join(", ")}${asins.length > 60 ? " 等" : ""}）执行逐行多模态复核（mode 必须为 apply，输出 rejudge_requests，scope="explicit"，row_ids=${JSON.stringify(rowIds)}），结合商品标题、五点描述、详细参数和全部图片链接重新核查并修正取值。`;
+      sendDshChat(reqMsg);
+    });
+    bodyEl.querySelector("#s18ValDeleteRows")?.addEventListener("click", async () => {
+      if (!activeSugAttr || !selectedSugVals.size) return;
+      const valsList = [...selectedSugVals];
+      const rowsToDel = matchingRowsForSelectedValues(activeSugAttr, selectedSugVals);
+      const valsPreview = valsList.map(v => v || "(空)").join("、");
+      if (!confirm(`确定删除属性「${activeSugAttr}」中取值为【${valsPreview}】的整行商品吗？\n将共删除 ${rowsToDel.length} 行（删除后可在下方「操作记录与回滚」中恢复）。`)) return;
+      try {
+        await post("delete-value-rows", { attribute: activeSugAttr, values: valsList });
+        selectedSugVals.clear();
+        options.toast?.(`已删除「${activeSugAttr}」中 ${rowsToDel.length} 行商品`, "ok");
+        await load();
+        await loadGrid(file, generation);
+      } catch (e) {
+        notice(`删除商品行失败：${e.message}`, true);
+      }
+    });
   }
 
   function renderExcelGrid() {
     const head = q("#s18ExcelHead"), bodyEl = q("#s18ExcelBody"), meta = q("#s18GridMeta"), pager = q("#s18GridPager");
     if (!head || !bodyEl) return;
     if (!gridData || !gridData.columns?.length) {
+      renderAttrQuickBar();
       head.innerHTML = "";
       const errMsg = gridData?.error || data?.error || "";
       bodyEl.innerHTML = `<tr><td class="s18-loading">${data?.ready ? "正在加载 Excel 工作表…" : esc(errMsg || "尚无可用输入，请先完成步骤16确认与步骤17标注。")}</td></tr>`;
@@ -539,6 +703,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       return;
     }
     const cols = gridData.columns;
+    renderAttrQuickBar();
     const sugs = gridData.suggestions || {};
     const { cellMap, deletedSet } = previewChangeMaps();
     const changedRowIds = new Set();
@@ -1283,6 +1448,20 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     q("#s18GridSearch")?.addEventListener("input", e => { gridSearch = e.target.value; gridPage = 0; renderExcelGrid(); });
     q("#s18GridOnlyChanged")?.addEventListener("change", e => { gridOnlyChanged = !!e.target.checked; gridPage = 0; renderExcelGrid(); });
     q("#s18AttrSugClose")?.addEventListener("click", () => { renderAttrSuggestion(""); renderExcelGrid(); });
+    q("#s18AttrDeleteCol")?.addEventListener("click", async () => {
+      if (!activeSugAttr) return;
+      const targetAttr = activeSugAttr;
+      if (!confirm(`确定删除整列属性「${targetAttr}」吗？\n删除后该列将从当前工作表及交付表中移除（可在下方「操作记录与回滚」中恢复）。`)) return;
+      try {
+        await post("delete-attribute", { attribute: targetAttr });
+        renderAttrSuggestion("");
+        options.toast?.(`已删除属性列「${targetAttr}」`, "ok");
+        await load();
+        await loadGrid(file, generation);
+      } catch (e) {
+        notice(`删除属性列失败：${e.message}`, true);
+      }
+    });
     q("#s18AttrSugCopy")?.addEventListener("click", () => {
       const sug = activeSugAttr ? gridData?.suggestions?.[activeSugAttr] : null;
       if (sug?.copy_prompt) {
