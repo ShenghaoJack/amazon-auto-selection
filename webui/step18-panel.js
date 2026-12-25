@@ -341,7 +341,11 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       const query = encodeURIComponent(selectedFile);
       const result = await options.api("/api/std-workspace/jobs?file=" + query);
       if (!current()) return;
-      let job = result.jobs?.find(item => classificationMatches(item, version));
+      // 只认最新的一条分类任务：它若取消/已应用，不再回退到更早的旧分类预览。
+      const classJobs = (result.jobs || []).filter(item =>
+        item.job_type === "redefine_product_type" && item.base_version === version);
+      let job = classJobs[0];
+      if (job && !classificationMatches(job, version)) job = null;
       if (!job) {
         let id;
         try { id = localStorage.getItem("s18-classification:" + selectedFile); } catch {}
@@ -745,6 +749,47 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
   }
 
+  async function applyTaxonomyProposal(proposalId) {
+    if (!proposalId || active || chatSending) return;
+    active = true;
+    controls();
+    const statusEl = q("#s18ChatStatus");
+    if (statusEl) statusEl.textContent = "正在把产品类型 / 产品细分类型写入表中…";
+    try {
+      await post("apply", {proposal_id: proposalId});
+      await load();
+      if (statusEl) statusEl.textContent = "已将产品类型 / 产品细分类型写入表中（可在操作记录中撤销）。";
+      options.toast?.("已写入产品类型 / 产品细分类型表", "ok");
+    } catch (e) {
+      if (statusEl) statusEl.textContent = `写入失败：${e.message}`;
+      notice(`写入失败：${e.message}`, true);
+    } finally {
+      active = false;
+      controls();
+    }
+  }
+
+  async function cancelTaxonomyPreview(msgIndex) {
+    const m = gridData?.chat?.messages?.[msgIndex];
+    if (!m || !m.taxonomy_job_id || active || chatSending) return;
+    if (!confirm("确定取消本次产品类型 / 产品细分类型预览？不会修改表格。")) return;
+    active = true;
+    controls();
+    const statusEl = q("#s18ChatStatus");
+    if (statusEl) statusEl.textContent = "正在取消产品类型预览…";
+    try {
+      await post("cancel-job", {job_id: m.taxonomy_job_id});
+      await load();
+      if (statusEl) statusEl.textContent = "已取消产品类型预览，数据未修改。";
+    } catch (e) {
+      if (statusEl) statusEl.textContent = `取消失败：${e.message}`;
+      notice(`取消失败：${e.message}`, true);
+    } finally {
+      active = false;
+      controls();
+    }
+  }
+
   function resetS18SugState() {
     __s18SugAdopted.clear();
     __s18SugEdits.clear();
@@ -983,7 +1028,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
     let lastTaxonomyIdx = -1;
     for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i] && msgs[i].role === "assistant" && msgs[i].taxonomy) { lastTaxonomyIdx = i; break; }
+      if (msgs[i] && msgs[i].role === "assistant" && msgs[i].taxonomy && !msgs[i].dismissed) { lastTaxonomyIdx = i; break; }
     }
     let lastAdviceIdx = -1;
     for (let i = msgs.length - 1; i >= 0; i--) {
@@ -1032,7 +1077,17 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         <div class="s18-dsh-bubble is-full">
           <div class="s18-dsh-reply-text">${esc(m.text || "")}</div>
           ${detailed && Array.isArray(m.suggestions) && m.suggestions.length ? renderS18Suggestions(m.suggestions, idx) : ""}
-          ${detailed && m.taxonomy && Array.isArray(m.taxonomy.types) ? `<div class="s18-dsh-section">${taxonomyHtml(m.taxonomy, m.correction_report)}</div>` : ""}
+          ${detailed && m.taxonomy && Array.isArray(m.taxonomy.types) ? `<div class="s18-dsh-section">${taxonomyHtml(m.taxonomy, m.correction_report)}
+            ${m.applied
+              ? `<div class="s18-dsh-actions"><span class="s18-plan-badge clean">已写入表中</span></div>`
+              : `<div class="s18-dsh-actions">
+                   <span class="s18-help" style="margin:0">产品类型预览尚未写入表格</span>
+                   <div class="s18-row">
+                     <button type="button" class="btn-sm btn-ghost" data-taxonomy-cancel="${idx}">取消预览</button>
+                     <button type="button" class="btn-sm btn-ok" data-taxonomy-apply="${esc(m.proposal_id || "")}">写入表中</button>
+                   </div>
+                 </div>`}
+          </div>` : ""}
           ${renderUniqueDiffMarkup(diffs)}
           ${renderInlineDiffExcelMarkup(cells, dels)}
           ${actionsHtml}
@@ -1066,6 +1121,12 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     });
     log.querySelectorAll("[data-chat-apply]").forEach(btn => {
       btn.onclick = () => applyChatProposal();
+    });
+    log.querySelectorAll("[data-taxonomy-apply]").forEach(btn => {
+      btn.onclick = () => applyTaxonomyProposal(btn.getAttribute("data-taxonomy-apply") || "");
+    });
+    log.querySelectorAll("[data-taxonomy-cancel]").forEach(btn => {
+      btn.onclick = () => cancelTaxonomyPreview(Number(btn.getAttribute("data-taxonomy-cancel")));
     });
     autoGrowS18SugTextareas();
     if (stream && msgs.length) stream.scrollTop = keepScroll ? prevScrollTop : stream.scrollHeight;

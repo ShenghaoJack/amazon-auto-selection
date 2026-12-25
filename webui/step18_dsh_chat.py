@@ -456,6 +456,11 @@ def append_product_type_chat_message(workspace: Workspace, job_id: str, result: 
         messages = list(cur.get("messages") or [])
         if any(str(m.get("taxonomy_job_id") or "") == str(job_id) for m in messages if isinstance(m, dict)):
             return {}
+        # A newer taxonomy supersedes older table messages; keep them in history
+        # but do not fall back to a stale preview if the new one is cancelled.
+        for old in messages:
+            if isinstance(old, dict) and old.get("taxonomy") and old.get("taxonomy_job_id") != str(job_id):
+                old["dismissed"] = True
         messages.append(message)
         payload = {
             "generation": int(cur.get("generation") or 0),
@@ -466,6 +471,21 @@ def append_product_type_chat_message(workspace: Workspace, job_id: str, result: 
         }
         write_json_atomic(workspace.store / _DSH_CHAT_FILENAME, payload)
     return message
+
+
+def dismiss_product_type_chat_message(workspace: Workspace, job_id: str) -> dict[str, Any]:
+    """Mark a taxonomy chat message as cancelled (used by the chat '取消预览' button)."""
+    cur = load_dsh_chat_state(workspace)
+    messages = list(cur.get("messages") or [])
+    changed = False
+    for m in messages:
+        if isinstance(m, dict) and str(m.get("taxonomy_job_id") or "") == str(job_id):
+            m["dismissed"] = True
+            changed = True
+    if changed:
+        cur["messages"] = messages
+        save_dsh_chat_state(workspace, cur)
+    return {"ok": True, "dismissed": changed}
 
 
 def _resolve_chat_with_pending(workspace: Workspace, state: dict[str, Any]) -> dict[str, Any]:

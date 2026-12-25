@@ -92,6 +92,12 @@ def cancel_job(workspace, job_id):
                    message="正在取消，等待当前请求结束" if alive else "已取消，未应用数据",
                    updated_at=stamp())
         write_json_atomic(path, job)
+    if job.get("status") == "cancelled" and job.get("job_type") == "redefine_product_type":
+        try:
+            from webui.step18_dsh_chat import dismiss_product_type_chat_message
+            dismiss_product_type_chat_message(workspace, job_id)
+        except Exception:
+            pass
     return {"ok": True, "status": job["status"]}
 
 
