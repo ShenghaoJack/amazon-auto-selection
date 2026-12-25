@@ -917,6 +917,46 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     ].join("\n");
   }
 
+  function s18SplitMapValue(v) {
+    return String(v || "").split(/[、，,\/／+＋]+/).map(x => x.trim()).filter(Boolean);
+  }
+
+  // 采纳前覆盖校验：value_maps 是模型挑出的“要改的旧值”，不是全量标准词表。
+  // 把不在映射旧值里、也不在建议目标/目标分项里的当前唯一值列出来，提醒人工确认。
+  // 若本轮是 rejudge（带 rejudge_requests），不会执行 value_maps，故跳过，避免误报。
+  function s18CoverageGaps(adopted) {
+    const gaps = [];
+    const source = gridData?.suggestions || {};
+    for (const item of adopted) {
+      if ((item.rejudge_requests || []).length) continue;
+      const attr = String(item.attribute || "");
+      const g = source[attr];
+      if (!g || !Array.isArray(g.unique_values) || !g.unique_values.length) continue;
+      const maps = item.value_maps || {};
+      const froms = new Set(Object.keys(maps).map(x => String(x).trim()).filter(Boolean));
+      const atoms = new Set(["未明确"]);
+      for (const value of Object.values(maps)) {
+        const target = String(value || "").trim();
+        if (!target) continue;
+        atoms.add(target);
+        s18SplitMapValue(target).forEach(part => atoms.add(part));
+      }
+      const missing = [];
+      let rows = 0;
+      for (const u of g.unique_values) {
+        const value = String(u.value ?? "").trim();
+        if (!value || value === "未明确" || froms.has(value) || atoms.has(value)) continue;
+        const parts = s18SplitMapValue(value);
+        if (parts.length && parts.every(part => atoms.has(part))) continue; // 多选组合分项均为标准值
+        missing.push({value, count: Number(u.count || 0)});
+        rows += Number(u.count || 0);
+      }
+      if (missing.length) gaps.push({attribute: attr, missing, rows,
+        total: g.unique_values.length, mapCount: froms.size});
+    }
+    return gaps;
+  }
+
   function renderChatLog(opts = {}) {
     const log = q("#s18ChatLog"), stream = q("#s18ChatStream"), meta = q("#s18ChatSessionMeta");
     if (!log) return;
@@ -1126,6 +1166,21 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       return;
     }
     const wantsModify = !fromButton && /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改|处理|建议表|选中/.test(msg);
+    if (adopted.length && wantsModify) {
+      // 本轮若带重判，实际只会执行重判，value_maps 不生效，覆盖校验会误报。
+      const hasRejudge = adopted.some(item => (item.rejudge_requests || []).length);
+      const gaps = hasRejudge ? [] : s18CoverageGaps(adopted);
+      if (gaps.length) {
+        const lines = gaps.slice(0, 10).map(g => {
+          const vals = g.missing.slice(0, 10).map(m => `${m.value}×${m.count}`).join("；");
+          return `• ${g.attribute}：${g.missing.length}个值（${g.rows}行）未覆盖\n  ${vals}${g.missing.length > 10 ? ` …等共${g.missing.length}个` : ""}`;
+        });
+        if (gaps.length > 10) lines.push(`…还有 ${gaps.length - 10} 个属性`);
+        console.warn("[步骤18 采纳覆盖校验] 未覆盖唯一值", gaps);
+        const check = `发送前检查：这些当前唯一值既不在 value_maps 的旧值里，也不在建议的标准值/目标里，可能漏映射：\n\n${lines.join("\n")}\n\n这些值有些可能本来就是正确的标准值。\n点「取消」返回补充映射；点「确定」仍然发送。\n完整清单已输出到浏览器控制台。`;
+        if (!window.confirm(check)) return;
+      }
+    }
     const sendMsg = (adopted.length && wantsModify) ? buildS18AdoptMessage(msg, adopted) : msg;
     const adoptMarks = (adopted.length && wantsModify) ? collectS18AdoptMarks() : [];
     chatSending = true;
@@ -1199,7 +1254,10 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
           if (parts.length !== 4) return;
           const key = parts[0] + ":" + parts[1], mi = Number(parts[2]), field = parts[3];
           const ed = __s18SugEdits.get(key);
-          if (ed && ed.maps[mi]) ed.maps[mi][field] = el.value;
+          if (ed && ed.maps[mi]) {
+            if (field === "to" && !("s18PrevTo" in el.dataset)) el.dataset.s18PrevTo = ed.maps[mi].to;
+            ed.maps[mi][field] = el.value;
+          }
           return;
         }
         if (el.matches("[data-s18-sug-cell]")) {
@@ -1216,6 +1274,37 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         }
       });
       chatLogEl.addEventListener("change", e => {
+        const mapEl = e.target && e.target.matches && e.target.matches("[data-s18-sug-map]") ? e.target : null;
+        if (mapEl) {
+          const parts = String(mapEl.getAttribute("data-s18-sug-map") || "").split(":");
+          if (parts.length !== 4 || parts[3] !== "to") return;
+          const ed = __s18SugEdits.get(parts[0] + ":" + parts[1]);
+          const mi = Number(parts[2]);
+          const prevTo = String(mapEl.dataset.s18PrevTo || "").trim();
+          delete mapEl.dataset.s18PrevTo;
+          const newTo = String(ed && ed.maps[mi] ? ed.maps[mi].to : "").trim();
+          if (!ed || !prevTo || !newTo || prevTo === newTo) return;
+          // 典型场景：原映射 重力自动出水→重力自动补水，你把目标改成重力自动出水。
+          // 此时新目标本身就是某条映射的旧值；原来的目标「重力自动补水」会留在表里。
+          // 若新的目标链已有别的去向，也不能只改 A→B 而漏掉 B→新目标。
+          const isOldValue = ed.maps.some(p => String(p.from || "").trim() === newTo);
+          if (!isOldValue) return;
+          const already = ed.maps.some(p => String(p.from || "").trim() === prevTo
+            && String(p.to || "").trim() === newTo);
+          if (already) return;
+          const addIt = confirm(
+            `检测到你把目标值改为「${newTo}」，它本身还是一条映射的旧值。\n\n` +
+            `原来的目标「${prevTo}」如果仍存在于表中，会因为没有映射而保留旧值。\n\n` +
+            `是否自动补一条映射：\n「${prevTo}」→「${newTo}」？\n\n` +
+            `点「取消」则不自动添加，可以手动调整映射。`
+          );
+          if (addIt) {
+            ed.maps.push({from: prevTo, to: newTo});
+            renderChatLog({keepScroll: true});
+            options.toast?.(`已补映射：${prevTo} → ${newTo}`, "ok");
+          }
+          return;
+        }
         const chk = e.target && e.target.matches && e.target.matches("[data-s18-sug-adopt]") ? e.target : null;
         if (!chk) return;
         const key = chk.getAttribute("data-s18-sug-adopt");
@@ -1313,5 +1402,5 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       } catch (e) { notice(e.message, true); }
     });
   }
-  return {mount,load,isExporting:selectedFile=>exportingFiles.has(selectedFile)};
+  return {mount,load,isExporting:selectedFile=>exportingFiles.has(selectedFile),_coverageGaps:s18CoverageGaps};
 })();
