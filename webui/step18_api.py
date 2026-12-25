@@ -919,6 +919,16 @@ def start_redefine_product_type(workspace, request, config_values, *, client_fac
                 message="二级产品类型归纳完成，确认应用后才改变数据" if use_hierarchy else "产品类型重定义完成，确认应用后才改变数据",
                 result=summary,
             )
+            try:
+                from webui.step18_dsh_chat import append_product_type_chat_message
+                append_product_type_chat_message(workspace, ident, summary)
+            except Exception as exc:
+                try:
+                    summary.setdefault("warnings", []).append(
+                        {"row_id": "-", "attribute": "-", "reason": f"分类结果对话展示写入失败：{exc}"}
+                    )
+                except Exception:
+                    pass
         except JobCancelled:
             job.update(status="cancelled", message="已取消，未应用数据", result=None)
         except Exception as exc:

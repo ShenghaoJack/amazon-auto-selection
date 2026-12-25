@@ -1062,10 +1062,76 @@ def define_product_types_from_attrs(llm, state, *, key_attributes=None, guidance
         if not key_attrs:
             key_attrs = list(profile["combo_attributes"])
 
+    rationale = str(raw.get("rationale") or "").strip()
+    # 第二轮只使用已经选出的核心属性及其**全部唯一值**生成最终体系。
+    # 第一轮广泛看候选属性是为了选对判别维度；最终定义不能依赖未入选属性
+    # （也不能只凭各属性前 6 个值猜长尾边界）。
+    if key_attrs:
+        core_rows = list(state.get("rows") or [])
+        core_lines: list[str] = []
+        for k in key_attrs:
+            counts: dict[str, int] = {}
+            for row in core_rows:
+                v = value((((row.get("attributes") or {}).get(k) or {}).get("value")))
+                if not unknown(v):
+                    counts[v] = counts.get(v, 0) + 1
+            vals = " / ".join(f"{v}({c})" for v, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+            core_lines.append(f"- {k}（{len(counts)}种值）：{vals}")
+        core_profile = build_product_type_profile(state, key_attributes=key_attrs)
+        core_combo_lines = [
+            f"- [{g['count']}个] " + " | ".join(f"{k}={v}" for k, v in g["attrs"].items())
+            for g in core_profile["top_combos"][:25]
+        ]
+        core_prompt = f"""你是资深亚马逊品类结构化专家。上一轮已选定以下核心属性（key_attributes）：
+{_json(key_attrs)}
+现在请你**只使用这些核心属性的取值**，重新定义一套最终的互斥且穷尽（MECE）二级产品类型体系（一级产品大类 parent_type + 二级产品细分类型 name）。不得引入其他属性。
+
+## 核心属性的全部唯一值及全表频次
+{chr(10).join(core_lines)}
+
+## 核心属性取值的高频组合（最多25组）
+{chr(10).join(core_combo_lines)}
+
+## 上一版草案（可修订）
+{_json(types)}
+
+## 要求
+1. key_attributes 必须保持为 {_json(key_attrs)}，不得增删；
+2. 每个类型的 criteria 必须只引用上面列出的核心属性的真实取值；形状/容量档位等不能作为唯一分类依据；
+3. 类型定义要互斥且穷尽、给出 priority（越小越优先）、parent_type、criteria；
+4. 目标 3~10 个二级细分类型；若上一版草案已合理可沿用，但必须用本轮给出的完整核心属性值核对所有取值。
+
+严格输出 JSON：{{"key_attributes": {_json(key_attrs)}, "rationale": "...", "types": [{{"priority": 1, "name": "...", "parent_type": "...", "criteria": "..."}}]}}
+"""
+        core_raw = llm.chat_json(core_prompt, temperature=0, max_tokens=3000)
+        core_types: list[dict] = []
+        if isinstance(core_raw, dict):
+            seen_core: set[str] = set()
+            for idx, t in enumerate(core_raw.get("types") or [], 1):
+                if not isinstance(t, dict):
+                    continue
+                nm = str(t.get("name") or "").strip()
+                cr = str(t.get("criteria") or "").strip()
+                if not nm or nm in seen_core or unknown(nm):
+                    continue
+                seen_core.add(nm)
+                parent = str(t.get("parent_type") or "").strip()
+                if not parent or unknown(parent):
+                    parent = nm
+                try:
+                    prio = int(t.get("priority") or idx)
+                except (TypeError, ValueError):
+                    prio = idx
+                core_types.append({"priority": prio, "name": nm, "parent_type": parent, "criteria": cr})
+        if len(core_types) >= 2:
+            core_types.sort(key=lambda x: (x["priority"], x["name"]))
+            types = core_types
+            rationale = str(core_raw.get("rationale") or rationale).strip() or rationale
+
     has_hierarchy = any(t["parent_type"] != t["name"] for t in types)
     return {
         "key_attributes": key_attrs,
-        "rationale": str(raw.get("rationale") or "").strip(),
+        "rationale": rationale,
         "has_hierarchy": has_hierarchy,
         "types": types,
     }
@@ -1143,7 +1209,6 @@ def reclassify_product_types(llm, state, taxonomy, *, progress=None, batch=25) -
     allowed = {t["name"] for t in types} | {"未明确"}
     key_attrs = list(taxonomy.get("key_attributes") or [])
     rows = list(state.get("rows") or [])
-    excluded_ctx = {"产品类型", "颜色", "商品尺寸", "商品重量"} | set(key_attrs)
 
     type_block = "\n".join(f"- {t['name']}：{t.get('criteria') or '按关键属性匹配'}" for t in types)
     results: dict[str, tuple[str, str]] = {}
@@ -1158,21 +1223,15 @@ def reclassify_product_types(llm, state, taxonomy, *, progress=None, batch=25) -
             for k in key_attrs:
                 v = value((rattrs.get(k) or {}).get("value"))
                 key_vals[k] = "未明确" if unknown(v) else v
-            other_vals = {}
-            for a_name, cell in rattrs.items():
-                if a_name in excluded_ctx:
-                    continue
-                v = value((cell or {}).get("value"))
-                if not unknown(v):
-                    other_vals[a_name] = v
-                    if len(other_vals) >= 12:
-                        break
+            # 只用已经选定的核心属性取值。此前还会夹带最多 12 个其他已标
+            # 属性（实测 435/442 行被夹带，5759 个值）；这会绕开核心判定
+            # 边界，也让分类口径不可复现。标题仍仅作为关键属性全缺失时
+            # 的兜底辅助。
             payload.append({
                 "row_id": row["id"],
                 "标题": str((row.get("input") or {}).get("标题") or "")[:160],
                 "原产品类型": value((rattrs.get("产品类型") or {}).get("value")),
                 "关键属性": key_vals,
-                "其他已标属性": other_vals,
             })
 
         prompt = f"""你是严谨的电商商品归类专家。请**严格依据下方已定义的产品类型体系**，结合每行商品已经标注好的「关键属性」取值，为每行判定新的「产品类型」。
@@ -1181,7 +1240,7 @@ def reclassify_product_types(llm, state, taxonomy, *, progress=None, batch=25) -
 {type_block}
 
 ## 归类规则
-1. 必须优先依据「关键属性」的组合取值套用上述判定边界；「标题」与「其他已标属性」仅在关键属性缺失时作辅助印证；
+1. 必须只依据「关键属性」的组合取值套用上述判定边界；「标题」仅在关键属性均缺失时作兜底辅助，不得用其他属性改写核心边界；
 2. 严禁自造清单以外的新类型名；只有当决定归类的关键属性均未明确且标题也无法判断时才填「未明确」；
 3. `basis` 用 30 字以内简述所依据的关键属性取值。
 

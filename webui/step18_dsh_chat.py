@@ -409,6 +409,54 @@ def discard_dsh_pending(workspace: Workspace) -> dict[str, Any]:
     return {"ok": True, "pending_proposal": None}
 
 
+def append_product_type_chat_message(workspace: Workspace, job_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    """把二级产品类型归纳结果作为一条可持久化的对话消息写入 dsh_chat.
+
+    该消息不参与 DSH 会话上下文（session_id 不变），只是把产品大类/细分类型
+    体系表展示在对话流里，并保留 proposal_id，供界面判断是否已经应用。
+    """
+    taxonomy = result.get("taxonomy") if isinstance(result.get("taxonomy"), dict) else {}
+    types = taxonomy.get("types") if isinstance(taxonomy.get("types"), list) else []
+    if not types:
+        return {}
+    keys = [str(k).strip() for k in (taxonomy.get("key_attributes") or []) if str(k).strip()]
+    parents = {str(t.get("parent_type") or t.get("name") or "").strip() for t in types}
+    parents.discard("")
+    key_text = "、".join(keys) if keys else "自动识别"
+    text = (
+        f"已按核心属性「{key_text}」归纳出 {len(types)} 个二级产品类型"
+        f"（{len(parents)} 个一级产品大类）。下方为产品类型 / 产品细分类型表；"
+        "确认分类预览并应用后才会写入表格。"
+    )
+    message = {
+        "role": "assistant",
+        "mode": "redefine_product_type",
+        "ts": stamp(),
+        "text": text,
+        "proposal_id": str(result.get("id") or ""),
+        "taxonomy_job_id": str(job_id or ""),
+        "taxonomy": taxonomy,
+        "correction_report": result.get("correction_report") if isinstance(result.get("correction_report"), dict) else {},
+        "changed_columns": int(result.get("changed_columns") or 0),
+        "reviewed_rows": int(result.get("reviewed_rows") or 0),
+    }
+    with spec_lock(workspace.store):
+        cur = load_dsh_chat_state(workspace)
+        messages = list(cur.get("messages") or [])
+        if any(str(m.get("taxonomy_job_id") or "") == str(job_id) for m in messages if isinstance(m, dict)):
+            return {}
+        messages.append(message)
+        payload = {
+            "generation": int(cur.get("generation") or 0),
+            "session_id": str(cur.get("session_id") or ""),
+            "messages": messages[-_MAX_CHAT_HISTORY:],
+            "pending_proposal_id": str(cur.get("pending_proposal_id") or ""),
+            "updated_at": stamp(),
+        }
+        write_json_atomic(workspace.store / _DSH_CHAT_FILENAME, payload)
+    return message
+
+
 def _resolve_chat_with_pending(workspace: Workspace, state: dict[str, Any]) -> dict[str, Any]:
     """Return chat state enriched with per-message `applied` flag and recoverable `pending_proposal`."""
     chat = load_dsh_chat_state(workspace)

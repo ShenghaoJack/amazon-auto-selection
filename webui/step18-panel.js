@@ -367,9 +367,13 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       if (job.status === "done") {
         await showPagedJob(id);
         if (!current()) return;
-        notice("请核对分类预览，确认应用后才会写入表格。");
-        q("#s18Preview")?.scrollIntoView({block:"start",behavior:"smooth"});
-        q("#s18Preview")?.focus({preventScroll:true});
+        // 后端同时把分类表作为一条对话消息写入 dsh_chat；重新取 grid 让
+        // 对话流立即出现产品类型/细分类型表，而不是只留在预览框里。
+        await loadGrid(file, epoch);
+        if (!current()) return;
+        notice("分类预览已生成并显示在对话中；确认应用后才会写入表格。");
+        const lastBubble = [...(q("#s18ChatLog")?.querySelectorAll(".s18-dsh-turn.assistant") || [])].pop();
+        lastBubble?.scrollIntoView({block:"start", behavior:"smooth"});
         return;
       }
       notice("二级产品类型归纳中：" + (job.message || "请稍候…"));
@@ -975,7 +979,11 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     // 否则每次发送或确认预览都要同步重建整页，Chrome 会报“页面无响应”。
     let lastAssistantIdx = -1;
     for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i] && msgs[i].role === "assistant") { lastAssistantIdx = i; break; }
+      if (msgs[i] && msgs[i].role === "assistant" && !msgs[i].taxonomy) { lastAssistantIdx = i; break; }
+    }
+    let lastTaxonomyIdx = -1;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i] && msgs[i].role === "assistant" && msgs[i].taxonomy) { lastTaxonomyIdx = i; break; }
     }
     let lastAdviceIdx = -1;
     for (let i = msgs.length - 1; i >= 0; i--) {
@@ -993,6 +1001,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     };
     keepRound(lastAssistantIdx);
     keepRound(lastAdviceIdx);
+    if (lastTaxonomyIdx >= 0) visible.add(lastTaxonomyIdx);
     msgs.forEach((m, idx) => {
       if (chatPending?.id && m.proposal_id && chatPending.id === m.proposal_id) keepRound(idx);
     });
@@ -1023,6 +1032,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         <div class="s18-dsh-bubble is-full">
           <div class="s18-dsh-reply-text">${esc(m.text || "")}</div>
           ${detailed && Array.isArray(m.suggestions) && m.suggestions.length ? renderS18Suggestions(m.suggestions, idx) : ""}
+          ${detailed && m.taxonomy && Array.isArray(m.taxonomy.types) ? `<div class="s18-dsh-section">${taxonomyHtml(m.taxonomy, m.correction_report)}</div>` : ""}
           ${renderUniqueDiffMarkup(diffs)}
           ${renderInlineDiffExcelMarkup(cells, dels)}
           ${actionsHtml}
