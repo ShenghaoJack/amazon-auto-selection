@@ -4,6 +4,7 @@ import openpyxl
 import pytest
 
 from tools.attr_stability.numeric_values import normalize_numeric
+from tools.attr_stability.boundary_guard import enforce_numeric_guard
 from tools.attr_stability.spec_io import make_annotation_contract
 from tools.attr_stability.step18_model import plan_action
 from tools.attr_stability.step18_workspace import Workspace, explicit_unit_requirement
@@ -42,6 +43,31 @@ def test_area_intervals_convert_both_bounds_without_collapsing():
     assert lo == pytest.approx(10.7639104167) and hi == pytest.approx(21.5278208334)
     assert normalize_numeric("2-1m²", {"unit": "sq.ft"})[1] == "failed"
     assert normalize_numeric("1m²-2L", {"unit": "sq.ft"})[1] == "failed"
+
+
+@pytest.mark.parametrize("raw, unit", [
+    ("4餐/天", "餐/天"), ("1-4餐/天", "餐/天"), ("1-10餐/天", "餐/天"),
+    ("1-24份/餐", "份/餐"), ("0-24份/餐", "份/餐"), ("1-50份/餐", "份/餐"),
+])
+def test_target_spelled_composite_units_are_accepted(raw, unit):
+    params = {"unit": unit, "unit_required": True, "range_mode": "keep"}
+    assert normalize_numeric(raw, params, preserve_target_format=True) == (raw, "ok")
+    assert normalize_numeric(raw, params) == (raw, "ok")
+
+
+def test_numeric_guard_does_not_clear_custom_per_time_ranges():
+    deliverable = [{"xl_row": 22, "attributes": {
+        "每日最大喂食餐数": "1-4餐/天", "每日最大喂食餐数_来源": "标题",
+        "每日最大喂食餐数_依据": "1-4 Meals Dry Food",
+    }}]
+    res = enforce_numeric_guard(
+        deliverable,
+        [{"name": "每日最大喂食餐数", "rule": "numeric",
+          "params": {"unit": "餐/天", "unit_required": True, "range_mode": "keep"}}],
+        clear_failed=True, normalize_values=True,
+    )
+    assert res["failed"] == []
+    assert deliverable[0]["attributes"]["每日最大喂食餐数"] == "1-4餐/天"
 
 
 @pytest.mark.parametrize("requirement, target", [("单位统一为sq.ft", "sq.ft"), ("统一单位为sq.ft", "sq.ft"),

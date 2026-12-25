@@ -86,6 +86,16 @@ def normalize_numeric(value: Any, params: Mapping, *, preserve_target_format=Fal
         number_text = re.sub(r"^([-+]?\d+),(\d{1,2})(?=\s*[^\d]|$)", r"\1.\2", number_text)
         if re.fullmatch(_NUMBER, number_text):
             return float(number_text.replace(",", ".")), True
+        # Some numeric attributes declare a composite unit that is not in the SI
+        # unit table (e.g. 餐/天, 份/餐).  Accept a value already spelled exactly
+        # with that target unit before falling back to parse_measure; otherwise
+        # normalize_numeric() reports "failed" and the hard guard erases valid
+        # ranges such as 1-4餐/天 / 1-24份/餐 to 未明确.
+        target_direct = re.fullmatch(
+            rf"({_NUMBER})\s*{re.escape(target)}", number_text, flags=re.IGNORECASE
+        )
+        if target_direct:
+            return float(target_direct.group(1).replace(",", ".")), False
         parsed = parse_measure(number_text, prefer=quantity)
         if parsed is None:
             custom = re.fullmatch(rf"({_NUMBER})\s*(.+)", number_text)
