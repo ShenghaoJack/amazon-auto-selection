@@ -282,7 +282,7 @@ def build_gap_fill_prompt(
                                     '商品尺寸', '商品重量_换算'),
     image_urls: Optional[Sequence[str]] = None,
     original_values: Optional[Mapping[str, Any]] = None,
-    max_chars: int = 2600,
+    max_chars: Optional[int] = None,
 ) -> str:
     """拼一次「定向追问」的提示词。
 
@@ -294,7 +294,7 @@ def build_gap_fill_prompt(
         v = row.get(c)
         if v:
             s = str(v)
-            if len(s) > max_chars:
+            if max_chars is not None and max_chars > 0 and len(s) > max_chars:
                 s = s[:max_chars] + '…'
             ev.append('### %s\n%s' % (c, s))
     out = [
@@ -337,7 +337,7 @@ def build_block_gap_prompt(
     base_prompt: str = GAP_FILL_CORE,
     evidence_cols: Sequence[str] = ('标题', '亮点', '五点描述', 'SKU', '详细参数',
                                     '商品尺寸', '商品重量_换算'),
-    max_chars: int = 2600,
+    max_chars: Optional[int] = None,
 ) -> str:
     """**块级**追问提示词：`plan_items` 是 `find_gaps()` 里一个 chunk 的条目。
 
@@ -368,7 +368,7 @@ def build_block_gap_prompt(
             v = r.get(c)
             if v:
                 s = str(v)
-                if len(s) > max_chars:
+                if max_chars is not None and max_chars > 0 and len(s) > max_chars:
                     s = s[:max_chars] + '…'
                 out.append('**%s**：%s' % (c, s))
         img = r.get('图片链接')
@@ -445,7 +445,7 @@ def build_vision_prompt(
     n_images: int = 0,
     evidence_cols: Sequence[str] = ('标题', '亮点', '五点描述', 'SKU', '详细参数',
                                     '商品尺寸', '商品重量（单位换算）'),
-    max_chars: int = 1500,
+    max_chars: Optional[int] = None,
 ) -> str:
     """**视觉**版追问提示词：一行一调，随附该行图片（URL 直传）。
 
@@ -469,7 +469,7 @@ def build_vision_prompt(
         v = row.get(c)
         if v:
             s = str(v)
-            if len(s) > max_chars:
+            if max_chars is not None and max_chars > 0 and len(s) > max_chars:
                 s = s[:max_chars] + '…'
             ev.append('- **%s**：%s' % (c, s))
     if ev:

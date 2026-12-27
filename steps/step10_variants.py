@@ -246,7 +246,7 @@ def _extract_text_fields(html: str) -> tuple[str, list[str], str]:
     parser = _ListingParser("")
     parser.feed(html)
     parser.close()
-    return " ".join("".join(parser.parts["title"]).split()), parser.bullets[:5], _extract_main_image(html)
+    return " ".join("".join(parser.parts["title"]).split()), list(parser.bullets), _extract_main_image(html)
 
 
 _GENERIC_PAGE_BRANDS = frozenset({
@@ -2164,7 +2164,7 @@ class Step10Variants(BaseStep):
         parser.close()
         main_img = _extract_main_image(text)
         title = " ".join("".join(parser.parts["title"]).split())
-        bullets = parser.bullets[:5]
+        bullets = list(parser.bullets)
         if not title and not bullets:
             return self._reject_record(asin, text, now, source_url, final_url, source,
                                        "商品标题和五点均未解析到，需补抓", parent, variants, pv)

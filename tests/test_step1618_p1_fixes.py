@@ -99,15 +99,55 @@ def _write_split_xlsx(path: Path, cols: list[str]) -> None:
     wb.save(path)
 
 
-def test_load_rows_rejects_missing_required_column(tmp_path):
+def _write_split_rows(path: Path, cols: list[str], data_rows: list[list[str]]) -> None:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "AI已补充"
+    ws.append(cols)
+    for row in data_rows:
+        ws.append(row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(path)
+
+
+def test_load_rows_allows_partial_required_columns_and_partial_empty_rows(tmp_path):
     ctx = _ctx(tmp_path)
     cols = ["父ASIN", "标题", "五点描述", "详细参数", "图片链接"]        # 缺 SKU
-    _write_split_xlsx(Path(ctx.paths.cat_root) / UPSTREAM_SPLIT, cols)
+    _write_split_rows(
+        Path(ctx.paths.cat_root) / UPSTREAM_SPLIT,
+        cols,
+        [
+            ["P1", "", "", "", ""],          # 5 列全空行
+            ["P2", "Cat Feeder", "", "", ""],  # 仅 1 列有值
+        ],
+    )
     st = Step17AttrAnnotation()
     st.bind_cat(ctx)
+    rows = st._load_rows(ctx, str(tmp_path / "out"))
+    assert len(rows) == 2
+    assert rows[1]["标题"] == "Cat Feeder"
+
+
+def test_load_rows_rejects_when_all_five_columns_missing_or_empty(tmp_path):
+    ctx = _ctx(tmp_path)
+    st = Step17AttrAnnotation()
+    st.bind_cat(ctx)
+
+    # 1. 表头 5 列一个都没有
+    _write_split_rows(Path(ctx.paths.cat_root) / UPSTREAM_SPLIT, ["父ASIN", "价格"], [["P1", "10"]])
     with pytest.raises(StepDataError) as ei:
-        st._load_rows(ctx, str(tmp_path / "out"))
-    assert "SKU" in str(ei.value) and "必需列" in str(ei.value)
+        st._load_rows(ctx, str(tmp_path / "out1"))
+    assert "至少需存在 1 列" in str(ei.value)
+
+    # 2. 表头有部分参考列，但全表全为空值
+    _write_split_rows(
+        Path(ctx.paths.cat_root) / UPSTREAM_SPLIT,
+        ["父ASIN", "标题", "SKU"],
+        [["P1", "", ""], ["P2", "   ", ""]],
+    )
+    with pytest.raises(StepDataError) as ei2:
+        st._load_rows(ctx, str(tmp_path / "out2"))
+    assert "均为空" in str(ei2.value)
 
 
 def test_load_rows_accepts_complete_header(tmp_path):

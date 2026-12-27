@@ -28,10 +28,12 @@ def test_step17_uses_full_boundaries_when_requested():
     step=Step17AttrAnnotation()
     step._spec_attributes=[
         {'name':'餐数','hint':'必须明确每日周期；48小时2餐不能写每天2餐','hint_short':'读取餐数','use_full_hint':True},
-        {'name':'材质','hint':'完整说明','hint_short':'读取材质'}]
+        {'name':'材质','hint':'完整说明','hint_short':'读取材质'},
+        {'name':'颜色','hint':'','hint_short':'读取颜色'}]
     output=step._build_attr_hint_block(None)
     assert '48小时2餐不能写每天2餐' in output
-    assert '读取材质' in output and '完整说明' not in output
+    assert '完整说明' in output
+    assert '读取颜色' in output
 
 def test_extraction_prompt_uses_soft_ratio_and_preserves_evidence_boundaries():
     import pandas as pd

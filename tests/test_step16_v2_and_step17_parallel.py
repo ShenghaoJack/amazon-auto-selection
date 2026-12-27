@@ -267,13 +267,10 @@ def test_step16_modes_follow_data_period_and_next_button_is_step17():
 
     html = Path("webui/index.html").read_text(encoding="utf-8")
     assert 'id="step16RunMode"' not in html
-    assert 'id="step16ModeInfo"' in html
-    assert 'id="btnStep16RunMode"' in html
-    start = html.index("async function runStep17FromAttr()")
-    end = html.index("function updateAttrStatus()", start)
-    action = html[start:end]
-    assert 'step: 17' in action and 'step: 16' not in action
-    assert '__attrDirty' in action and 'status !== "confirmed"' in action
+    assert 'id="step16ModeInfo"' not in html
+    assert 'id="btnStep16RunMode"' not in html
+    assert 'confirmAttrSpec' in html
+    assert '/api/attr-spec/confirm' in html
 
 
 def test_cross_category_multi_value_guidance_is_in_extraction_and_annotation_prompts():

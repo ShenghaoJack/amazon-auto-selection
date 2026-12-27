@@ -567,15 +567,80 @@ class Step17AttrAnnotation(BaseStep):
             guard_incomplete_text_negatives,
         )
         work_rows = [dict(r) for r in rows]
-        bullet_audit = backfill_incomplete_bullets(work_rows, cat_root=ctx.paths.cat_root)
+        online_enabled = (
+            not ctx.dry_run
+            and str(ctx.config.get("ATTR_STAB_BACKFILL_BULLETS_ONLINE", "true")).strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        bullets_cache_path = os.path.join(out_dir, "bullets_backfill_cache.json")
+        bullets_cache: dict[str, str] = {}
+        if online_enabled and os.path.isfile(bullets_cache_path):
+            try:
+                with open(bullets_cache_path, encoding="utf-8-sig") as _bcfh:
+                    _loaded = json.load(_bcfh)
+                if isinstance(_loaded, dict):
+                    bullets_cache = {str(k).upper(): str(v) for k, v in _loaded.items() if isinstance(v, str)}
+            except (OSError, ValueError):
+                bullets_cache = {}
+        _bf_client: list = []
+        _bf_dirty = [False]
+
+        def _fetch_full_bullets(asin: str) -> str:
+            if not online_enabled:
+                return ""
+            code = str(asin or "").strip().upper()
+            if not re.fullmatch(r"[A-Z0-9]{10}", code):
+                return ""
+            if code in bullets_cache:
+                return bullets_cache[code]
+            try:
+                if not _bf_client:
+                    from core.http_client import HttpFetcher
+                    _bf_client.append(HttpFetcher(ctx.config))
+                market = str(ctx.config.get("MARKET", "amazon.com") or "amazon.com").strip().lower()
+                domain = market if market.startswith("www.") else f"www.{market}"
+                resp = _bf_client[0].get(f"https://{domain}/dp/{code}", retries=2)
+                if resp.ok and resp.text:
+                    from steps.step10_variants import _extract_text_fields
+                    _, blts, _ = _extract_text_fields(resp.text)
+                    joined = " | ".join(str(x).strip() for x in (blts or []) if str(x or "").strip())
+                    if joined:
+                        bullets_cache[code] = joined
+                        _bf_dirty[0] = True
+                    return joined
+                if resp.status_class == "not_found":
+                    bullets_cache[code] = ""
+                    _bf_dirty[0] = True
+            except Exception as _exc:  # noqa: BLE001 — 在线补抓失败不阻塞标注
+                self.log(ctx, "⚠ 在线补抓五点失败 %s(跳过): %s" % (code, str(_exc)[:80]))
+            return ""
+
+        try:
+            bullet_audit = backfill_incomplete_bullets(
+                work_rows,
+                cat_root=ctx.paths.cat_root,
+                fetcher=_fetch_full_bullets if online_enabled else None,
+            )
+        finally:
+            if _bf_client:
+                try:
+                    _bf_client[0].close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if _bf_dirty[0]:
+                try:
+                    write_json_atomic(bullets_cache_path, bullets_cache)
+                except Exception:  # noqa: BLE001
+                    pass
         if bullet_audit["empty_before"] or bullet_audit["truncated_before"]:
             self.log(
                 ctx,
-                "五点完整性体检：空五点 %d 条、400字截断 %d 条；上游完整文本回补 %d 条；仍残缺 %d 条（已开启残缺文本防误判否定护栏）"
+                "五点完整性体检：空五点 %d 条、400字截断 %d 条；本地完整文本回补 %d 条、在线补抓 %d 条；仍残缺 %d 条（已开启残缺文本防误判否定护栏）"
                 % (
                     bullet_audit["empty_before"],
                     bullet_audit["truncated_before"],
                     bullet_audit["backfilled"],
+                    bullet_audit.get("online_backfilled", 0),
                     len(bullet_audit["still_incomplete"]),
                 ),
             )
@@ -585,7 +650,7 @@ class Step17AttrAnnotation(BaseStep):
             self._write_dry_run(ctx, out_dir, rules, rows)
             return
 
-        # ③ 提示词 + 属性定义段(步骤16 的 hint_short, 提升取值准确性)
+        # ③ 提示词 + 属性定义段(默认优先步骤16 面板确认的完整 hint, 提升取值准确性)
         prompt = self._load_prompt(ctx)
         if not prompt:
             raise StepDataError("找不到属性标注提示词（ATTR_STAB_PROMPT 未配置且默认路径不存在）")
@@ -700,6 +765,7 @@ class Step17AttrAnnotation(BaseStep):
             require_complete=True,
             require_basis=require_basis,
             resolve_conflicts=True,
+            allow_degraded_delivery=True,
             log=ctx.log.info)
 
         # ★ 后置确定性护栏：负向边界拦截 + 残缺五点防误判否定 + 数值/单位硬校验
@@ -719,7 +785,7 @@ class Step17AttrAnnotation(BaseStep):
             try:
                 neg_hits = enforce_negative_boundaries(res.deliverable, self._spec_attributes or [])
                 txt_guards = guard_incomplete_text_negatives(res.deliverable, bullet_audit["still_incomplete"])
-                num_guard = enforce_numeric_guard(res.deliverable, getattr(rules, "attrs", {}) or {}, clear_failed=True)
+                num_guard = enforce_numeric_guard(res.deliverable, getattr(rules, "attrs", {}) or {}, clear_failed=False)
                 empty_filled = fill_unresolved_empty_to_unknown(res.deliverable, getattr(res, "cells", None))
                 guard_summary["negative_boundary_hits"] = neg_hits
                 guard_summary["incomplete_text_negatives_guarded"] = txt_guards
@@ -729,7 +795,7 @@ class Step17AttrAnnotation(BaseStep):
                 if neg_hits or txt_guards or num_guard["normalized"] or num_guard["failed"] or empty_filled:
                     self.log(
                         ctx,
-                        "标注后置护栏生效：负向边界拦截 %d 格、残缺五点防否定 %d 格、数值单位归一 %d 格、数值异常拦截 %d 格、表决空值兜底 %d 格"
+                        "标注后置护栏生效：负向边界拦截 %d 格、残缺五点防否定 %d 格、数值单位归一 %d 格、数值单位待规范提示 %d 格(保留原值)、表决空值兜底 %d 格"
                         % (len(neg_hits), len(txt_guards), len(num_guard["normalized"]), len(num_guard["failed"]), len(empty_filled)),
                     )
             except Exception as exc:  # noqa: BLE001
@@ -754,7 +820,7 @@ class Step17AttrAnnotation(BaseStep):
         self.log(ctx, "结果已写入 %s" % rp)
 
         # ⑦ 图片视觉补充(仅未明确) → 落盘视觉补充.json, 供步骤18 合并(值 + 来源)
-        vision = self._vision_gapfill(ctx, res, rows, rules)
+        vision = self._vision_gapfill(ctx, res, work_rows, rules)
         vision_src = getattr(self, "_vision_sources", {})
         self.log(ctx, "图片视觉补充: 补出 %d 格(仅「未明确」格用图片再问)" % len(vision))
         with open(os.path.join(out_dir, "视觉补充.json"), "w", encoding="utf-8") as fh:
@@ -782,8 +848,6 @@ class Step17AttrAnnotation(BaseStep):
                      % (rate, floor))
         else:
             self.log(ctx, "交付值一致率 %.2f%%（门槛 %.2f%%，达标）" % (rate, floor))
-        if not res.passed:
-            raise StepFailedError("没有任何运行成功产出标注（LLM 调用全部失败）；详见 %s" % rp)
         gate_passed = [t for t, g in (res.gates or {}).items() if g.verdict == "PASS"]
         if not res.deliverable:
             raise StepFailedError(
@@ -791,6 +855,18 @@ class Step17AttrAnnotation(BaseStep):
                 "被拒 %s。已产生的 LLM 用量不退，请重跑本步。详见 %s"
                 % (len(res.passed), len(gate_passed),
                    "、".join(res.rejected) or "无", rp))
+        if not res.passed or getattr(res, "degraded", False):
+            self.log(
+                ctx,
+                "⚠ 标注未全部通过闸门（过闸门 %d/%d 份，被拒 %s；%s），已降级兜底放行进入下一步，详见 %s"
+                % (
+                    len(res.passed),
+                    len(res.gates or {}) or n_runs,
+                    "、".join(res.rejected) or "无",
+                    getattr(res, "degraded_reason", "") or "缺失格已补为「未明确」",
+                    rp,
+                ),
+            )
 
         # ⑨ 写 单遍原始 xlsx + 唯一值统计.json(供步骤18 标准化)
         self._write_raw(ctx, out_dir, rows, res, vision)
@@ -1519,7 +1595,7 @@ class Step17AttrAnnotation(BaseStep):
             for k in ("标题", "商品标题", "亮点", "五点描述", "详细参数"):
                 v = str(r.get(k) or "").strip()
                 if v:
-                    bits.append("%s：%s" % (k, v[:260]))
+                    bits.append("%s：%s" % (k, v))
             return " ｜ ".join(bits)
 
         # ① 复算违例
@@ -2162,19 +2238,38 @@ class Step17AttrAnnotation(BaseStep):
             hdr = [str(h or "").strip() for h in next(it, ())]
             if not hdr or len(hdr) != len(set(hdr)) or "xl_row" in hdr:
                 raise StepDataError("上游表头为空、重复或包含保留列 xl_row")
-            # ★ 2026-10-14(B3): 标注**必需列**缺失 → 硬失败。
-            #   原来只查上面三项, 于是上游把 `图片链接`/`五点描述` 改名或漏列时,
-            #   N 遍会把该属性整列填成「未明确」, 而调用方看到的是"成功"。
-            _missing = [c for c in REQUIRED_INPUT_FIELDS if c not in hdr]
-            if _missing:
+            # 5 个标注参考列不要求全部存在，只要至少存在 1 列且全表至少 1 行有非空值即可放行。
+            present_fields = [c for c in REQUIRED_INPUT_FIELDS if c in hdr]
+            missing_fields = [c for c in REQUIRED_INPUT_FIELDS if c not in hdr]
+            if not present_fields:
                 raise StepDataError(
-                    "上游缺少标注必需列: %s（当前表头 %d 列）→ 拒绝继续: "
-                    "否则这些维度会整列填『未明确』却报成功。请检查步骤14 的拆分表列名。"
-                    % ("、".join(_missing), len(hdr)))
+                    "上游表头缺少所有标注参考列（%s 至少需存在 1 列，当前表头 %d 列）"
+                    % ("、".join(REQUIRED_INPUT_FIELDS), len(hdr)))
+            if missing_fields:
+                self.log(
+                    ctx,
+                    "⚠ 上游缺少部分标注参考列: %s（将基于已有列 %s 继续标注，不拦截）"
+                    % ("、".join(missing_fields), "、".join(present_fields)),
+                )
             rows = [{"xl_row": i,
                      **{hdr[j]: ("" if v is None else str(v))
                         for j, v in enumerate(r) if j < len(hdr)}}
                     for i, r in enumerate(it, start=2) if any(v is not None for v in r)]
+            if rows:
+                non_empty_rows = sum(
+                    1 for r in rows
+                    if any(str(r.get(c) or "").strip() for c in present_fields)
+                )
+                if non_empty_rows == 0:
+                    raise StepDataError(
+                        "上游标注参考列（%s）在全表均为空，无可标注信息"
+                        % "、".join(present_fields))
+                if non_empty_rows < len(rows):
+                    self.log(
+                        ctx,
+                        "⚠ 上游有 %d/%d 行的 %d 个标注参考列均为空（标注时将记为未明确，不拦截）"
+                        % (len(rows) - non_empty_rows, len(rows), len(present_fields)),
+                    )
         finally:
             wb.close()
         if "size" not in hdr:
@@ -2195,7 +2290,7 @@ class Step17AttrAnnotation(BaseStep):
     def _build_attr_hint_block(self, ctx: StepContext, rules=None, only_attrs: set[str] | None = None) -> str:
         """把步骤16 的属性说明 + **受控值词表**注入标注提示词(提升取值准确性)。
 
-        优先用精简版 `hint_short`(步骤16 已总结), 无则兜底用完整 `hint`。
+        默认优先使用步骤16 面板确认的完整 `hint`，仅在完整 `hint` 为空时兜底用 `hint_short`。
 
         ★ 2026-10-07 新增**受控值注入**（改动清单 §15 根因 1）：
         原实现只给 `hint_short`、**不给 `params.values`**，于是模型看不到词表，

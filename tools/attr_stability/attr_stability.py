@@ -206,6 +206,7 @@ class AttrSpec:
     #   suggestive              词表外值允许，但必须有「证据原文」，并聚合为"新词候选"交审
     #   open                    词表外值完全放开，仅计入新词候选（不要求依据）
     vocab_policy: str = "closed"    # closed | suggestive | open
+    value_aliases: dict[str, str] = field(default_factory=dict)
 
 
 # 新格式(rule/subcols/params)的 rule → 旧 AttrSpec 字段映射
@@ -218,10 +219,12 @@ _MODERN_MULTI = {"multi", "layer_material", "count_modes"}
 
 
 def attr_spec_from_modern(a: Mapping[str, Any]) -> "AttrSpec":
-    """把新格式规则(rule/subcols/params)映射成旧闸门用的 AttrSpec。
+    """把新格式规则(rule/subcols/params)映射成闸门用的 AttrSpec。
 
     新格式受控值在 `params.values`(enum/multi/color/noise) 或 `params.main_map` 的键(material);
-    numeric/open/ocr 无词表。vocab_policy: open/ocr 放开, 其余 closed。
+    numeric/open/ocr 无词表。
+    优先读取显式声明的 `vocab_policy` / `value_shape` / `params.value_aliases`，
+    未显式声明时再按 rule 回退默认，确保 Step16 的 `open_vocab` 与别名表真正透传到 Step17。
     """
     rule = str(a.get("rule") or "enum")
     params = a.get("params") if isinstance(a.get("params"), dict) else {}
@@ -231,13 +234,36 @@ def attr_spec_from_modern(a: Mapping[str, Any]) -> "AttrSpec":
     elif isinstance(params.get("main_map"), dict):
         values = [str(k) for k in params["main_map"]]
     unit = str(params.get("unit") or "")
+
+    raw_shape = str(a.get("value_shape") or params.get("value_shape") or "").strip().lower()
+    if raw_shape in ("single", "multi"):
+        shape = raw_shape
+    else:
+        shape = "multi" if rule in _MODERN_MULTI else "single"
+
+    raw_policy = str(a.get("vocab_policy") or params.get("vocab_policy") or "").strip().lower()
+    if raw_policy in ("closed", "suggestive", "open"):
+        vocab_policy = raw_policy
+    else:
+        vocab_policy = "open" if rule in ("open", "ocr") else "closed"
+
+    raw_aliases = params.get("value_aliases") if isinstance(params.get("value_aliases"), Mapping) else (
+        a.get("value_aliases") if isinstance(a.get("value_aliases"), Mapping) else {}
+    )
+    value_aliases = {
+        str(k).strip(): str(v).strip()
+        for k, v in raw_aliases.items()
+        if str(k or "").strip() and str(v or "").strip()
+    }
+
     return AttrSpec(
         name=str(a.get("name") or ""),
         values=values,
         unit=unit,
         type=_MODERN_TYPE_MAP.get(rule, "enum"),
-        shape="multi" if rule in _MODERN_MULTI else "single",
-        vocab_policy="open" if rule in ("open", "ocr") else "closed",
+        shape=shape,
+        vocab_policy=vocab_policy,
+        value_aliases=value_aliases,
     )
 
 
@@ -295,6 +321,11 @@ class RuleSource:
                         type=str(a.get("type") or "enum"),
                         shape=str(a.get("value_shape") or "single"),
                         vocab_policy=str(a.get("vocab_policy") or "closed"),
+                        value_aliases={
+                            str(k).strip(): str(v).strip()
+                            for k, v in (a.get("value_aliases") or {}).items()
+                            if str(k or "").strip() and str(v or "").strip()
+                        } if isinstance(a.get("value_aliases"), Mapping) else {},
                     )
             rs = cls(attrs=attrs, detail_classes=cf.detail_classes)
             # 行级键优先级：显式参数 > 类目配置 > 代码默认值
@@ -719,8 +750,8 @@ def check_row(
                             "policy": policy,
                         })
 
-        # --- 空值写法(值 + 来源都查)
-        if std in _NEG_EMPTY:
+        # --- 空值写法(值 + 来源都查；若该属性词表显式允许「无」则不告警)
+        if std in _NEG_EMPTY and not (std == "无" and "无" in (spec.values or ())):
             bad(name, "`%s` 用了非法空值写法 %r" % (name, std), "WARN")
         src = str(source_keys.get(name) or "").strip()
         src_err = check_source_value(src if src else "", rules.source_names)

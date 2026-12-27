@@ -495,18 +495,23 @@ def _sample_columns(df) -> list[str]:
 _BARE_NAME_FIX = {
     "数量": "配件数量",      # 不说是谁的数量 → 按"随附件数"兜底(绝大多数类目都是这个含义)
     "规格": "尺寸规格",      # 缺对象的"规格"多半指尺寸
+    "核心": "核心功能组合",  # 光杆"核心"缺业务对象 → 兜底补全为通用核心功能组合
+    "附加": "附加功能配置",  # 光杆"附加"缺业务对象 → 兜底补全为通用附加功能配置
     "参数": None,            # 无法猜 → 只报警, 交人工
 }
 
 
 def _fix_bare_names(attrs: list, log=None) -> list:
-    """把光杆名（``数量`` / ``规格`` / ``类型``）补成自带对象的名字。
+    """把光杆名（``数量`` / ``规格`` / ``核心`` / ``附加``）补成自带对象的名字。
 
-    **只改完全裸名**（名字恰好等于 `_BARE_NAME_FIX` 的键）—— ``喷嘴数量`` / ``尺寸规格`` 这类
-    已经带对象的名字一律不动。`None` 表示"猜不出对象"，只报警不改名。
+    **只改完全裸名**（名字恰好等于 `_BARE_NAME_FIX` 的键，且跳过人工编辑项）——
+    ``喷嘴数量`` / ``尺寸规格`` / ``核心供水`` 这类已经带对象的名字一律不动。
+    `None` 表示"猜不出对象"，只报警不改名。
     """
     fixed: list = []
     for a in attrs:
+        if a.get("source") == "manual" or a.get("modified"):
+            continue
         nm = str(a.get("name") or "").strip()
         if nm not in _BARE_NAME_FIX:
             continue
@@ -1426,18 +1431,6 @@ class Step16AttributeAnnotation(BaseStep):
         # 自动生成的容积说明进行安全校验；人工改过的定义只提示、不覆盖。
         from tools.attr_stability.volume_hint_guard import prepare_volume_hints
         attrs, volume_findings = prepare_volume_hints(attrs)
-        # 仅生成待人工确认的建议，不自动改名、拆列或改写属性。
-        from tools.attr_stability.definition_review import definition_findings, review_definitions
-        self._definition_review = definition_findings(attrs)
-        if self._definition_review:
-            try:
-                self._definition_review = review_definitions(attrs, ctx.llm())
-            except Exception as exc:  # noqa: BLE001
-                self.log(ctx, "⚠ 属性定义模型复核失败，保留问题供人工核查: %s" % exc)
-            self.log(ctx, "属性定义待核查: %d 项；仅供人工确认" % len(self._definition_review))
-        self._definition_review.extend(volume_findings)
-        if volume_findings:
-            self.log(ctx, "质量与体积说明待核查: %d 项（人工说明不自动改写）" % len(volume_findings))
         # 2026-12-21: hint_schema 结构化契约（v1: number 完整 + enum/multi_enum 最小集；bool/text 保留原 hint）
         from tools.attr_stability.hint_schema import ensure_attr_hint_schema, validate_hint_schema
         _prev_by_name = {
@@ -1469,6 +1462,31 @@ class Step16AttributeAnnotation(BaseStep):
             attrs = self._merge_schema_overlaps(ctx, attrs)
         except (LLMError, OSError) as exc:
             self.log(ctx, f"⚠ 结构化重叠合并失败(保留原属性集): {exc}")
+        # 2026-12-27: 跨类目通用复杂枚举/多选词表净化（仅对词表膨胀/同义后缀/数量混杂/兄弟属性串味的属性定向净化）
+        try:
+            from tools.attr_stability.enum_purify import purify_complex_enum_attrs
+            attrs, _purify_audit = purify_complex_enum_attrs(
+                attrs,
+                llm=ctx.llm(),
+                cat_name=cat,
+                log=lambda m: self.log(ctx, m),
+            )
+            if _purify_audit:
+                self.log(ctx, "复杂枚举词表净化完成: %d 个属性已收敛" % len(_purify_audit))
+        except Exception as exc:  # noqa: BLE001
+            self.log(ctx, "⚠ 复杂枚举词表净化失败(保留原词表): %s" % exc)
+        # 仅生成待人工确认的建议，不自动改名、拆列或改写属性（放在 schema 合并与枚举净化之后，与最终产物同源）。
+        from tools.attr_stability.definition_review import definition_findings, review_definitions
+        self._definition_review = definition_findings(attrs)
+        if self._definition_review:
+            try:
+                self._definition_review = review_definitions(attrs, ctx.llm())
+            except Exception as exc:  # noqa: BLE001
+                self.log(ctx, "⚠ 属性定义模型复核失败，保留问题供人工核查: %s" % exc)
+            self.log(ctx, "属性定义待核查: %d 项；仅供人工确认" % len(self._definition_review))
+        self._definition_review.extend(volume_findings)
+        if volume_findings:
+            self.log(ctx, "质量与体积说明待核查: %d 项（人工说明不自动改写）" % len(volume_findings))
         # ★ 2026-12-21 移至结构化重叠合并之后生成维度分组建议，确保成员全部为最终有效属性名（不再含已合并旧名）
         self._propose_dimension_groups(ctx, attrs)
         # 属性说明精简: 把每条详细 hint 总结成一句话 hint_short(供步骤17 注入提示词)。
@@ -2276,13 +2294,18 @@ class Step16AttributeAnnotation(BaseStep):
             nm = str(a.get("name") or "").strip()
             hint = str(a.get("hint") or "").strip()
             if nm:
-                hint_by_name[nm] = hint[:140]
+                hint_by_name[nm] = hint[:400]
         if not hint_by_name:
             return {}
 
         all_names = list(hint_by_name.keys())
         chunk = max(1, int(ATTR_VERIFY_CHUNK))   # 固定 50 行/块
-        verify_field_max = {"标题": 200, "亮点": 250, "五点": 500, "详细参数": 400, "SKU": 200}
+        from tools.attr_stability.v2_pipeline import compute_dynamic_field_limits
+        all_group_dfs = [g for _, _, g in groups if g is not None and not g.empty]
+        if all_group_dfs:
+            verify_field_max = compute_dynamic_field_limits(pd.concat(all_group_dfs, ignore_index=True), pad=200)
+        else:
+            verify_field_max = dict(ATTR_SAMPLE_FIELD_MAX)
 
         def _compact_sample(sub_df: pd.DataFrame) -> str:
             col_map = []
@@ -2306,7 +2329,7 @@ class Step16AttributeAnnotation(BaseStep):
                         val = val[:lim] + "…"
                     parts.append(f"{label}:{val}")
                 line = " | ".join(parts)
-                if total + len(line) > 24000 and lines:
+                if total + len(line) > 48000 and lines:
                     break
                 lines.append(line)
                 total += len(line) + 1
@@ -2662,6 +2685,10 @@ class Step16AttributeAnnotation(BaseStep):
                 if not _pool:
                     continue
                 _old_h = str(_a.get("hint") or "")
+                # V2 的 HINT_POLISH_PROMPT 已读取归并来源并精简取值；仅在 hint 缺少取值段时兜底继承，
+                # 避免把各轮原始未去重/跨维度噪声词重新堆回已规范化的枚举词表。
+                if _tv_parse_values(_old_h):
+                    continue
                 _new_h = _tv_union_hints(_old_h, _pool)
                 if _new_h != _old_h:
                     _a["hint"] = _new_h
@@ -3475,126 +3502,6 @@ class Step16AttributeAnnotation(BaseStep):
         旧均匀抽样路径已移除(2026-10-19)：不再按 `ATTR_SAMPLE_MODE` 分流、也不再回退均匀。
         """
         return self._extract_spec_attrs_by_price_band(ctx, df)
-
-    def _extract_spec_attrs_uniform_legacy(self, ctx: StepContext, df: pd.DataFrame) -> list[dict]:
-        """(已废弃, 不再被调用) 旧均匀抽样: N 次 → 合并去重 → 同义归并 → 阈值。"""
-
-        settings = spec_extraction_settings(ctx.config)
-        n = settings["runs"]
-        self._gate_info = None
-        extractions: list[list[dict]] = []
-        for i in range(n):
-            keys, desc = self._extract_attrs(ctx, df)
-            items = []
-            for k in keys:
-                d = str(desc.get(k, k) or k)
-                name, hint = self._split_name_hint(d, k)
-                items.append({"name": name, "hint": hint, "source": "llm",
-                              "modified": False, "runs": 1})
-            extractions.append(items)
-            self.log(ctx, f"属性抽取 第{i + 1}/{n} 次: {len(items)} 个")
-
-        if not any(extractions):
-            # ★ 2026-10-14 修: 原来这里**静默退回内置默认属性集**并照常标 DONE ——
-            #   实测(冷启动真跑)进程环境缺 `LLM_API_KEY` 时, 5 轮抽取全失败 →
-            #   用 `DEFAULT_TEXT_ATTRS`(13 个)写出 spec、带 definition_revision、
-            #   status=pending_confirm, 调用方完全看不出"抽取根本没跑成"。
-            #   默认改为**硬失败**(提示密钥/网络), 需要旧行为时显式开
-            #   `ATTR_SPEC_ALLOW_DEFAULT_ON_FAIL: true`(仅用于离线自测)。
-            allow_default = str(ctx.config.get("ATTR_SPEC_ALLOW_DEFAULT_ON_FAIL", "") or "").strip().lower() \
-                in ("1", "true", "yes", "on")
-            if not allow_default:
-                raise StepFailedError(
-                    "N 次(%d)属性抽取**全部失败**(多为 LLM 密钥/网络问题): 拒绝用内置默认属性集"
-                    "顶替(否则会静默产出一份看似正常的 spec)。请检查 LLM_API_KEY(环境变量优先)"
-                    "与网络后重跑；确需离线自测可设 ATTR_SPEC_ALLOW_DEFAULT_ON_FAIL=true。" % n)
-            attrs = [{"name": a, "hint": "", "source": "llm", "modified": False, "runs": 1}
-                     for a in DEFAULT_TEXT_ATTRS]
-            self.log(ctx, "⚠ N 次抽取均失败 → 按 ATTR_SPEC_ALLOW_DEFAULT_ON_FAIL 回退内置默认属性集")
-        else:
-            this_round = merge_extractions(extractions)
-            self.log(ctx, f"合并去重后 {len(this_round)} 个(并集)")
-            # 必须在筛票前统一同义名；每个规范名在一次抽取里最多投一票。
-            merged = self._dedupe_merge(ctx, this_round, extractions=extractions)
-            if merged:
-                this_round = merged
-                self.log(ctx, f"同义归并并按原始轮次计票后 {len(this_round)} 个")
-            # 未确认提取仅保存在本运行；共享层只记录人工确认的基准。
-            attrs = this_round
-            # ★ 并集要**加阈值**（用户口径 2026-10-09）。
-            #   N 次抽取的**本意是稳定性**，但 `merge_extractions` 取的是**并集** →
-            #   跑得越多属性越多（实测：每次抽 ~20，3 次并集 → 28），方向反了。
-            #   spec 每个属性带 `runs`（几次抽取提到了它），这就是现成的稳定性信号：
-            #     runs >= 阈值 → 稳定，采纳
-            #     runs <  阈值 → **偶然**，转人工确认，不静默进属性集
-            # ★ 门槛默认**由抽取次数推导**（≈60%）—— 见文件头 `ATTR_SPEC_RUNS_DEFAULT` 那段：
-            #   `抽几遍` 与 `票数门槛` 是一个比例的两半，只调一个就是悄悄放开/收紧闸门。
-            min_runs_default = spec_min_runs_default(n)
-            min_runs = settings["min_runs"]
-            if min_runs * 2 < n:
-                self.log(ctx, "⚠ 票数门槛偏松: ATTR_SPEC_RUNS=%d 但 ATTR_SPEC_MIN_RUNS=%d"
-                              "(比例 %.0f%%, 建议 %d) —— 会放开闸门、属性集变大; "
-                              "两键应一起调(见 step16 文件头说明)"
-                         % (n, min_runs, 100.0 * min_runs / max(1, n), min_runs_default))
-            # ★ 2026-10-20 用户硬规定: runs > 2 才保留(去掉功能性豁免)。
-            effective_min = max(int(min_runs), 3)
-            stable = [a for a in attrs if int(a.get("runs") or 1) >= effective_min]
-            flaky = [a for a in attrs if a not in stable]
-            if flaky:
-                self.log(ctx, "并集阈值(runs>=%d, 无豁免): 采纳 %d 个稳定属性 · %d 个偶然属性转人工确认"
-                         % (effective_min, len(stable), len(flaky)))
-            try:
-                self._write_attr_pending(ctx, flaky, effective_min)
-            except Exception as exc:  # noqa: BLE001 — 清单失败不影响属性集
-                self.log(ctx, f"⚠ 属性集待确认清单写入失败(忽略): {exc}")
-            if not stable:
-                # 全都被判偶然 → 阈值太严/模型太飘，退回全量并明确警告（不静默出空集）。
-                # ★ 2026-10-14 修: 退回时**必须记账**——实测冷启动(池为空)时闸门恒定不生效,
-                #   "采纳 0 个"却照样写 spec, 调用方无法区分"稳定属性 0 个"与"阈值没生效";
-                #   另: 合并/归并后由 run() 统一按**配置** `ATTR_MAX`（最终数量上限，默认 0=不截断）截断
-                self._gate_info = {"bypassed": True, "n_runs": n, "min_runs": effective_min,
-                                   "stable": 0, "flaky": len(flaky), "union": len(attrs)}
-                self.log(ctx, "⚠ 阈值把**全部**属性都判成偶然 → 退回全量并集(%d 个)，"
-                              "已记 gate_bypassed=true，请人工检查" % len(attrs))
-            else:
-                attrs = stable
-
-        # ★ 「不要清单」是**唯一的删除通道**（2026-10-12 用户口径，方案 C）：
-        #   LLM 抽到但被人排除的，在这里丢掉（`厚度` 就是这么回来的）。
-        exclude = self._parse_attr_exclude(ctx)
-        if exclude:
-            dropped = [a["name"] for a in attrs if a["name"] in exclude]
-            if dropped:
-                attrs = [a for a in attrs if a["name"] not in exclude]
-                for _nm in dropped:
-                    self.__dict__.setdefault("_delete_audit", []).append({
-                        "属性": _nm, "原因": "命中人工排除清单（不要清单）", "票数": None,
-                        "可恢复": "从「已排除属性」里移除（或点 ↺ 加回）后重跑"})
-                self.log(ctx, "排除清单生效: AI 又提议了 %s → 已丢弃（见 _excluded_proposals.json；"
-                              "若反复提议说明排除可能已过时）" % dropped)
-                try:
-                    self._write_attr_excluded(ctx, dropped)
-                except Exception as exc:  # noqa: BLE001 — 清单失败不影响属性集
-                    self.log(ctx, f"⚠ 被排除属性清单写入失败(忽略): {exc}")
-
-        # ★★ **以「上一份 spec」为基底合并**（2026-10-12 用户口径，方案 C）：
-        #   把「属性集的增/改」从 config 的 `ATTR_KEYS`/`ATTR_DESC` 两个隐式通道
-        #   改为**直接以 spec 为准** —— 见 `_merge_prev_spec` 的说明。
-        if not getattr(self, "_ignore_prev_spec", False):
-            attrs = self._merge_prev_spec(ctx, attrs, exclude)
-
-        # 说明补齐(缺 hint 的用 LLM 补; 失败保留空, 交人工在 Web 填)
-        missing = [a["name"] for a in attrs if not str(a.get("hint") or "").strip()]
-        if missing:
-            try:
-                filled = self._describe_attrs(ctx, missing)
-            except Exception as exc:  # noqa: BLE001
-                self.log(ctx, f"属性说明补齐异常(忽略, 待人工填写): {exc}")
-                filled = {}
-            for a in attrs:
-                if a["name"] in filled:
-                    a["hint"] = self._split_name_hint(str(filled[a["name"]]), a["name"])[1]
-        return attrs
 
     def _merge_prev_spec(self, ctx: StepContext, fresh: list[dict],
                          exclude: list[str]) -> list[dict]:

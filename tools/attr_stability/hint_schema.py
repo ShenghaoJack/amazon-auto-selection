@@ -501,8 +501,10 @@ def build_hint_schema(
 
         has_compound_plus = any("+" in v for v in allowed)
         hint_open = bool(re.search(r"具体优先|上位词|不限于此|开放词表|包括但不限于|仅供参考|仅为示例", hint))
-        # v1 策略：含 `+` 复合拼接、仅来自“如/例如”示例、或明确开放词表的属性设 open_vocab=True，避免误闭集阻断
-        open_vocab = bool(hint_open or has_compound_plus or from_example_only or not allowed)
+        # 颜色是全类目通用必选属性，真实商品颜色天然开放，不应因示例只列 5~6 色而闭集误拦
+        is_universal_open = name == "颜色" or name.endswith("颜色")
+        # v1 策略：含 `+` 复合拼接、仅来自“如/例如”示例、明确开放词表或通用开放属性设 open_vocab=True，避免误闭集阻断
+        open_vocab = bool(hint_open or has_compound_plus or from_example_only or is_universal_open or not allowed)
 
         if kind == "enum":
             schema["enum"] = {
@@ -968,6 +970,7 @@ def derive_rules_entry(attr: Mapping[str, Any], existing_rule: Mapping[str, Any]
         ecfg = schema.get("enum") or {}
         out["rule"] = "enum"
         out["vocab_policy"] = "open" if ecfg.get("open_vocab") else "closed"
+        params["vocab_policy"] = out["vocab_policy"]
         allowed = [str(v) for v in (ecfg.get("allowed_values") or []) if str(v).strip()]
         if allowed:
             params["values"] = list(dict.fromkeys(allowed + unknowns))
@@ -978,6 +981,7 @@ def derive_rules_entry(attr: Mapping[str, Any], existing_rule: Mapping[str, Any]
         out["rule"] = "multi"
         out["value_shape"] = "multi"
         out["vocab_policy"] = "open" if mcfg.get("open_vocab") else "closed"
+        params["vocab_policy"] = out["vocab_policy"]
         params["join_sep"] = str(mcfg.get("separator") or "、")
         allowed = [str(v) for v in (mcfg.get("allowed_values") or []) if str(v).strip()]
         if allowed:
@@ -990,6 +994,7 @@ def derive_rules_entry(attr: Mapping[str, Any], existing_rule: Mapping[str, Any]
         bcfg = schema.get("bool") or {}
         out["rule"] = "enum"
         out["vocab_policy"] = "closed"
+        params["vocab_policy"] = "closed"
         params["values"] = [
             str(bcfg.get("true_value", "是")),
             str(bcfg.get("false_value", "否")),
@@ -997,9 +1002,10 @@ def derive_rules_entry(attr: Mapping[str, Any], existing_rule: Mapping[str, Any]
         ]
     elif kind == "text":
         tcfg = schema.get("text") or {}
+        out["vocab_policy"] = "open"
+        params["vocab_policy"] = "open"
         if tcfg.get("normalizer") == "size_lxwxh":
             out["rule"] = "open"
-            out["vocab_policy"] = "open"
             params.pop("values", None)
             params["normalizer"] = "size_lxwxh"
     return out
@@ -1101,6 +1107,7 @@ def build_acceptance_report(
         find_invalid_cross_check_refs,
         load_cross_checks,
     )
+    from tools.attr_stability.definition_review import definition_findings
 
     rules_by_name = {
         str(r.get("name") or ""): r
@@ -1112,6 +1119,7 @@ def build_acceptance_report(
     review_needed_attrs: list[str] = []
     rules_diff_attrs: list[str] = []
     zero_candidate_number_attrs: list[str] = []
+    quality_warning_attrs: list[str] = []
 
     for entry in spec.get("attributes") or []:
         if not isinstance(entry, Mapping):
@@ -1127,10 +1135,20 @@ def build_acceptance_report(
         )
         if is_zero_cand_num:
             zero_candidate_number_attrs.append(name)
+        def_finds = definition_findings([dict(entry)])
+        q_warnings = [
+            f"{iss.get('类型', '')}: {iss.get('原因', '')}".strip(": ")
+            for f in def_finds
+            for iss in (f.get("问题") or [])
+            if isinstance(iss, Mapping)
+        ]
+        if q_warnings:
+            quality_warning_attrs.append(name)
         item: dict[str, Any] = {
             "name": name,
             "kind": (hs or {}).get("kind") if isinstance(hs, Mapping) else "",
             "schema_errors": schema_errors,
+            "quality_warnings": q_warnings,
             "range_review_needed": bool(
                 isinstance(hs, Mapping) and isinstance(hs.get("number"), Mapping)
                 and hs["number"].get("range_review_needed")
@@ -1206,6 +1224,8 @@ def build_acceptance_report(
             "rules_diff_count": len(rules_diff_attrs),
             "rules_diff_attrs": rules_diff_attrs,
             "cross_attribute_conflicts": len(cross_conflicts),
+            "quality_warning_count": len(quality_warning_attrs),
+            "quality_warning_attrs": quality_warning_attrs,
             "invalid_cross_check_count": len(invalid_xc_refs),
             "archived_invalid_cross_check_count": len(archived_xc_refs),
         },
@@ -1594,12 +1614,17 @@ def merge_attr_schemas(keep_attr: Mapping[str, Any], drop_attr: Mapping[str, Any
             target_kind = "multi_enum" if (kk == "multi_enum" or dk == "multi_enum") else "enum"
             ksub = dict(khs.get(kk) or {})
             dsub = dict(dhs.get(dk) or {})
-            merged_allowed = _filter_enum_allowed_values(
+            merged_allowed_raw = _filter_enum_allowed_values(
                 [str(v).strip() for v in (ksub.get("allowed_values") or []) if str(v).strip()]
                 + [str(v).strip() for v in (dsub.get("allowed_values") or []) if str(v).strip()]
             )
+            from tools.attr_stability.enum_purify import dedupe_enum_values_deterministic
+            merged_allowed, dedupe_aliases = dedupe_enum_values_deterministic(merged_allowed_raw)
             merged_aliases = dict(dsub.get("value_aliases") or {})
             merged_aliases.update(ksub.get("value_aliases") or {})
+            for ak, av in dedupe_aliases.items():
+                if ak not in merged_aliases and av in merged_allowed:
+                    merged_aliases[ak] = av
             has_plus = any("+" in v for v in merged_allowed)
             open_vocab = bool(has_plus or (ksub.get("open_vocab") and dsub.get("open_vocab")) or not merged_allowed)
             khs["kind"] = target_kind

@@ -444,3 +444,125 @@ def test_producer_keeps_checkpoint_when_still_missing(tmp_path):
     result2 = prod2.produce("a1")
     assert set(result2) == {1, 2}          # 仍是 1/2(3/4 依旧缺)
     assert len(calls2) >= 1                # 重启后确实又补跑了(没有静默当成品跳过)
+
+
+def test_empty_or_missing_rows_retry_and_degraded_delivery_passes_step18_contract(tmp_path):
+    """空产出/缺行须触发整份重试；重试2次仍失败时 allow_degraded_delivery=True 兜底放行且兼容契约与步骤18。"""
+    import json
+    from pathlib import Path
+    import openpyxl
+    from tools.attr_stability.attr_runner import CallableProducer, run_round
+    from tools.attr_stability.spec_io import make_annotation_contract, verify_annotation_contract
+    from tools.attr_stability.step18_workspace import Workspace
+
+    calls = {"a1": 0, "a2": 0}
+    def always_empty(prompt):
+        # 无论怎么重试都返回空 rows
+        return {"rows": []}
+
+    input_rows = [{"xl_row": 2, "标题": "Feeder A"}, {"xl_row": 3, "标题": "Feeder B"}]
+    prod = CallableProducer(
+        fn=always_empty,
+        rows=input_rows,
+        out_dir=str(tmp_path / "runs"),
+        prefix="a",
+        prompt_text="P",
+        chunk=2,
+        save_raw=False,
+        workers=1,
+    )
+    orig_produce = prod.produce
+    def tracking_produce(tag, retry_brief=None):
+        calls[tag] = calls.get(tag, 0) + 1
+        return orig_produce(tag, retry_brief=retry_brief)
+    prod.produce = tracking_produce
+
+    res = run_round(
+        prod,
+        _rules(),
+        n_runs=2,
+        max_retry=2,
+        input_rows=input_rows,
+        strict_gate=False,
+        require_complete=True,
+        require_basis=True,
+        allow_degraded_delivery=True,
+        log=lambda _m: None,
+    )
+    # 首跑 1 次 + 最多重试 2 次 = 3 次
+    assert calls["a1"] == 3 and calls["a2"] == 3
+    assert res.degraded is True
+    assert not res.passed
+    assert [r["xl_row"] for r in res.deliverable] == [2, 3]
+    for r in res.deliverable:
+        assert r["attributes"]["供电方式"] == "未明确"
+        assert r["attributes"]["供电方式_来源"] == ""
+        assert "降级兜底放行" in r["attributes"]["供电方式_依据"]
+
+    # 验证降级结果可通过 verify_annotation_contract 和步骤18 Workspace._baseline()
+    cat_root = tmp_path / "Deg-US-202612"
+    cat_root.mkdir()
+    upstream = cat_root / "14_流量拆分" / "流量拆分数据-需人工补充.xlsx"
+    upstream.parent.mkdir(parents=True)
+    wb = openpyxl.Workbook()
+    wb.active.title = "AI已补充"
+    wb.active.append(["标题"])
+    wb.active.append(["Feeder A"])
+    wb.active.append(["Feeder B"])
+    wb.save(upstream)
+    wb.close()
+    spec = {
+        "cat": cat_root.name,
+        "status": "confirmed",
+        "definition_revision": "rev-deg-1",
+        "attributes": [{"name": "供电方式", "hint": "电池供电/USB充电"}],
+    }
+    rules_doc = {
+        "category": cat_root.name,
+        "attributes": [{"name": "供电方式", "rule": "enum", "params": {"values": ["电池供电", "USB充电"]}}],
+        "vocab_status": "confirmed",
+    }
+    contract = make_annotation_contract(spec, input_rows, source_path=str(upstream))
+    contract["completed"] = True
+    result_doc = res.to_dict()
+    result_doc["annotation_contract"] = contract
+
+    (cat_root / f"{cat_root.name}-attribute-spec.json").write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    (cat_root / "deg.rules.json").write_text(json.dumps(rules_doc, ensure_ascii=False), encoding="utf-8")
+    s17_dir = cat_root / "17_属性标注"
+    s17_dir.mkdir(parents=True)
+    (s17_dir / "input.json").write_text(json.dumps({"rows": input_rows}, ensure_ascii=False), encoding="utf-8")
+    (s17_dir / "稳定性结果.json").write_text(json.dumps(result_doc, ensure_ascii=False), encoding="utf-8")
+
+    verify_annotation_contract(spec, rules_doc, result_doc, input_rows, source_path=str(upstream))
+    ws = Workspace(cat_root, spec_path=cat_root / f"{cat_root.name}-attribute-spec.json", rules_path=cat_root / "deg.rules.json")
+    opened = ws.open()
+    assert len(opened["rows"]) == 2
+    assert opened["rows"][0]["attributes"]["供电方式"]["value"] == "未明确"
+
+
+def test_one_passed_one_failed_degraded_delivery_keeps_passed_values(tmp_path):
+    """1 份过闸门、1 份重试2次仍失败时，allow_degraded_delivery=True 保留合格运行标注值。"""
+    from types import SimpleNamespace
+    from tools.attr_stability.attr_runner import run_round
+
+    def produce(tag, retry_brief=None):
+        if tag == "a1":
+            return {1: _row()}
+        raise RuntimeError("boom")
+
+    res = run_round(
+        SimpleNamespace(produce=produce, rows=[{"xl_row": 1}]),
+        _rules(),
+        n_runs=2,
+        max_retry=2,
+        input_rows=[{"xl_row": 1}],
+        strict_gate=False,
+        require_complete=True,
+        require_basis=True,
+        allow_degraded_delivery=True,
+        log=lambda _m: None,
+    )
+    assert res.passed == ["a1"] and res.rejected == ["a2"]
+    assert res.degraded is True
+    assert res.deliverable[0]["attributes"]["供电方式"] == "电池供电"

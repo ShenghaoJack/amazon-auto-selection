@@ -755,14 +755,27 @@ class CallableProducer(Producer):
 
     def _produce_chunk(self, chunk, run_tag: str,
                        retry_brief: Optional[str]) -> dict[int, Mapping[str, Any]]:
-        """产出一个 chunk; 启用按维度属性拆批时逐组标注并按 xl_row 合并。"""
+        """产出一个 chunk; 启用按维度属性拆批时并发标注各组并按 xl_row 合并。"""
         if not chunk:
             return {}
         if not self.attr_groups:
             return self._produce_chunk_single(chunk, run_tag, retry_brief, group=None)
+        if self.workers > 1 and len(self.attr_groups) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(self.workers, len(self.attr_groups))) as gpool:
+                parts = list(
+                    gpool.map(
+                        lambda g: self._produce_chunk_single(chunk, run_tag, retry_brief, group=g),
+                        self.attr_groups,
+                    )
+                )
+        else:
+            parts = [
+                self._produce_chunk_single(chunk, run_tag, retry_brief, group=group)
+                for group in self.attr_groups
+            ]
         merged: dict[int, dict[str, Any]] = {}
-        for group in self.attr_groups:
-            part = self._produce_chunk_single(chunk, run_tag, retry_brief, group=group)
+        for part in parts:
             for rid, row in part.items():
                 if rid not in merged:
                     merged[rid] = {**dict(row), "attributes": dict(row.get("attributes") or {})}
@@ -1042,6 +1055,8 @@ class RoundResult:
     quarantined_attributes: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     source_review: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     conflict_adjudication: dict[str, Any] = field(default_factory=dict)
+    degraded: bool = False
+    degraded_reason: str = ""
     """`needs_review`：交付值字段里出现不同提名的格（按提名数降序）——
     这就是"补充"的产物，多跑几份不是为得到更多格，而是把**口径分歧暴露出来**交人裁定。"""
     process_union: dict[str, list[Any]] = field(default_factory=dict)
@@ -1061,6 +1076,8 @@ class RoundResult:
                                  for t in sorted(self.alone_rate)))
         if self.used_runs:
             L.append("交付所用运行：%s" % "、".join(self.used_runs))
+        if self.degraded:
+            L.append("降级放行：%s" % (self.degraded_reason or "通过闸门的运行不足 2 份"))
         for label, m in (("① 诚实指标", self.metrics_honest),
                          ("② 交付机制", self.metrics_delivery)):
             c = (m or {}).get("combined") or {}
@@ -1101,6 +1118,8 @@ class RoundResult:
             "quarantined_attributes": self.quarantined_attributes,
             "source_review": self.source_review,
             "conflict_adjudication": self.conflict_adjudication,
+            "degraded": self.degraded,
+            "degraded_reason": self.degraded_reason,
         }
 
     def write(self, path: str) -> str:
@@ -1281,32 +1300,75 @@ def _normalize_sources(value) -> str:
     return sep.join(out)
 
 
-def _normalize_attr_values(rows, rules, log=None) -> int:
-    """确定性修复四个值级问题（2026-10-26 用户口径：闸门只记不修的，这里确定性补掉）。
+def _apply_value_aliases(val: str, spec: Any) -> str:
+    """按属性规则的 `value_aliases` 做确定性别名归一（跨类目通用，单选/多选均支持）。"""
+    aliases = getattr(spec, "value_aliases", None) if spec is not None else None
+    if not isinstance(aliases, dict) or not aliases:
+        return val
+    ci_map = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in aliases.items()
+        if str(k or "").strip() and str(v or "").strip()
+    }
+    if not ci_map:
+        return val
+    shape = str(getattr(spec, "shape", "single") or "single").strip().lower()
+    if shape == "multi" and re.search(r"[、,，;；]", val):
+        parts = [p.strip() for p in re.split(r"[、,，;；]+", val) if p.strip()]
+        mapped: list[str] = []
+        for p in parts:
+            canon = ci_map.get(p.lower(), p)
+            if canon not in mapped:
+                mapped.append(canon)
+        return "、".join(mapped) if mapped else val
+    return ci_map.get(val.lower(), val)
 
-    1. 空值写法归一: `null/None/无/—/-/N/A/na` → 空串（这些不该用来表示空）。
+
+def _normalize_attr_values(rows, rules, log=None) -> int:
+    """确定性修复五个值级问题（2026-10-26 用户口径：闸门只记不修的，这里确定性补掉）。
+
+    1. 空值/占位符写法归一:
+       - `null/None/none/nan/—/-/–/N/A/na` → 「未明确」（避免转成空串反而触发闸门 `属性值为空` 硬拦）；
+       - `无`：若该属性受控词表显式包含 `无` 则原样保留；否则转为「未明确」（如数值列 `电池容量=无`）。
+    1b. 受控词表别名归一：若规则中声明了 `value_aliases`，先将已知同义别名映射为规范值再过闸门。
     2. `category_check.判定` 非法枚举 → 回退「属于本类目」（保守保留，不误删）。
     3. 辅助数组非数组 → 包成数组（`冲突`/`跨列纠错` 单对象→`[obj]`；`词表外词` 单串→`[str]`；其余→`[]`）。
     4. `_来源` 别名归一 + 未知清空（2026-10-27 用户口径：确定性归一，不重喂 LLM）。
     返回修复的格数。
     """
-    _NEG_EMPTY = {"null", "None", "无", "—", "-", "N/A", "na"}
+    _PLACEHOLDER_EMPTY = {"null", "None", "none", "nan", "—", "-", "–", "N/A", "na", "N/a"}
+    _RESERVED_SKIP = {"未明确", "不适用", "未知", "待确认", "无数据"}
+    _rule_attrs = getattr(rules, "attrs", None) or {}
     _verdict_ok = set(getattr(rules, "verdict_values", None) or {"属于本类目", "不属于本类目"})
     _default_verdict = "属于本类目" if "属于本类目" in _verdict_ok else next(iter(sorted(_verdict_ok)))
     fixed = 0
     for _xl, row in (rows or {}).items():
         if not isinstance(row, dict):
             continue
-        # 1) 空值写法归一（只动值键，不动 _来源/_依据）
+        # 1) 空值/占位符写法归一 & 1b) 词表别名归一（只动值键，不动 _来源/_依据）
         at = row.get("attributes")
         if isinstance(at, dict):
             for k in list(at.keys()):
                 if isinstance(k, str) and k.endswith(("_来源", "_依据")):
                     continue
                 v = at.get(k)
-                if isinstance(v, str) and v.strip() in _NEG_EMPTY:
-                    at[k] = ""
+                if not isinstance(v, str):
+                    continue
+                vs = v.strip()
+                spec = _rule_attrs.get(k)
+                if vs in _PLACEHOLDER_EMPTY:
+                    at[k] = "未明确"
                     fixed += 1
+                elif vs == "无":
+                    allowed_vals = getattr(spec, "values", None) or ()
+                    if "无" not in allowed_vals:
+                        at[k] = "未明确"
+                        fixed += 1
+                elif vs and vs not in _RESERVED_SKIP:
+                    aliased = _apply_value_aliases(vs, spec)
+                    if aliased != vs:
+                        at[k] = aliased
+                        fixed += 1
             # 4) `_来源` 别名归一 + 未知清空
             for k in list(at.keys()):
                 if isinstance(k, str) and k.endswith("_来源"):
@@ -1369,6 +1431,7 @@ def run_round(
     require_complete: bool = False,
     require_basis: Optional[bool] = None,
     resolve_conflicts: bool = False,
+    allow_degraded_delivery: bool = False,
     log: Callable[[str], None] = print,
 ) -> RoundResult:
     """跑完一整轮闭环。
@@ -1578,7 +1641,8 @@ def run_round(
                     _repaired = True
             if _repaired:
                 continue        # 定向修复修好了 → 不再整份重跑
-            if t in produced and isinstance(producer, CallableProducer):
+            has_all_rows = bool(produced.get(t)) and not (inp and (set(inp) - set(produced[t])))
+            if t in produced and isinstance(producer, CallableProducer) and has_all_rows:
                 log("   %-6s 仍有结构错误，保留已保存结果；只修错误部分，不整份重跑" % t)
                 continue
             brief = build_retry_brief(
@@ -1630,8 +1694,93 @@ def run_round(
 
     res.passed = [t for t in tags if _accepted(t)]
     res.rejected = [t for t in tags if not _accepted(t)]
-    if len(res.passed) < 2:
+    if len(res.passed) < 2 and not allow_degraded_delivery:
         log("⚠ 通过闸门的运行不足 2 个，无法交付。")
+        return res
+
+    if len(res.passed) < 2 and allow_degraded_delivery:
+        from .attr_stability import MISSING_KEY as _MISSING_KEY
+        fallback_tags = list(res.passed) or [t for t in tags if produced.get(t)]
+        runs: dict[str, dict[int, Mapping[str, Any]]] = {}
+        for t in fallback_tags:
+            if isinstance(producer, FileProducer):
+                try:
+                    runs[t] = producer_produce_safe(producer, t)
+                except Exception:  # noqa: BLE001
+                    if produced.get(t):
+                        runs[t] = produced[t]
+            elif produced.get(t):
+                runs[t] = produced[t]
+        runs = {t: r for t, r in runs.items() if r}
+        used = list(runs.keys())
+        res.used_runs = used
+        if inp:
+            expected_ids = sorted(inp.keys(), key=lambda x: (0, x) if isinstance(x, int) else (1, str(x)))
+        else:
+            expected_ids = sorted(
+                {r.get("xl_row") for r in (getattr(producer, "rows", None) or [])
+                 if isinstance(r, Mapping) and r.get("xl_row") is not None},
+                key=lambda x: (0, x) if isinstance(x, int) else (1, str(x)),
+            )
+        if not expected_ids and runs:
+            expected_ids = sorted(
+                set().union(*[set(r) for r in runs.values()]),
+                key=lambda x: (0, x) if isinstance(x, int) else (1, str(x)),
+            )
+        if runs:
+            res.alone_rate = {t: round(v, 4) for t, v in alone_rates(runs, used).items()}
+            res.metrics_honest = consistency(runs, used)
+            res.metrics_delivery = consistency(runs, used)
+            res.cells = union_cells(runs, used)
+            res.cells_majority = majority(runs, used)
+            res.deliverable = deliverable_from_cells(res.cells, expected_ids)
+            res.needs_review = review_queue(res.cells)
+            res.process_union = process_union(res.cells)
+        else:
+            res.alone_rate = {}
+            res.metrics_honest = {}
+            res.metrics_delivery = {}
+            res.cells = {}
+            res.cells_majority = {}
+            res.deliverable = [{"xl_row": rid, "attributes": {}} for rid in expected_ids]
+            res.needs_review = []
+            res.process_union = {}
+        fallback_basis = "重试%d次后仍产出异常/缺失，降级兜底放行进入下一步" % max_retry
+        attr_names = list((getattr(rules, "attrs", None) or {}).keys())
+        for drow in res.deliverable:
+            rid = drow.get("xl_row")
+            attrs = drow.setdefault("attributes", {})
+            for name in attr_names:
+                val = attrs.get(name)
+                if val is None or str(val).strip() in ("", _MISSING_KEY):
+                    attrs[name] = "未明确"
+                    attrs[name + "_来源"] = ""
+                    if not str(attrs.get(name + "_依据") or "").strip():
+                        attrs[name + "_依据"] = fallback_basis
+                else:
+                    attrs.setdefault(name + "_来源", "")
+                    if not str(attrs.get(name + "_依据") or "").strip():
+                        attrs[name + "_依据"] = fallback_basis
+                ck = "%s|attr.%s" % (rid, name)
+                if ck not in res.cells:
+                    res.cells[ck] = {
+                        "mode": "未明确",
+                        "agree": False,
+                        "values": [{"value": "未明确", "by": ["fallback"]}],
+                        "n_votes": 1,
+                        "kind": "value",
+                        "needs_review": True,
+                        "no_majority": True,
+                    }
+        res.vocab_candidates = [{**e, "行号": sorted(e["行号"])} for e in _vc.values()]
+        res.vocab_candidates.sort(key=lambda c: -c["出现次数"])
+        res.degraded = True
+        res.degraded_reason = (
+            "通过闸门运行 %d/%d 份（要求 ≥2 份；已重试 %d 次），"
+            "已降级兜底放行进入下一步（实际采用 %d 份，缺失格补为「未明确」）"
+            % (len(res.passed), len(tags), max_retry, len(used))
+        )
+        log("⚠ %s" % res.degraded_reason)
         return res
 
     # ---- 5/6 稳定性筛选 + 多数表决（**只统计通过闸门的运行**）

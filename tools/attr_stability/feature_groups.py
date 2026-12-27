@@ -107,9 +107,8 @@ def normalize_combined_attribute(entry):
 
 
 def annotation_hint(entry):
-    """属性说明用于标注；合并属性另附原子项的详细判定依据。"""
-    hint = str((entry.get("hint") if entry.get("use_full_hint") else entry.get("hint_short"))
-               or entry.get("hint") or entry.get("hint_short") or "").strip()
+    """属性说明用于标注：默认优先使用步骤16面板确认的完整 hint；合并属性另附原子项详细判定依据。"""
+    hint = str(entry.get("hint") or entry.get("hint_short") or "").strip()
     children = entry.get("group_members")
     if isinstance(children, list) and children:
         details = "；".join(str(c.get("name") or "").strip() + "：" + str(c.get("hint") or "").strip()

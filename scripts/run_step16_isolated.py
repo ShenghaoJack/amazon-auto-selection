@@ -89,14 +89,11 @@ class AuditedStep16(Step16AttributeAnnotation):
         self.rounds = []
         self.fresh = []
 
-    def _extract_attrs(self, ctx, df, round_max=None):
-        keys, desc = super()._extract_attrs(ctx, df, round_max=round_max)
-        rec = {"attempt": len(self.rounds) + 1, "excel_rows": [int(i) + 2 for i in df.index],
-               "asins": df["变体ASIN"].astype(str).tolist() if "变体ASIN" in df else [],
-               "rows": len(df), "keys": keys, "descriptions": desc}
-        self.rounds.append(rec)
-        dump(self.out / "extraction-rounds.json", self.rounds)
-        return keys, desc
+    def _extract_spec_attrs_v2(self, ctx, pool, groups, per_round):
+        attrs = super()._extract_spec_attrs_v2(ctx, pool, groups, per_round)
+        self.fresh = copy.deepcopy(attrs)
+        dump(self.out / "fresh-extracted-attributes.json", self.fresh)
+        return attrs
 
     def _merge_prev_spec(self, ctx, fresh, exclude):
         self.fresh = copy.deepcopy(fresh)

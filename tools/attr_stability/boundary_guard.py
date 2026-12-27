@@ -248,24 +248,47 @@ def is_bullets_incomplete(text: Any) -> tuple[bool, str]:
     return False, ""
 
 
+def _extract_bullets_text(val: Any) -> str:
+    if isinstance(val, list):
+        return " | ".join(str(x).strip() for x in val if str(x or "").strip())
+    return str(val or "").strip()
+
+
 def _read_full_bullets_from_cat_root(cat_root: str | os.PathLike[str]) -> dict[str, str]:
-    """从同类目上游完整文本源（10_竞品抓取/results.jsonl、14_流量拆分表）采集 ASIN -> 最长五点描述。"""
+    """从同类目所有本地完整文本源采集 ASIN/父ASIN -> 最长五点描述。"""
     root = Path(cat_root)
     best: dict[str, str] = {}
 
     def _offer(asin: Any, text: Any) -> None:
         a = str(asin or "").strip().upper()
-        t = str(text or "").strip()
+        t = _extract_bullets_text(text)
         if not a or not t:
             return
         if len(t) > len(best.get(a, "")):
             best[a] = t
 
-    # 1. 10_竞品抓取/results.jsonl
-    jpath = root / "10_竞品抓取" / "results.jsonl"
-    if jpath.is_file():
+    # 1. JSONL 文本源（兼容旧目录 10_竞品抓取/results.jsonl 与根目录实际产物及 14.3 核验断点）
+    jsonl_sources: list[Path] = [root / "10_竞品抓取" / "results.jsonl"]
+    if root.is_dir():
+        for pat in (
+            "*-results.jsonl",
+            "*-variant-texts.jsonl",
+            "*-dual-details.jsonl",
+            "*-dual-details-filtered.jsonl",
+        ):
+            jsonl_sources.extend(sorted(root.glob(pat)))
+    jsonl_sources.append(root / "14_品牌扩搜月度拆分" / "verify_checkpoint.jsonl")
+
+    seen_jsonl: set[Path] = set()
+    for jpath in jsonl_sources:
+        if not jpath.is_file():
+            continue
+        rj = jpath.resolve()
+        if rj in seen_jsonl:
+            continue
+        seen_jsonl.add(rj)
         try:
-            with jpath.open(encoding="utf-8-sig") as fh:
+            with jpath.open(encoding="utf-8-sig", errors="replace") as fh:
                 for line in fh:
                     line = line.strip()
                     if not line:
@@ -276,24 +299,37 @@ def _read_full_bullets_from_cat_root(cat_root: str | os.PathLike[str]) -> dict[s
                         continue
                     if not isinstance(obj, dict):
                         continue
-                    asin = obj.get("asin") or obj.get("ASIN") or obj.get("变体ASIN")
                     bullets = obj.get("五点描述") or obj.get("bullets") or obj.get("about_this_item")
-                    if isinstance(bullets, list):
-                        bullets = " | ".join(str(x).strip() for x in bullets if str(x or "").strip())
-                    _offer(asin, bullets)
+                    if not bullets:
+                        continue
+                    for key in ("变体ASIN", "variant_asin", "asin", "ASIN", "request_asin", "page_selected_asin"):
+                        if obj.get(key):
+                            _offer(obj.get(key), bullets)
+                    for key in ("父ASIN", "parent_asin"):
+                        if obj.get(key):
+                            _offer(obj.get(key), bullets)
         except OSError:
             pass
 
-    # 2. 14_流量拆分/流量拆分数据-需人工补充.xlsx（原始表 / AI已补充）
+    # 2. Excel 文本源：根目录 *-父项变体明细.xlsx 与 14_流量拆分/流量拆分数据-需人工补充.xlsx
+    xlsx_sources: list[tuple[Path, tuple[str, ...]]] = []
+    if root.is_dir():
+        for p in sorted(root.glob("*-父项变体明细.xlsx")):
+            xlsx_sources.append((p, ("变体明细",)))
     s14 = root / "14_流量拆分" / "流量拆分数据-需人工补充.xlsx"
-    if s14.is_file():
+    xlsx_sources.append((s14, ("AI已补充", "原始表")))
+
+    for xpath, preferred_sheets in xlsx_sources:
+        if not xpath.is_file():
+            continue
         try:
             import openpyxl
-            wb = openpyxl.load_workbook(s14, read_only=True, data_only=True)
+            wb = openpyxl.load_workbook(xpath, read_only=True, data_only=True)
             try:
-                for sname in ("AI已补充", "原始表"):
-                    if sname not in wb.sheetnames:
-                        continue
+                sheet_names = [s for s in preferred_sheets if s in wb.sheetnames]
+                if not sheet_names and wb.sheetnames and xpath != s14:
+                    sheet_names = [wb.sheetnames[0]]
+                for sname in sheet_names:
                     it = wb[sname].iter_rows(values_only=True)
                     hdr = [str(h or "").strip() for h in next(it, ())]
                     if "五点描述" not in hdr:
@@ -320,8 +356,9 @@ def _read_full_bullets_from_cat_root(cat_root: str | os.PathLike[str]) -> dict[s
 def backfill_incomplete_bullets(
     rows: Sequence[dict[str, Any]],
     cat_root: str | os.PathLike[str] | None = None,
+    fetcher=None,
 ) -> dict[str, Any]:
-    """检测并尝试从同类目上游完整文本回补空五点/400字截断五点，返回仍残缺的 xl_row 映射。"""
+    """检测并尝试从本地完整文本源（及可选在线 fetcher）回补空五点/400字截断五点。"""
     empty_before = 0
     truncated_before = 0
     need_fix: list[tuple[dict[str, Any], str]] = []
@@ -349,6 +386,27 @@ def backfill_incomplete_bullets(
                     r["五点描述"] = cand
                     backfilled += 1
 
+    online_backfilled = 0
+    if callable(fetcher):
+        fetched_cache: dict[str, str] = {}
+        for r, _reason in need_fix:
+            inc, _ = is_bullets_incomplete(r.get("五点描述"))
+            if not inc:
+                continue
+            asin = str(r.get("变体ASIN") or r.get("ASIN") or "").strip().upper()
+            if not asin:
+                continue
+            if asin not in fetched_cache:
+                try:
+                    fetched_cache[asin] = _extract_bullets_text(fetcher(asin))
+                except Exception:  # noqa: BLE001
+                    fetched_cache[asin] = ""
+            cand = fetched_cache[asin]
+            cur = str(r.get("五点描述") or "").strip()
+            if cand and len(cand) > len(cur) and not is_bullets_incomplete(cand)[0]:
+                r["五点描述"] = cand
+                online_backfilled += 1
+
     still_incomplete: dict[int, str] = {}
     for r in (rows or []):
         if not isinstance(r, dict):
@@ -361,6 +419,7 @@ def backfill_incomplete_bullets(
         "empty_before": empty_before,
         "truncated_before": truncated_before,
         "backfilled": backfilled,
+        "online_backfilled": online_backfilled,
         "still_incomplete": still_incomplete,
     }
 
@@ -413,7 +472,7 @@ def enforce_numeric_guard(
     deliverable: Sequence[dict[str, Any]],
     rules_attrs: Mapping[str, Any] | Sequence[Mapping[str, Any]],
     *,
-    clear_failed: bool = True,
+    clear_failed: bool = False,
     normalize_values: bool = False,
 ) -> dict[str, Any]:
     """对 numeric 规则属性执行确定性数值+单位硬校验（支持顿号多值如 `23cm、25cm`）。

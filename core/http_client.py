@@ -275,7 +275,7 @@ def parse_product_html(html: str) -> tuple[str, list[str]]:
         re.S,
     ):
         text = clean_text(m.group(1))
-        if text and len(bullets) < 5:
+        if text:
             bullets.append(text)
     return title, bullets
 

@@ -303,4 +303,79 @@ def test_conflict_adjudication_segmented_quote_comparative_prompt_and_empty_fall
     assert "表决分歧待复核(候选：1 / 2)" in deliv[0]["attributes"]["食盆数量_依据"]
 
 
+def test_numeric_guard_default_preserves_unusual_units():
+    """默认 clear_failed=False：非常规单位表述仅记入失败提示，不清空原值。"""
+    rules_attrs = {
+        "单份出粮重量": {"rule": "numeric", "params": {"unit": "g", "quantity": "weight"}},
+    }
+    deliverable = [
+        {"xl_row": 2, "attributes": {"单份出粮重量": "12 Portions/Meal", "单份出粮重量_来源": "五点描述", "单份出粮重量_依据": "12 Portions/Meal"}},
+        {"xl_row": 3, "attributes": {"单份出粮重量": "1g精度", "单份出粮重量_来源": "五点描述", "单份出粮重量_依据": "1g精度"}},
+    ]
+    res = enforce_numeric_guard(deliverable, rules_attrs)
+    assert len(res["failed"]) == 2
+    assert all(item["cleared"] is False for item in res["failed"])
+    assert deliverable[0]["attributes"]["单份出粮重量"] == "12 Portions/Meal"
+    assert deliverable[1]["attributes"]["单份出粮重量"] == "1g精度"
+
+
+def test_bullets_backfill_real_root_sources_and_online_fetcher_and_gapfill_no_truncation(tmp_path: Path):
+    """验证从根目录真实产物与在线 fetcher 回补完整五点，以及 gapfill 默认不截断超长五点。"""
+    from tools.attr_stability.gapfill import (
+        build_block_gap_prompt,
+        build_gap_fill_prompt,
+        build_vision_prompt,
+    )
+
+    trunc_400 = ("A" * 396) + "feed"
+    full_a = "Root results full bullet text " * 20 + "TAIL_A"
+    full_b = "Variant texts full bullet text " * 20 + "TAIL_B"
+    full_c = "Detail xlsx full bullet text " * 20 + "TAIL_C"
+    full_d = "Online fetched full bullet text " * 20 + "TAIL_D"
+
+    (tmp_path / "Cat-US-202610-results.jsonl").write_text(
+        json.dumps({"asin": "B0ROOT0001", "bullets": [full_a]}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Cat-US-202610-variant-texts.jsonl").write_text(
+        json.dumps({"variant_asin": "B0VAR00002", "bullets": full_b}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "变体明细"
+    ws.append(["父ASIN", "变体ASIN", "五点描述"])
+    ws.append(["P3", "B0XLSX0003", full_c])
+    wb.save(tmp_path / "Cat-US-202610-父项变体明细.xlsx")
+    wb.close()
+
+    rows = [
+        {"xl_row": 2, "变体ASIN": "B0ROOT0001", "五点描述": trunc_400},
+        {"xl_row": 3, "变体ASIN": "B0VAR00002", "五点描述": ""},
+        {"xl_row": 4, "变体ASIN": "B0XLSX0003", "五点描述": trunc_400},
+        {"xl_row": 5, "变体ASIN": "B0ONLN0004", "五点描述": trunc_400},
+    ]
+    fetched_asins: list[str] = []
+    def _fake_fetcher(asin: str) -> str:
+        fetched_asins.append(asin)
+        return full_d if asin == "B0ONLN0004" else ""
+
+    audit = backfill_incomplete_bullets(rows, cat_root=tmp_path, fetcher=_fake_fetcher)
+    assert audit["backfilled"] == 3
+    assert audit["online_backfilled"] == 1
+    assert fetched_asins == ["B0ONLN0004"]
+    assert audit["still_incomplete"] == {}
+    assert rows[0]["五点描述"] == full_a
+    assert rows[1]["五点描述"] == full_b
+    assert rows[2]["五点描述"] == full_c
+    assert rows[3]["五点描述"] == full_d
+
+    long_bullets = ("B" * 3500) + " END_MARKER_NO_CUT"
+    sample_row = {"xl_row": 9, "标题": "Feeder", "五点描述": long_bullets, "详细参数": "k:v"}
+    assert "END_MARKER_NO_CUT" in build_gap_fill_prompt(sample_row, ["材质"])
+    assert "END_MARKER_NO_CUT" in build_vision_prompt(sample_row, ["材质"])
+    assert "END_MARKER_NO_CUT" in build_block_gap_prompt([{"xl_row": 9, "待补属性": ["材质"]}], {9: sample_row})
+
+
+
 
