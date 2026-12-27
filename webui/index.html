@@ -1892,8 +1892,16 @@
                 </div>
               </div>
 
-              <!-- 属性快选条：一屏查看全部属性及其唯一值数量，点击即可展开唯一值工作区 -->
-              <div id="s18AttrQuickBar" class="s18-attr-quickbar" hidden></div>
+              <!-- 属性快选工作台：搜索/筛选全部属性及其唯一值数量，点击即可展开唯一值工作区 -->
+              <div id="s18QuickDesk" class="s18-quick-desk" hidden>
+                <div class="s18-row s18-between">
+                  <strong>属性快选</strong>
+                  <span class="s18-help" style="margin:0">查看全部属性与可统一的值，点击属性进入唯一值工作区</span>
+                </div>
+                <input id="s18AttrSearch" type="search" class="s18-grid-search" style="width:100%;margin:8px 0 4px" placeholder="搜索属性名…">
+                <div id="s18AttrFilters" class="s18-attr-filters"></div>
+                <div id="s18AttrQuickBar" class="s18-attr-quickbar"></div>
+              </div>
 
               <!-- 点击属性名后展开的「属性与唯一值工作区」（唯一值多选 / ASIN链接 / 删列删行 / 复核 / 前后唯一值对比） -->
               <div id="s18AttrSugCard" class="s18-sug-card" hidden>
@@ -1905,6 +1913,7 @@
                     <button id="s18AttrSugClose" type="button" class="btn-sm btn-ghost">关闭</button>
                   </div>
                 </div>
+                <p id="s18PickAttr" class="s18-help">在上方快选条或表格列头中点击一个属性，查看全部原值与可统一的值。</p>
                 <div id="s18AttrSugBody" class="s18-sug-body"></div>
               </div>
 
