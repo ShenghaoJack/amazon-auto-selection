@@ -10,15 +10,17 @@ from collections import OrderedDict
 from itertools import islice
 from datetime import datetime, timezone
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from core.config import Config, apply_env_overrides
 from core.llm import LLMClient
 from core.usage import WEB_STEP18_RUN_PREFIX
-from tools.attr_stability.step18_workspace import Workspace, token, stamp, read_json
+from tools.attr_stability.step18_workspace import Workspace, token, stamp, read_json, digest
 from tools.attr_stability.spec_io import write_json_atomic, spec_lock
 
 _JOB_GUARD = threading.Lock()
 _ACTIVE = set()
+_CLASSIFICATION_LOCKS = WeakValueDictionary()
 _JOB_LIST_CACHE = {}
 _JOB_LIST_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE = OrderedDict()
@@ -119,6 +121,8 @@ def retry_job(workspace, job_id, expected, config_values):
         return start_apply_std_plan(workspace, req, config_values)
     if job.get("job_type") == "dsh_chat":
         req = dict(job.get("request") or {})
+        if req.get("rejudge_values") is not None and expected != job.get("base_version"):
+            raise ValueError("表格已更新，请重新选择要复核的原值")
         req["expected_version"] = expected
         return start_dsh_chat(workspace, req, config_values)
     request = job.get("request")
@@ -194,13 +198,20 @@ def _job_progress(workspace, path, job, message):
         write_json_atomic(path, job)
 
 
-def _job_finish(workspace, path, job):
+def _job_finish(workspace, path, job, *, classification_cache=None):
     with spec_lock(workspace.store):
         current = read_json(path)
         if current.get("status") in ("cancelling", "cancelled"):
             job.update(status="cancelled", message="已取消，未应用数据", result=None)
         job["updated_at"] = stamp()
         write_json_atomic(path, job)
+        if classification_cache and job["status"] == "done":
+            cache_path, payload = classification_cache
+            try:
+                write_json_atomic(cache_path, {"data": payload, "checksum": digest(payload)})
+            except OSError:
+                # The preview is already durable and safe to use without a cache.
+                pass
         _save_job_summary(workspace, path, job)
 
 
@@ -738,6 +749,44 @@ def start_apply_std_plan(workspace, request, config_values, *, client_factory=ne
     return {"ok": True, "job_id": ident, "attribute_count": len(chosen_names)}
 
 
+def _classification_key(state, request, config_values):
+    """Only model inputs, never a previous classification or a proposal ID."""
+    from tools.attr_stability.step18_model import _META_TYPE_ATTRS
+
+    cfg = apply_env_overrides(dict(config_values or {}))
+    attrs = {a["name"]: a for a in state["attributes"] if a["name"] not in _META_TYPE_ATTRS}
+    rows = {
+        row["id"]: [row.get("input", {}).get("标题", ""),
+                    {k: v.get("value") for k, v in row["attributes"].items() if k not in _META_TYPE_ATTRS}]
+        for row in state["rows"]
+    }
+    return digest({
+        "rules": "product-types-v2", "cat": state["cat"], "source": state["source_id"],
+        "attributes": attrs, "rows": rows, "request": request,
+        "model": {k: cfg.get(k) for k in ("LLM_MODEL", "LLM_BASE_URL", "LLM_NO_THINK", "LLM_EXTRA_BODY")},
+    })
+
+
+def _read_classification(path, key, rows):
+    try:
+        record = read_json(path)
+        data = record["data"]
+        if record["checksum"] != digest(data) or data["key"] != key:
+            return None
+        taxonomy, classified = data["taxonomy"], data["classified"]
+        names = [item["name"] for item in taxonomy["types"] if item["parent_type"] and item["criteria"]]
+        if not names or len(set(names)) != len(taxonomy["types"]):
+            return None
+        if set(classified) != {r["id"] for r in rows}:
+            return None
+        allowed = set(names) | {"未明确"}
+        if any(label not in allowed or not isinstance(basis, str) for label, basis in classified.values()):
+            return None
+        return taxonomy, classified
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def start_redefine_product_type(workspace, request, config_values, *, client_factory=new_client):
     """基于全表已标关键属性分布，由大模型重定义互斥二级产品类型体系（大类+细分）并重分类（仅生成预览，确认后才改数据）。"""
     import copy as _copy
@@ -808,23 +857,38 @@ def start_redefine_product_type(workspace, request, config_values, *, client_fac
 
     def run():
         meter = None
+        classification_cache = None
+        classification_lock = None
 
         def progress(message):
             _job_progress(workspace, path, job, message)
 
         try:
             job["status"] = "running"
-            progress("正在连接大模型")
-            llm, meter = _metered_client(workspace, config_values, ident, client_factory)
-            taxonomy = define_product_types_from_attrs(
-                llm, current,
-                key_attributes=key_attributes or None,
-                guidance=guidance,
-                progress=progress,
-            )
-            classified, warnings = reclassify_product_types(
-                llm, current, taxonomy, progress=progress,
-            )
+            progress("正在核对分类输入")
+            fingerprint = _classification_key(current, job["request"], config_values)
+            cache_path = workspace.store / "checkpoints" / "product-types" / (fingerprint + ".json")
+            # Two tabs can request the same classification before either result
+            # exists. Only matching inputs wait; no workspace lock spans an API call.
+            with _JOB_GUARD:
+                classification_lock = _CLASSIFICATION_LOCKS.setdefault(cache_path, threading.Lock())
+            classification_lock.acquire()
+            progress("正在检查上次完整分类结果")
+            saved = _read_classification(cache_path, fingerprint, rows)
+            if saved:
+                taxonomy, classified = saved
+                warnings = []
+                progress("分类依据未变，沿用上次完整结果并重新核对差异")
+            else:
+                llm, meter = _metered_client(workspace, config_values, ident, client_factory)
+                taxonomy = define_product_types_from_attrs(
+                    llm, current, key_attributes=key_attributes or None, guidance=guidance, progress=progress,
+                )
+                classified, warnings = reclassify_product_types(llm, current, taxonomy, progress=progress)
+                if not warnings and len(classified) == len(rows) and all(t["criteria"] for t in taxonomy["types"]):
+                    classification_cache = (cache_path, {
+                        "key": fingerprint, "taxonomy": taxonomy, "classified": classified,
+                    })
 
             use_hierarchy = bool(force_hierarchy or taxonomy.get("has_hierarchy"))
             sub_to_major = {t["name"]: (t.get("parent_type") or t["name"]) for t in taxonomy["types"]}
@@ -920,6 +984,7 @@ def start_redefine_product_type(workspace, request, config_values, *, client_fac
             summary = workspace._save_proposal(current, after, op, scope=scope)
             summary["correction_report"] = correction_report
             summary["taxonomy"] = taxonomy
+            summary["classification_reused"] = bool(saved)
             job.update(
                 status="done",
                 message="二级产品类型归纳完成，确认应用后才改变数据" if use_hierarchy else "产品类型重定义完成，确认应用后才改变数据",
@@ -941,8 +1006,10 @@ def start_redefine_product_type(workspace, request, config_values, *, client_fac
             job.update(status="failed", message=str(exc), result=None)
         finally:
             try:
-                _job_finish(workspace, path, job)
+                _job_finish(workspace, path, job, classification_cache=classification_cache)
             finally:
+                if classification_lock is not None:
+                    classification_lock.release()
                 if meter is not None:
                     meter.finish_step(
                         18,
@@ -1063,7 +1130,7 @@ def get_grid_payload(workspace, config_values=None):
 
 def start_dsh_chat(workspace, request, config_values, *, runner=None):
     """Run a DeepSeek Harness CLI (`dsh`) multi-attribute standardization turn in a background job."""
-    from webui.step18_dsh_chat import run_dsh_chat_turn
+    from webui.step18_dsh_chat import run_dsh_chat_turn, select_rejudge_rows
 
     started_at = time.perf_counter()
     current = workspace.open()
@@ -1078,6 +1145,9 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
     selected_attrs = request.get("selected_attrs")
     if selected_attrs is not None and not isinstance(selected_attrs, list):
         selected_attrs = None
+    rejudge_values = request.get("rejudge_values")
+    if rejudge_values is not None:
+        select_rejudge_rows(workspace, current, selected_attrs, rejudge_values, request.get("adopt_marks"))
     adopt_marks = request.get("adopt_marks")
     if not isinstance(adopt_marks, list):
         adopt_marks = None
@@ -1103,7 +1173,7 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
         "status": "pending",
         "base_version": current["version"],
         "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
-        "message": "正在准备调用 DeepSeek Harness CLI",
+        "message": "正在准备复核所选商品" if rejudge_values is not None else "正在准备调用 DeepSeek Harness CLI",
         "result": None,
         "selection": {"attributes": selected_attrs or []},
         "row_count": len(current["rows"]),
@@ -1113,6 +1183,7 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
             "message": message,
             "selected_attrs": selected_attrs or [],
             "adopt_marks": adopt_marks or [],
+            "rejudge_values": rejudge_values,
         },
         "timings_ms": {"prepare": round((time.perf_counter() - started_at) * 1000, 1)},
     }
@@ -1130,18 +1201,23 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
 
     def run():
         processing_start = time.perf_counter()
+        vision_client = meter = None
 
         def progress(msg):
             _job_progress(workspace, path, job, msg)
 
         try:
             job["status"] = "running"
+            if rejudge_values is not None:
+                vision_client, meter = _metered_client(workspace, config_values, ident, new_client)
             result = run_dsh_chat_turn(
                 workspace,
                 message,
                 expected_version=current["version"],
                 selected_attrs=selected_attrs,
-                std_plan=load_std_plan(workspace),
+                rejudge_values=rejudge_values,
+                vision_client=vision_client,
+                std_plan=load_std_plan(workspace) if rejudge_values is None else None,
                 adopt_marks=adopt_marks,
                 config_values=config_values,
                 job_id=ident,
@@ -1155,7 +1231,7 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
                 result_mode = str(result.get("mode") or "").strip().lower()
                 job.update(
                     status="done",
-                    message=(
+                    message=result["reply"] if rejudge_values is not None else (
                         f"DeepSeek CLI 预览完成（涉及 {len(result.get('unique_value_diff') or [])} 个属性、{result.get('changed_cells', 0)} 格），确认应用后才改变数据"
                         if has_changes
                         else (
@@ -1183,6 +1259,9 @@ def start_dsh_chat(workspace, request, config_values, *, runner=None):
                 with _JOB_GUARD:
                     _ACTIVE.discard(key)
                     _ACTIVE.discard(chat_key)
+                if meter is not None:
+                    meter.finish_step(18, "DONE" if job["status"] == "done" else
+                                      "INTERRUPTED" if job["status"] == "cancelled" else "FAILED")
 
     threading.Thread(target=run, name="step18-dsh-chat-" + ident[1:9], daemon=True).start()
     return {"ok": True, "job_id": ident}

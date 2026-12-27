@@ -140,6 +140,102 @@ def test_grid_payload_strict_columns_and_suggestions(tmp_path: Path):
     assert payload["suggestions"]["是否带过滤"]["needs_fix"] is True  # blank cell detected
 
 
+def test_grid_quick_map_previews_without_model_and_clears_after_apply(tmp_path: Path):
+    ws = _make_workspace(tmp_path)
+    grid = get_grid_payload(ws)
+    capacity = grid["suggestions"]["水箱容量"]
+    assert (capacity["rule"], capacity["unit"]) == ("numeric", "L")
+    assert capacity["quick_map"] == {"2.5 L": "2.5L", "2500ml": "2.5L", "3 L": "3L"}
+    assert capacity["deterministic_map_count"] == 3
+    assert capacity["needs_fix"] and not capacity["changed_from_baseline"]
+    assert grid["suggestions"]["材质"]["quick_map"] == {}
+    assert grid["suggestions"]["是否带过滤"]["quick_map"] == {}
+
+    preview = ws.propose({
+        "expected_version": grid["version"],
+        "requirement": "统一水箱容量",
+        "selection": {"attributes": ["水箱容量"]},
+        "mapping": {"水箱容量": capacity["quick_map"]},
+    })
+    assert preview["changed_cells"] == 3
+    assert ws.open()["version"] == grid["version"]
+    ws.apply(preview["id"], grid["version"])
+    updated = get_grid_payload(ws)["suggestions"]["水箱容量"]
+    assert updated["changed_from_baseline"] and not updated["quick_map"]
+    assert updated["unique_values"] == [
+        {"value": "2.5L", "count": 2, "requires_evidence": False},
+        {"value": "3L", "count": 1, "requires_evidence": False},
+    ]
+
+
+def test_grid_missing_values_need_evidence_but_not_explicit_na(tmp_path: Path):
+    ws = _make_workspace(tmp_path)
+    path = ws.root / "17_属性标注" / "稳定性结果.json"
+    result = json.loads(path.read_text(encoding="utf-8"))
+    for row, v in zip(result["deliverable"], ["不适用", "未明确", ""]):
+        row["attributes"]["是否带过滤"] = v
+    path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    stale = {"stale": True, "items": [{"attribute": "是否带过滤", "diagnosis": "旧数据"}]}
+    suggestion = build_grid_payload(ws, std_plan=stale)["suggestions"]["是否带过滤"]
+    assert suggestion["source"] == "heuristic"
+    assert not suggestion["quick_map"]
+    assert {u["value"]: u["requires_evidence"] for u in suggestion["unique_values"]} == {
+        "不适用": False, "未明确": True, "": True,
+    }
+
+
+def test_quick_mapping_skips_uncertain_measurements_and_preserves_ranges():
+    from webui.step18_dsh_chat import _deterministic_format_map
+
+    raw = [
+        "1000~2500ml", "1 L", "约2.5 L", "1.5", "2kg", "2oz", "3英寸（2000ml）",
+        "3英寸~2000ml", "空", "≤2L", "1,200 L", "1-2", "该批适用 4L", "10² L",
+        "1、2L", "2、3、4L", "1-2 3L", "2 - 3 000 L",
+    ]
+    assert _deterministic_format_map(
+        {"name": "容量", "rule": "numeric", "unit": "L"}, [{"value": v} for v in raw]
+    ) == {"1000~2500ml": "1-2.5L", "1 L": "1L"}
+    assert _deterministic_format_map(
+        {"name": "容量", "rule": "numeric", "unit": "L", "params": {"zero_issue": True}},
+        [{"value": v} for v in ("0 L", "0~1 L", "2 L")],
+    ) == {"2 L": "2L"}
+    assert _deterministic_format_map(
+        {"name": "长度", "rule": "numeric", "unit": "cm"},
+        [{"value": v} for v in ("1-1/2 in", "1-5⁄8 in", "1½ in", "12 mm")],
+    ) == {"12 mm": "1.2cm"}
+    assert _deterministic_format_map(
+        {"name": "商品尺寸"}, [{"value": v} for v in ("10x2x3", "0x3x2cm", "1.0x1x1cm", "2×3×5CM")]
+    ) == {"2×3×5CM": "2 x 3 x 5 cm"}
+
+
+def test_quick_mapping_only_exact_declared_aliases_and_complete_multi_values():
+    from webui.step18_dsh_chat import _declared_value_map, _heuristic_suggestion
+
+    params = {
+        "values": ["低电量", "缺粮", "漏餐", "未明确", "不适用"],
+        "aliases": {"低电量提醒": "低电量", "少粮": "缺粮", "电量低": "没电", "没电": "低电量", "未明确": "漏餐"},
+        "value_aliases": {"少粮": "漏餐", "漏餐提醒": "漏餐", "告警": "待人工"},
+        "join_sep": "、", "canonical_order": ["漏餐", "缺粮", "低电量"],
+    }
+    values = [{"value": v, "count": 1} for v in (
+        "漏餐提醒", "低电量提醒", "低电量提醒；漏餐", "缺粮，漏餐、缺粮", "低电量、未声明",
+        "不适用", "未明确", "少粮", "没电", "电量低", "告警", "漏餐/缺粮", "缺粮、未明确",
+    )]
+    aliases = {"低电量提醒": "低电量", "漏餐提醒": "漏餐"}
+    assert _declared_value_map({"rule": "enum", "params": params}, values) == aliases
+    assert _declared_value_map({"rule": "multi", "params": params}, values) == {
+        **aliases, "低电量提醒；漏餐": "漏餐、低电量", "缺粮，漏餐、缺粮": "漏餐、缺粮",
+    }
+    enum = {**params, "recheck": {"低电量": "缺粮", "漏餐提醒": "低电量"}}
+    assert not _declared_value_map({"rule": "enum", "params": enum}, values)
+    multi = {**params, "special": {"漏餐、低电量": "不适用", "缺粮，漏餐、缺粮": "未明确"}}
+    assert _declared_value_map({"rule": "multi", "params": multi}, values) == aliases
+    compound = {"values": ["红", "蓝", "蓝/红"], "aliases": {"紫": "蓝/红"}}
+    assert not _declared_value_map({"rule": "multi", "params": compound}, [{"value": "紫"}])
+    long_tail = [{"value": f"功能{i}", "count": 1} for i in range(20)]
+    assert not _heuristic_suggestion({"name": "功能"}, long_tail)["needs_fix"]
+
+
 def test_multi_attribute_dsh_chat_proposal_unique_diff_and_apply(tmp_path: Path):
     ws = _make_workspace(tmp_path)
     base_state = ws.open()
@@ -344,6 +440,7 @@ def test_dsh_prompt_and_evidence_snapshot_include_rounds_text_and_images(tmp_pat
     # Verify prompt contains all attributes metadata (shape/suggestion), inline r1/r2/r3, text, image, vision & evidence_file
     prompt_txt = captured["prompt"]
     assert "dsh_context_evidence.json" in prompt_txt
+    assert '"hint": "形态：单选；不锈钢/塑料/陶瓷"' in prompt_txt
     assert "single_enum" in prompt_txt
     assert "304 Stainless Steel Bowl" in prompt_txt
     assert "https://m.media-amazon.com/images/I/main1.jpg" in prompt_txt
@@ -460,6 +557,8 @@ def test_dsh_chat_multimodal_rejudge_uses_title_bullets_and_all_split_image_urls
     assert "Stainless Cat Fountain 2.5L" in call["prompt"]
     assert "Food grade 304 stainless steel bowl" in call["prompt"]
     assert "第1次=304不锈钢 / 第2次=不锈钢" in call["prompt"]
+    assert "形态：单选；不锈钢/塑料/陶瓷" in call["prompt"]
+    assert "第3次=未记录" in call["prompt"]
 
     assert out["changed_cells"] == 1
     assert out["cell_preview"][0]["before"] == "304不锈钢"
@@ -473,6 +572,57 @@ def test_dsh_chat_multimodal_rejudge_uses_title_bullets_and_all_split_image_urls
     assert row1_cell["value"] == "不锈钢"
     assert row1_cell["source"] == "标题+五点+图片"
     assert "主图及附图2" in row1_cell["basis"]
+
+
+def test_value_button_scopes_model_and_uses_original_votes_after_manual_edit(tmp_path, monkeypatch):
+    from webui import step18_api
+
+    ws = _make_workspace(tmp_path)
+    path = ws.root / "17_属性标注" / "稳定性结果.json"
+    raw = json.loads(path.read_text(encoding="utf8"))
+    raw["used_runs"] = ["a1", "a2"]
+    raw["cells"] = {
+        "1|attr.材质": {"agree": False, "values": [
+            {"by": ["a2", "a3_conflict"], "value": "钢"}, {"by": ["a1"], "value": "金属"}],
+            "third_judgment": {"value": "钢", "basis": "Stainless"}},
+        "2|attr.材质": {"agree": True, "values": [{"by": ["a1", "a2"], "value": "不锈钢"}]},
+        "3|attr.材质": {"values": [{"by": ["a1"], "value": "未选商品的标注"}]},
+        "1|attr.水箱容量": {"values": [{"by": ["a1"], "value": "未选属性的标注"}]},
+    }
+    path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf8")
+    version = apply_cell_edit(ws, "1", "材质", "钢材", ws.open()["version"])["version"]
+    prompts = []
+
+    class FakeModel:
+        def chat_json(self, prompt, **kwargs):
+            prompts.append(prompt)
+            return {"attributes": {"材质": {"value": "不锈钢", "source": "标题", "basis": "Stainless"},
+                                   "水箱容量": "9L"}}
+
+    monkeypatch.setattr(step18_api, "new_client", lambda config: FakeModel())
+    req = {"message": "复核所选材质", "expected_version": version, "selected_attrs": ["材质"],
+           "rejudge_values": ["钢材", "不锈钢"]}
+    for bad in ([], ["钢材", "不存在的原值"]):
+        with pytest.raises(ValueError):
+            start_dsh_chat(ws, {**req, "rejudge_values": bad}, {})
+    job = start_dsh_chat(ws, req, {}, runner=lambda *a, **k: pytest.fail("不应由 CLI 决定重判范围"))
+    for _ in range(100):
+        status = job_status(ws, job["job_id"])
+        if status["status"] not in ("pending", "running"):
+            break
+        time.sleep(0.05)
+    assert status["status"] == "done", status["message"]
+    assert len(prompts) == 2
+    first = next(p for p in prompts if "B0001AAA01" in p)
+    second = next(p for p in prompts if "B0001AAA02" in p)
+    assert "当前值：钢材" in first and "第1次=金属 / 第2次=钢 / 第3次=钢" in first
+    assert "第1次=不锈钢 / 第2次=不锈钢 / 第3次=未记录" in second
+    assert all("形态：单选；不锈钢/塑料/陶瓷" in p and "未选" not in p for p in prompts)
+    assert {p["attribute"] for p in status["result"]["patches"] if p["type"] == "cell"} == {"材质"}
+    change = status["result"]["cell_preview"][0]
+    assert change["step17_rounds"] == "第1次=金属 / 第2次=钢 / 第3次=钢"
+    assert change["rejudge_basis"] == "Stainless"
+    assert ws.open()["version"] == version
 
 
 def test_dsh_chat_rejudge_runs_as_separate_phase_from_value_maps(tmp_path: Path):

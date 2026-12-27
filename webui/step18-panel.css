@@ -39,9 +39,9 @@
 #secStd textarea{box-sizing:border-box;width:100%;min-height:110px;resize:vertical}
 #secStd .s18-preview{border:1px solid var(--line);border-radius:10px;padding:16px;margin-top:16px}
 #secStd .s18-table-wrap{max-width:100%;overflow:auto}
-#secStd .s18-table{border-collapse:collapse;width:100%;font-size:12px}
-#secStd .s18-table td,#secStd .s18-table th{text-align:left;padding:9px 6px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
-#secStd .s18-table th{color:var(--dim);font-weight:500}
+:is(#secStd,#s18ExcelWorkspace) .s18-table{border-collapse:collapse;width:100%;font-size:12px}
+:is(#secStd,#s18ExcelWorkspace) .s18-table :is(td,th){text-align:left;padding:9px 6px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+:is(#secStd,#s18ExcelWorkspace) .s18-table th{color:var(--dim);font-weight:500}
 #secStd .s18-message{padding:10px 12px;margin-top:12px;border-left:3px solid var(--acc);background:var(--bg);white-space:pre-wrap;overflow-wrap:anywhere}
 #secStd .s18-history-item{padding:12px 0;border-bottom:1px solid var(--line)}
 #secStd .s18-history-item strong{font-size:13px;font-weight:500}
@@ -166,19 +166,97 @@
 .s18-dsh-actions{margin-top:12px;padding-top:10px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .s18-grid-search{width:220px;max-width:100%;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--txt);font:inherit;font-size:12px}
 .s18-grid-toggle{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--dim);cursor:pointer;user-select:none}
-.s18-sug-card{margin-bottom:10px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--acc) 55%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--acc) 7%,var(--bg))}
-.s18-sug-body{margin-top:8px;font-size:12px;line-height:1.55;max-height:420px;overflow:auto}
-.s18-sug-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
-.s18-sug-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;border:1px solid var(--line);background:var(--bg);font-size:11.5px;color:var(--txt);cursor:pointer;user-select:none;transition:border-color .12s,background .12s}
-.s18-sug-chip:hover{border-color:color-mix(in srgb,var(--acc) 60%,var(--line))}
-.s18-sug-chip.is-selected{border-color:var(--acc,#60a5fa);background:rgba(96,165,250,.18);color:#fff}
-.s18-sug-chip input{margin:0;cursor:pointer}
-.s18-attr-quickbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:rgba(255,255,255,.02);max-height:112px;overflow:auto}
-.s18-attr-quick-btn{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--txt);font:inherit;font-size:11.5px;cursor:pointer;white-space:nowrap}
-.s18-attr-quick-btn:hover{border-color:color-mix(in srgb,var(--acc) 55%,var(--line))}
-.s18-attr-quick-btn.is-active{border-color:var(--acc,#60a5fa);background:rgba(96,165,250,.2);color:#fff;font-weight:600}
-.s18-val-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:6px 0}
-.s18-val-filter{width:190px;max-width:100%;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--txt);font:inherit;font-size:12px}
+/* 原值和目标值始终对齐，左栏只滚动属性列表。 */
+#secStd #s18ExcelWorkspace{padding:0}
+#secStd>.card-head{align-items:center;padding:12px 18px}
+#secStd>.card-body{padding:0 16px 14px}
+#secStd .card-head .sub{color:var(--txt-2)}
+#s18ExcelWorkspace{--row-tint:color-mix(in srgb,var(--acc) 14%,transparent);font-variant-numeric:tabular-nums}
+#s18ExcelWorkspace :is(input,button,summary,textarea):focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+#s18ExcelWorkspace input[type="checkbox"]{width:15px;height:15px;margin:0;accent-color:var(--acc);cursor:pointer}
+#s18ExcelWorkspace input::placeholder,#s18ExcelWorkspace textarea::placeholder{color:var(--txt-2);opacity:.94}
+#s18ExcelWorkspace .s18-between{justify-content:space-between}
+#s18ExcelWorkspace .s18-dsh-topbar{padding:9px 14px;background:var(--glass)}
+#s18ExcelWorkspace .s18-dsh-stream{padding:0 14px 14px;height:clamp(420px,calc(94vh - 307px),720px);max-height:none;gap:16px}
+#s18ExcelWorkspace .s18-dsh-stream>*{flex:none;min-width:0}
+#s18ExcelWorkspace.s18-expanded .s18-dsh-stream{height:auto}
+#s18QuickDesk{display:grid;grid-template-columns:clamp(210px,22%,290px) minmax(0,1fr);border-bottom:1px solid var(--line-2);gap:18px}
+.s18-attr-list{border-right:1px solid var(--line-2);padding:14px 12px 10px 0;min-width:0}
+#s18AttrSearch{width:100%}
+.s18-attr-filters{display:flex;gap:12px;margin:7px 0 5px;border-bottom:1px solid var(--line)}
+.s18-attr-filters button,.s18-attr-quick-btn{background:transparent;border:0;box-shadow:none;color:var(--txt-2);font:inherit;font-size:13px;letter-spacing:0;cursor:pointer;transition:background-color .15s}
+.s18-attr-filters button{border-bottom:2px solid transparent;border-radius:0;padding:6px 4px}
+.s18-attr-filters button[aria-pressed=true]{border-bottom-color:var(--acc);color:var(--acc)}
+.s18-attr-quickbar{max-height:clamp(250px,calc(94vh - 430px),550px);overflow:auto;padding:2px}
+.s18-attr-quick-btn{display:flex;align-items:center;text-align:left;justify-content:space-between;gap:8px;width:100%;padding:8px 9px;border-radius:6px;white-space:normal;overflow-wrap:anywhere;color:var(--txt)}
+.s18-attr-quick-btn small{color:var(--txt-2);font-size:12px;white-space:nowrap}
+.s18-attr-quick-btn:hover,.s18-attr-filters button:hover,.s18-sug-chip:hover{background:var(--glass-2);transform:none}
+.s18-attr-quick-btn[aria-pressed=true],.s18-sug-chip.is-selected{background:var(--row-tint)}
+.s18-attr-quick-btn[aria-pressed=true]{color:var(--acc);font-weight:600}
+#s18ExcelWorkspace .s18-can-merge{font-weight:550;color:var(--acc-2)}
+#s18PickAttr{place-self:center}
+.s18-sug-card{padding:12px 0;min-width:0}
+#s18AttrSugTitle{font-size:16px;overflow-wrap:anywhere}
+#s18AttrSugTitle .s18-help{margin-left:8px;font-weight:400}
+.s18-sug-body{font-size:13px;overflow-wrap:anywhere}
+.s18-val-toolbar,.s18-merge-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.s18-val-filter,#s18ValTarget{flex:1 1 160px;min-width:0;width:100%;padding:7px 10px;border:1px solid var(--line-2);border-radius:7px;color:var(--txt);background:var(--bg);font:inherit}
+#s18ValTarget:disabled{opacity:.7}
+.s18-value-head,label.s18-sug-chip{display:grid;align-items:center;gap:10px;grid-template-columns:16px minmax(0,1fr) minmax(0,1fr);padding:6px 10px}
+.s18-value-head{background:var(--glass-2);color:var(--txt-2);font-size:12px}
+.s18-value-head span:first-child{grid-column:2}
+.s18-sug-chips{overflow:auto;max-height:clamp(128px,calc(94vh - 610px),410px);scrollbar-gutter:stable}
+.s18-expanded .s18-sug-chips{max-height:40vh}
+label.s18-sug-chip{cursor:pointer;line-height:1.55;border-bottom:1px solid var(--line);transition:background-color .15s}
+.s18-diff-attr .s18-sug-chip{display:inline-block;margin:3px 10px 3px 0;overflow-wrap:anywhere}
+.s18-review-proof{margin-top:4px;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.s18-review-proof summary{cursor:pointer;color:var(--acc)}
+.s18-review-proof[open]{width:min(310px,65vw)}
+.s18-excel-table td:has(.s18-review-proof[open]){max-width:none}
+.s18-sug-chip .s18-unique-count{font-size:12px;margin-left:5px}
+#s18AttrSugBody .s18-sug-chip .s18-help,#s18AttrSugBody .s18-row>.s18-help{margin:0}
+#s18MergePreview{min-width:150px;padding:8px 14px}
+#s18MergeHint{margin:0 0 8px;color:var(--txt-2)}
+#s18QuickDesk summary{cursor:pointer;color:var(--txt-2);font-size:12px}
+#s18QuickDesk summary:hover{color:var(--acc)}
+#s18QuickDesk details[open] summary{margin-bottom:6px}
+.s18-more-actions,.s18-guidance{margin-top:6px}
+#s18QuickDesk .s18-asin-panel{margin:0;border:none;padding:0;background:none;min-width:0}
+#s18QuickDesk .s18-asin-panel[open]{width:100%}
+#s18ExcelWorkspace.is-merging :is(.s18-dsh-topbar,.s18-dsh-composer-wrap,#s18QuickDesk,#s18Sheet,#s18ChatLog,[data-delete-row]){display:none}
+#s18ExcelWorkspace.is-merging .s18-dsh-stream{height:clamp(430px,calc(94vh - 190px),800px)}
+#s18ExcelWorkspace #s18Preview{margin:0;padding:10px 0;border:none;overflow-wrap:anywhere}
+#s18ExcelWorkspace #s18Preview>.s18-row{position:sticky;bottom:0;justify-content:flex-end;padding:10px 8px;background:var(--bg2);border-top:1px solid var(--line-2)}
+#s18ExcelWorkspace #s18Preview .s18-table-wrap{max-height:32vh;overflow:auto}
+#s18ExcelWorkspace #s18Preview th{position:sticky;top:0;background:var(--bg2)}
+#s18ExcelWorkspace #s18Preview .s18-help{margin:6px 0}
+#s18ExcelWorkspace #s18Preview input[type="search"]{padding:6px 10px;color:var(--txt);background:var(--bg);border:1px solid var(--line-2);border-radius:6px}
+#s18ExcelWorkspace #s18Preview td{vertical-align:middle}
+#s18ExcelWorkspace #s18Preview .s18-table{font-size:13px}
+#s18ExcelWorkspace #s18Preview .s18-table thead{z-index:1}
+#s18ExcelWorkspace #s18Preview .s18-table tbody tr:hover{background:var(--glass-2)}
+#s18ExcelWorkspace .s18-dsh-composer-wrap{padding:8px 14px}
+#s18ExcelWorkspace .s18-dsh-composer{padding:8px 12px}
+#s18ExcelWorkspace .s18-dsh-composer textarea{display:block;min-height:34px;height:36px}
+#s18ExcelWorkspace .s18-dsh-composer textarea:focus{min-height:68px}
+#s18ExcelWorkspace .s18-dsh-composer-bar{margin-top:5px;padding-top:6px}
+#s18ExcelWorkspace .s18-dsh-composer-bar .s18-row{min-width:0}
+#s18ExcelWorkspace .s18-dsh-composer-bar>.s18-row:first-child{flex:1 1 180px}
+@media(max-width:850px){
+  #s18QuickDesk{grid-template-columns:1fr;gap:0}
+  .s18-attr-list{padding:10px 0 0;border-right:0}
+  .s18-attr-quickbar{display:flex;gap:6px;max-height:none;overflow:auto}
+  .s18-attr-quick-btn{width:auto;flex:none;white-space:nowrap;background:var(--glass)}
+  #s18ExcelWorkspace .s18-dsh-stream{min-height:500px;max-height:none}
+  #secStd>.card-body{padding:0 6px 12px}
+}
+@media(max-width:540px){
+  #s18ExcelWorkspace .s18-dsh-topbar,#s18ExcelWorkspace .s18-dsh-stream{padding-inline:8px}
+  #s18ExcelWorkspace .s18-row{gap:6px}
+  #s18AttrSugTitle .s18-help{display:block;margin:0}
+  #s18MergePreview{width:100%}
+  #s18ExcelWorkspace .s18-excel-table .s18-col-parent,#s18ExcelWorkspace .s18-excel-table .s18-col-link{position:static}
+}
 .s18-btn-danger{color:#fca5a5 !important;border-color:rgba(248,113,113,.45) !important}
 .s18-btn-danger:hover:not(:disabled){background:rgba(239,68,68,.16) !important;border-color:#f87171 !important}
 .s18-asin-panel{margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:rgba(2,6,23,.35)}
@@ -199,7 +277,6 @@
 .s18-excel-table a.s18-asin-link:hover{text-decoration:underline}
 .s18-attr-th-btn{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:inherit;font:inherit;font-weight:600;cursor:pointer;padding:0;text-align:left}
 .s18-unique-count{color:var(--txt-2);font-weight:400;white-space:nowrap}
-#s18AttrSugBody .s18-sug-chips{max-height:9rem;overflow:auto;margin-bottom:8px}
 .s18-attr-th-btn:hover{color:var(--acc,#60a5fa)}
 .s18-attr-th-btn.is-active{color:var(--acc,#60a5fa);text-decoration:underline}
 .s18-attr-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#fbbf24;flex:none}

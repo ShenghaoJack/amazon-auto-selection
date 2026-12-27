@@ -1130,6 +1130,7 @@ class Workspace:
         after = self._scoped_copy(base, (r["id"] for r in targets), attrs)
         by_id = {r["id"]: r for r in after["rows"]}
         selected_values = {name: set(vals) for name, vals in (selection.get("values") or {}).items() if vals}
+        review_state = None
         def eligible(row, name):
             return name not in selected_values or row["attributes"][name]["value"] in selected_values[name]
         scope_counts = {name: sum(eligible(row, name) for row in targets) for name in attrs}
@@ -1400,7 +1401,11 @@ class Workspace:
                         judge_requirement += ("\n只接受商品资料明确标有mL（毫升）的容量数值，输出数字+mL；"
                             "不从升、重量、件数或其他单位推算；未能确定时保留当前值。")
                     extra = {"checkpoint": checkpoint} if checkpoint is not None else {}
-                    updates, rejected = reannotate(llm, judge_requirement, mode, judge_names, judge_rows, base, progress, scope=scope, **extra)
+                    if review_state is None:
+                        from .step18_evidence import load_step17_rounds
+                        # Prompt-only context. Never copy votes into cells, versions or exports.
+                        review_state = {**base, "_step17_rounds": load_step17_rounds(self, base)}
+                    updates, rejected = reannotate(llm, judge_requirement, mode, judge_names, judge_rows, review_state, progress, scope=scope, **extra)
                     warnings.extend(rejected)
                     for (rid, name), cell in updates.items():
                         if (rid, name) not in eligible_pairs:

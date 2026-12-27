@@ -5,6 +5,7 @@ window.Step18Panel = (() => {
   let selectedChanges = null, pagedPreview = null;
   let gridData = null, gridPage = 0, gridSearch = "", gridOnlyChanged = false, activeSugAttr = "";
   let selectedSugVals = new Set(), sugValFilter = "", sugAsinExpanded = false;
+  let attrList = [], quickOnly = false, mergeTarget = "", gridRequest = 0;
 let chatPending = null, activeChatJobId = "", chatSending = false, chatPollTimer = null;
 const __s18SugAdopted = new Set();
 const __s18SugEdits = new Map();
@@ -108,7 +109,20 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     q("#s18Message").classList.toggle("s18-error", error);
     q("#s18Message").textContent = text;
   }
-  function invalidate() { proposal = null; selectedChanges = null; pagedPreview = null; q("#s18Preview").hidden = true; }
+  function invalidate() {
+    const preview = q("#s18Preview");
+    preview.hidden = true;
+    if (pagedPreview?.quick) {
+      q("#s18Message").before(preview);
+      q("#s18ExcelWorkspace").classList.remove("is-merging");
+      q("#s18Cancel").textContent = "取消";
+      q("#s18Apply").textContent = "确认应用";
+      jumpToArea("s18QuickDesk");
+    }
+    proposal = null;
+    selectedChanges = null;
+    pagedPreview = null;
+  }
   function body(extra = {}) { return {config_file:file, expected_version:data?.version, ...extra}; }
   async function post(action, extra = {}) {
     const selectedFile = file;
@@ -121,7 +135,8 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     qa("button,input,textarea,select").forEach(el => { el.disabled = active || exporting || el.dataset.unavailable === "true"; });
     // 已持久化采纳的建议是锁定只读的；controls() 的全局禁用/启用不能把它们的 locked 状态重新打开。
     qa("#s18ChatLog .is-locked input, #s18ChatLog .is-locked textarea, #s18ChatLog .is-locked button").forEach(el => { el.disabled = true; });
-    q("#s18Reload").disabled = false;
+    q("#s18Reload").disabled = chatSending;
+    q("#s18GridRefresh").disabled = active || exporting || chatSending;
     if (!active && !exporting) {
       if (q("#s18Export")) q("#s18Export").disabled = !data?.ready || data.stale || !!(data.export?.filename && !data.export.stale);
       const redefineBtn = q("#s18RedefineProductType");
@@ -136,6 +151,12 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       const copyAllBtn = q("#s18CopyAllSuggestions");
       if (copyAllBtn) copyAllBtn.disabled = !gridData?.columns?.length;
       if(pagedPreview && (!pagedPreview.valid || (pagedPreview.total>0 && !pagedPreview.selectedCount)) && q("#s18Apply"))q("#s18Apply").disabled=true;
+    }
+    updateMergeControls();
+    if (pagedPreview?.quick) {
+      q("#s18Export").disabled = true;
+      q("#s18RedefineProductType").disabled = true;
+      q("#s18ResumeClassification").disabled = true;
     }
     updateExportButton();
   }
@@ -235,7 +256,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       draw();
     }
   }
-  async function showPagedJob(jobId) {
+  async function showPagedJob(jobId, quick = false) {
     const epoch=generation;
     const first=await post("preview-page",{job_id:jobId,page:0,term:"",selection_rules:[]});
     if(epoch!==generation)return;
@@ -247,29 +268,54 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       if(job.status!=="done")throw new Error("任务状态已变化，请重新加载");
       showProposal(job.result);return;
     }
-    const state={jobId, rules:[], page:0, term:"", seq:0, valid:true, total:first.total, selectedCount:first.selected_count, timer:null};
+    if (quick && (!first.total || result.base_version !== data.version)) {
+      throw Error("没有可应用的修改或版本已变化，请刷新后重试。");
+    }
+    const state={jobId, quick, rules:[], page:0, term:"", seq:0, valid:true, total:first.total, selectedCount:first.selected_count, timer:null};
     pagedPreview=state;proposal=result;selectedChanges=null;
+    if (quick) {
+      q("#s18ChatStream").prepend(q("#s18Preview"));
+      q("#s18ExcelWorkspace").classList.add("is-merging");
+      q("#s18Cancel").textContent = "返回调整";
+    }
     q("#s18Preview").hidden=false;
     const plan=(result.plan||[]).map(op=>`<li>${esc(op.type)}${op.method?` · ${esc(op.method)}`:""}${op.unit?` · 目标单位 ${esc(op.unit)}`:""}：${Object.entries(op.counts||{}).map(([name,c])=>`${esc(name)} ${c.matched}格命中，${c.changed}格修改，${c.unchanged}格未改`).join("；")}${op.requirement?`<br><span class="s18-help">要求：${esc(op.requirement)}</span>`:""}${op.mappings?`<br><span class="s18-help">${esc(Object.entries(op.mappings).flatMap(([name,items])=>Object.entries(items).map(([from,to])=>`${name}：${from||"空值"} → ${to}`)).join("；"))}</span>`:""}</li>`).join("");
     const scope=Object.entries(result.scope_counts||{}).map(([name,count])=>`${esc(name)} ${count}格`).join(" · ");
     const defs=noncells.filter(p=>p.type==="definition");
     const warnings=(result.warnings||[]).map(w=>{const detail=[w.proposed_value?`模型给出的值：${esc(w.proposed_value)}`:"",w.basis?`模型写的依据：${esc(w.basis)}`:"",w.claimed_source?`它自称的来源：${esc(w.claimed_source)}`:"",w.source_text?`该字段原文：${esc(w.source_text)}`:""].filter(Boolean).join("<br>");return `<details class="s18-warn"><summary class="s18-help">${esc(w.row_id)} · ${esc(w.attribute)}：${esc(w.reason)}</summary><div class="s18-help">${detail||"没有更多细节"}</div></details>`;}).join("");
-    q("#s18PreviewContent").innerHTML=`<p>${esc(result.requirement)}</p><p class="s18-help">${first.total}格实际修改 · ${defs.length}项词表/映射调整${result.reviewed_rows!==undefined?` · 已选择${result.reviewed_rows}行`:""}</p>`
+    const overview = quick
+      ? `<p><strong>${esc(result.requirement)}</strong></p><p class="s18-help">无需 AI 重判。确认后，修改的单元格将清空来源，依据改为统一记录。原标注保留在历史版本中。</p>`
+      : `<p>${esc(result.requirement)}</p><p class="s18-help">${first.total}格实际修改 · ${defs.length}项词表/映射调整${result.reviewed_rows!==undefined?` · 已选择${result.reviewed_rows}行`:""}</p>`
       +(scope?`<p class="s18-help">选中范围：${scope}</p>`:"")
       +taxonomyHtml(result.taxonomy)
-      +(plan?`<details open><summary>识别的处理计划（${(result.plan||[]).length}项）</summary><ol>${plan}</ol></details>`:"")
+      +(plan?`<details open><summary>识别的处理计划（${(result.plan||[]).length}项）</summary><ol>${plan}</ol></details>`:"");
+    q("#s18PreviewContent").innerHTML = overview
       +`<p id="s18Unavailable" class="s18-help"></p>`
-      +(first.total?`<p id="s18SelectedCount" class="s18-help" aria-live="polite"></p><div class="s18-row"><label>查找行号、属性或取值 <input id="s18ChangeSearch" type="search" placeholder="例如 593"></label><button type="button" class="btn-sm btn-ghost" id="s18SelectAll">全选筛选结果</button><button type="button" class="btn-sm btn-ghost" id="s18SelectNone">取消筛选结果</button></div><div class="s18-table-wrap"><table class="s18-table"><thead><tr><th>应用</th><th>商品行 / 属性</th><th>修改前 → 后</th><th>来源与依据</th></tr></thead><tbody id="s18ChangeRows"></tbody></table></div><div class="s18-row"><button type="button" class="btn-sm btn-ghost" id="s18ChangePrev">上一页</button><span id="s18ChangePage" class="s18-help"></span><button type="button" class="btn-sm btn-ghost" id="s18ChangeNext">下一页</button></div>`:'<p class="s18-help">本次未发现需要改写的值；确认后仍会记录复核过程。</p>')
+      +(first.total?`<p id="s18SelectedCount" class="s18-help" aria-live="polite"></p><div class="s18-row"><label>查找行号、属性或取值 <input id="s18ChangeSearch" type="search" placeholder="例如 593"></label><button type="button" class="btn-sm btn-ghost" id="s18SelectAll">全选筛选结果</button><button type="button" class="btn-sm btn-ghost" id="s18SelectNone">取消筛选结果</button></div><div class="s18-table-wrap"><table class="s18-table"><thead><tr><th>应用</th><th>${quick ? "商品行 / ASIN" : "商品行 / 属性"}</th><th>修改前 → 后</th><th>${quick ? "原来源与依据" : "来源与依据"}</th></tr></thead><tbody id="s18ChangeRows"></tbody></table></div><div class="s18-row"><button type="button" class="btn-sm btn-ghost" id="s18ChangePrev">上一页</button><span id="s18ChangePage" class="s18-help"></span><button type="button" class="btn-sm btn-ghost" id="s18ChangeNext">下一页</button></div>`:'<p class="s18-help">本次未发现需要改写的值；确认后仍会记录复核过程。</p>')
       +(defs.length?`<details><summary>词表 / 同义映射调整（${defs.length}项）</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(defs,null,2))}</pre></details>`:"")
       +(result.warning_count?`<details><summary>待复核说明（${result.warning_count}项，显示前40项）</summary>${warnings}</details>`:"");
+    const asins = quick ? new Map(gridData.rows.map(r => [String(r.row_id), r.asin])) : null;
+    function changeRow({index, patch:p, selected, available}) {
+      const start = `<tr><td><input type="checkbox" data-page-index="${index}" data-unavailable="${!available}" aria-label="应用第 ${esc(p.row_id)} 行 ${esc(p.attribute)}" ${selected?"checked":""} ${available?"":"disabled"}></td>`;
+      if (quick) {
+        const evidence = [p.before.source, p.before.basis].filter(Boolean).join(" · ");
+        return start + `<td>${esc(p.row_id)} · ${esc(asins.get(String(p.row_id)) || "—")}</td>
+          <td>${esc(p.before.value || "(空)")} → <strong class="s18-can-merge">${esc(p.after.value)}</strong></td>
+          <td>${esc(evidence || "—")}</td></tr>`;
+      }
+      return start + `<td>${esc(p.row_id)} · ${esc(p.attribute)}${available?`<br><button type="button" class="btn-sm btn-ghost" data-delete-row="${esc(p.row_id)}">删除整行</button>`:'<br><span class="s18-help">商品行或属性已删除，不应用</span>'}</td><td>${esc(p.before.value)} → ${esc(p.after.value)}${p.before.value===p.after.value?"（来源或依据更新）":""}</td><td>${esc(p.after.source)}<br>${esc(p.after.basis)}</td></tr>`;
+    }
     function draw(response) {
       if(pagedPreview!==state)return;
       state.page=response.page;state.total=response.total;state.selectedCount=response.selected_count;state.valid=true;
       const unavailable=response.result.unavailable_rows||[], missing=response.result.unavailable_attributes||[];
       q("#s18Unavailable").textContent=[unavailable.length?`${unavailable.length}个商品行已删除，相关修改不应用。`:"",missing.length?`属性已删除：${missing.join("、")}。`:""].filter(Boolean).join(" ");
       if(response.total){
-        q("#s18SelectedCount").textContent=`已选择 ${response.selected_count} / ${response.total} 格；未显示的已选项也会应用。部分应用时词表按实际结果更新。`;
-        q("#s18ChangeRows").innerHTML=response.items.map(({index,patch:p,selected,available})=>`<tr><td><input type="checkbox" data-page-index="${index}" data-unavailable="${!available}" aria-label="应用第 ${esc(p.row_id)} 行 ${esc(p.attribute)}" ${selected?"checked":""} ${available?"":"disabled"}></td><td>${esc(p.row_id)} · ${esc(p.attribute)}${available?`<br><button type="button" class="btn-sm btn-ghost" data-delete-row="${esc(p.row_id)}">删除整行</button>`:'<br><span class="s18-help">商品行或属性已删除，不应用</span>'}</td><td>${esc(p.before.value)} → ${esc(p.after.value)}${p.before.value===p.after.value?"（来源或依据更新）":""}</td><td>${esc(p.after.source)}<br>${esc(p.after.basis)}</td></tr>`).join("")||'<tr><td colspan="4">没有匹配的修改</td></tr>';
+        if (quick) q("#s18Apply").textContent = `确认统一 ${response.selected_count} 行`;
+        q("#s18SelectedCount").textContent = quick
+          ? `已选 ${response.selected_count} / ${response.total} 行（含其他页）。取消勾选可保留原值。`
+          : `已选择 ${response.selected_count} / ${response.total} 格；未显示的已选项也会应用。部分应用时词表按实际结果更新。`;
+        q("#s18ChangeRows").innerHTML = response.items.map(changeRow).join("") || '<tr><td colspan="4">没有匹配的修改</td></tr>';
         q("#s18ChangePage").textContent=`第 ${response.page+1} / ${response.pages} 页 · 筛选出 ${response.matched} 格`;
         q("#s18ChangePrev").dataset.unavailable=String(response.page===0);q("#s18ChangeNext").dataset.unavailable=String(response.page>=response.pages-1);
         qa("[data-page-index]").forEach(el=>el.onchange=()=>{state.rules.push({kind:"cell",index:Number(el.dataset.pageIndex),selected:el.checked});refresh();});
@@ -372,13 +418,16 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       if (!current()) return;
       if (!classificationMatches(job, version)) throw Error(job.message || "分类任务状态或工作区版本已变化，请重新加载。");
       if (job.status === "done") {
-        await showPagedJob(id);
+        const unchanged = job.result?.patches?.length === 0 && !job.result?.warnings?.length;
+        if (unchanged) invalidate();
+        else await showPagedJob(id);
         if (!current()) return;
         // 后端同时把分类表作为一条对话消息写入 dsh_chat；重新取 grid 让
         // 对话流立即出现产品类型/细分类型表，而不是只留在预览框里。
         await loadGrid(file, epoch);
         if (!current()) return;
-        notice("分类预览已生成并显示在对话中；确认应用后才会写入表格。");
+        const reuse = job.result?.classification_reused ? "分类依据未变，已沿用上次结果。" : "";
+        notice(reuse + (unchanged ? "分类和词表均无变化，无需重复应用。" : "请核对分类预览，确认后才会写入表格。"));
         const lastBubble = [...(q("#s18ChatLog")?.querySelectorAll(".s18-dsh-turn.assistant") || [])].pop();
         lastBubble?.scrollIntoView({block:"start", behavior:"smooth"});
         return;
@@ -398,10 +447,26 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     return pending;
   }
   async function loadImpl() {
+    // A same-category refresh would orphan the in-flight chat poll and block merging.
+    if (chatSending && options.getFile() === file) return;
     const epoch=++generation, selectedFile=options.getFile(), switching=file!==selectedFile;
     q("#s18ResumeClassification").hidden=true;active=true;file=selectedFile;invalidate();
     clearTimeout(exportTimer);
-    if(switching){data=null;gridData=null;gridPage=0;gridSearch="";gridOnlyChanged=false;activeSugAttr="";chatPending=null;activeChatJobId="";clearTimeout(chatPollTimer);resetS18SugState();const gs=q("#s18GridSearch");if(gs)gs.value="";const go=q("#s18GridOnlyChanged");if(go)go.checked=false;}
+    if (switching) {
+      data = gridData = chatPending = null;
+      gridPage = 0;
+      gridSearch = activeSugAttr = activeChatJobId = "";
+      gridOnlyChanged = chatSending = quickOnly = false;
+      attrList = [];
+      q("#s18AttrSearch").value = q("#s18GridSearch").value = "";
+      q("#s18ChatLog").replaceChildren();
+      q("#s18ChatInput").value = q("#s18ChatStatus").textContent = "";
+      q("#s18GridOnlyChanged").checked = false;
+      clearTimeout(chatPollTimer);
+      resetS18SugState();
+      renderAttrSuggestion("");
+      renderExcelGrid();
+    }
     controls();
     try {
       const exporting=await pollExport(selectedFile);
@@ -425,24 +490,36 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
   function mount(opts) {
     options=opts;host=document.getElementById("secStd");
     if(q("#s18Reload"))q("#s18Reload").onclick=load;
-    if(q("#s18Cancel"))q("#s18Cancel").onclick=invalidate;
+    if(q("#s18Cancel"))q("#s18Cancel").onclick=()=>{invalidate();controls();};
     if(q("#s18Apply"))q("#s18Apply").onclick=async()=>{
-      if(!proposal)return;
+      if(!proposal || active)return;
+      const quick = pagedPreview?.quick, epoch = generation;
       const cells=(proposal.patches||[]).filter(p=>p.type==="cell");
       const chosen=pagedPreview ? null : selectedChanges===null || selectedChanges.size===cells.length ? null : cells.filter((_,i)=>selectedChanges.has(i)).map(p=>({row_id:p.row_id,attribute:p.attribute}));
       if(chosen && !chosen.length){notice("请至少勾选一个要应用的修改。",true);return;}
       active=true;controls();notice("正在确认应用并更新列表，请稍候…");const pid=proposal.id, count=pagedPreview?pagedPreview.selectedCount:chosen?chosen.length:proposal.changed_cells;
       try{
         const result=await post("apply",{proposal_id:pid,partial:true,...(pagedPreview && pagedPreview.total?{selection_rules:pagedPreview.rules}:chosen?{selected_cells:chosen}:{})});
+        if (epoch !== generation) return;
         invalidate();
         if(result.refresh_required){data.stale=true;notice("修改已保存，但局部刷新失败；请点击重新加载查看最新数据。",true);return;}
         if(result.rows_changed){await load();notice("商品行变更已应用，相关数据已刷新；交付文件需重新导出。");return;}
         if(!result.partial){data.stale=true;notice("修改已保存。服务版本较旧，请重启后重新加载查看最新数据。",true);return;}
         mergePartialResult(result);
-        loadGrid(file, generation);
+        await loadGrid(file, generation);
+        if (epoch !== generation) return;
+        if (quick) {
+          jumpToArea("s18QuickDesk");
+          options.toast?.(`已统一 ${count} 行，可在操作记录中撤销`, "ok");
+        }
         notice(`已应用：${count}格更新，相关属性已刷新；交付文件需重新导出。${timingText(result.timings_ms)?` ${timingText(result.timings_ms)}。`:""}`);
         findClassificationJob(generation, file);
-      }catch(e){notice(e.message,true);}finally{active=false;controls();}
+      }catch(e){
+        if (epoch === generation) {
+          notice(e.message,true);
+          if (quick) options.toast?.(e.message, "err");
+        }
+      }finally{if(epoch === generation){active=false;controls();}}
     };
     if(q("#s18Export"))q("#s18Export").onclick=async()=>{
       if(options.isRunning()){notice("流水线运行期间请勿导出。",true);return;}
@@ -458,7 +535,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     const redefineBtn=q("#s18RedefineProductType");
     if(redefineBtn)redefineBtn.onclick=async()=>{
       if(options.isRunning()){notice("当前有流水线运行，请结束后再操作步骤18。",true);return;}
-      if(!confirm(`将基于全表已标准化的属性，一键归纳互斥的二级产品类型（产品大类 + 产品细分类型）并生成纠偏对比预览（共 ${data?.row_count||0} 个商品）。\n（只生成预览，确认应用后才改数据）`))return;
+      if(!confirm(`将为 ${data?.row_count||0} 件商品生成「产品类型」和「产品细分类型」。\n先按商品主体和核心用途分大类，再按工作原理、结构或使用方式细分。\n分类依据未变时沿用上次完整结果，确认后才写入表格。`))return;
       const epoch=generation;
       invalidate();active=true;controls();
       try {
@@ -508,30 +585,161 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     return { cellMap, deletedSet };
   }
 
+  function jumpToArea(id) {
+    const stream = q("#s18ChatStream");
+    const area = q("#" + id);
+    if (!stream || !area || area.hidden) return;
+    stream.scrollTop += area.getBoundingClientRect().top - stream.getBoundingClientRect().top - 10;
+  }
+
+  function quickRows(sug) {
+    return (sug.unique_values || []).filter(item => Object.hasOwn(sug.quick_map || {}, item.value));
+  }
+
+  function prepareAttrList() {
+    const suggestions = gridData?.suggestions || {};
+    attrList = (gridData?.columns || []).map(name => {
+      const sug = suggestions[name] || {};
+      const count = quickRows(sug).reduce((sum, item) => sum + item.count, 0);
+      return {name, count, needsFix: !!sug.needs_fix, unique: sug.unique_count || 0};
+    }).sort((a,b) => b.count - a.count || Number(b.needsFix) - Number(a.needsFix));
+    if (!attrList.some(item => item.count)) quickOnly = false;
+  }
+
   function renderAttrQuickBar() {
-    const bar = q("#s18AttrQuickBar");
-    if (!bar) return;
-    const cols = gridData?.columns || [];
-    if (!cols.length) {
-      bar.hidden = true;
-      bar.innerHTML = "";
-      return;
-    }
-    const sugs = gridData?.suggestions || {};
-    bar.hidden = false;
-    bar.innerHTML = `<span class="s18-help" style="margin:0 4px 0 0;white-space:nowrap">属性与唯一值（${cols.length}）：</span>` + cols.map(name => {
-      const sug = sugs[name] || {};
-      const activeCls = activeSugAttr === name ? " is-active" : "";
-      const changedTag = sug.changed_from_baseline ? ` title="已变更：初始 ${sug.baseline_unique_count} 种 → 当前 ${sug.unique_count} 种"` : ` title="点击查看「${esc(name)}」的全部唯一值、ASIN链接、删列/删行与复核"`;
-      return `<button type="button" class="s18-attr-quick-btn${activeCls}" data-quick-attr="${esc(name)}"${changedTag}><span class="s18-attr-dot ${sug.needs_fix ? "" : "is-clean"}"></span>${esc(name)} <span class="s18-unique-count">${esc(sug.unique_count ?? 0)}</span></button>`;
-    }).join("");
-    bar.querySelectorAll("[data-quick-attr]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const name = btn.getAttribute("data-quick-attr") || "";
-        renderAttrSuggestion(activeSugAttr === name ? "" : name);
-        renderExcelGrid();
-      });
+    const desk = q("#s18QuickDesk"), bar = q("#s18AttrQuickBar");
+    if (!desk || !bar) return;
+    desk.hidden = !attrList.length;
+    if (desk.hidden) return;
+    const term = q("#s18AttrSearch").value.trim().toLocaleLowerCase();
+    const n = attrList.filter(item => item.count).length;
+    q("#s18AttrFilters").innerHTML = `<button type="button" data-quick-filter="all" aria-pressed="${!quickOnly}">全部 ${attrList.length}</button>
+      <button type="button" data-quick-filter="ready" aria-pressed="${quickOnly}">可统一 ${n}</button>`;
+    const visible = attrList.filter(item => (!quickOnly || item.count) && item.name.toLocaleLowerCase().includes(term));
+    const oldScroll = bar.scrollTop;
+    bar.innerHTML = visible.map(({name, count, needsFix, unique}) => {
+      const label = count ? `可统一 ${count} 行` : needsFix ? "查看建议" : `${unique} 种值`;
+      return `<button type="button" class="s18-attr-quick-btn" data-quick-attr="${esc(name)}" aria-pressed="${activeSugAttr === name}">
+        <span>${esc(name)}</span><small class="${count ? "s18-can-merge" : ""}">${esc(label)}</small></button>`;
+    }).join("") || '<p class="s18-help">没有匹配的属性</p>';
+    bar.scrollTop = oldScroll;
+  }
+
+  function selectAttribute(name) {
+    renderAttrSuggestion(name);
+    qa("[data-grid-attr]").forEach(button => {
+      const selected = button.dataset.gridAttr === activeSugAttr;
+      button.classList.toggle("is-active", selected);
+      button.setAttribute("aria-expanded", String(selected));
     });
+    jumpToArea("s18QuickDesk");
+  }
+
+  function mergePlan() {
+    const sug = gridData?.suggestions?.[activeSugAttr];
+    const target = q("#s18ValTarget")?.value.trim() || "";
+    const manual = selectedSugVals.size > 0;
+    // A search narrows the visible values. Never silently apply the entire column.
+    if (!manual && sugValFilter.trim()) return {count: 0, filtered: true};
+    const pairs = [];
+    let count = 0, missing = false, needsEvidence = false;
+    for (const item of sug?.unique_values || []) {
+      const raw = item.value;
+      if (manual && !selectedSugVals.has(raw)) continue;
+      const suggested = Object.hasOwn(sug.quick_map || {}, raw) ? sug.quick_map[raw] : "";
+      const next = manual && target ? target : suggested;
+      if (manual && !next) missing = true;
+      if (manual && item.requires_evidence && next !== raw) needsEvidence = true;
+      if (!next || next === raw) continue;
+      pairs.push([raw, next]);
+      count += item.count;
+    }
+    return {mapping: Object.fromEntries(pairs), count, missing, needsEvidence};
+  }
+
+  function mergeBlocked() {
+    return !data?.ready || data.stale || !gridData?.version || gridData.version !== data.version ||
+      active || exportingFiles.has(file) || chatSending || !!proposal || !!chatPending?.id;
+  }
+
+  function updateMergeControls() {
+    const btn = q("#s18MergePreview");
+    if (!btn || !activeSugAttr) return;
+    const {count, missing, needsEvidence, filtered} = mergePlan();
+    const selected = selectedSugVals.size;
+    const target = q("#s18ValTarget");
+    const blocked = mergeBlocked();
+    const targetText = target.value.trim();
+    const visible = qa(".s18-sug-chip.is-selected");
+    for (const row of visible) {
+      const raw = row.querySelector("input").dataset.sugValCb;
+      const cell = row.querySelector("[data-merge-result]");
+      const change = targetText ? targetText !== raw : cell.dataset.suggested === "true";
+      const label = targetText ? (change ? targetText : "保留原值") : cell.dataset.mergeResult;
+      if (cell.textContent !== label) cell.textContent = label;
+      cell.classList.toggle("s18-can-merge", change);
+      cell.classList.toggle("s18-help", !change);
+    }
+    let help = "";
+    if (data?.stale || gridData.version !== data?.version) help = "数据版本已变化，请重新加载后再统一。";
+    else if (chatPending?.id || proposal) help = "请先确认或取消现有预览。";
+    else if (filtered) help = "勾选要统一的原值，或清空筛选查看本列全部建议。";
+    else if (needsEvidence) help = "勾选了缺失值，只能归为缺失标记（如未明确）。要补充事实，请单独勾选后复核。";
+    else if (missing) help = "在上方填写统一值，或只勾选有建议的原值。";
+    else if (selected && !count) help = "勾选的值已一致。";
+    else if (selected) help = `已选 ${selected} 种值 · 全表将修改 ${count} 行${targetText ? "，统一为「" + targetText + "」" : ""}`;
+    else if (count) help = "可直接预览本列全部建议，也可勾选部分原值。";
+    else help = "勾选同义写法，填入统一值后预览。";
+    if (selected > visible.length) help += `（另有 ${selected - visible.length} 种勾选值已被筛选隐藏）`;
+    q("#s18MergeHint").textContent = help;
+    target.disabled = blocked || !selected;
+    btn.disabled = blocked || missing || !count;
+    btn.textContent = `${selected || !count ? "预览统一" : "预览本列建议"}${!missing && count ? " · " + count + " 行" : ""}`;
+    q("#s18ValRejudge").disabled = blocked || !selected;
+    q("#s18ValDeleteRows").disabled = blocked || !selected;
+    q("#s18AttrDeleteCol").disabled = blocked;
+    q("#s18ValClearSel").disabled = !selected || active;
+  }
+
+  async function previewMerge() {
+    if (mergeBlocked() || file !== options.getFile()) return;
+    const {mapping, count, missing} = mergePlan();
+    if (missing || !count) return;
+    const name = activeSugAttr, epoch = generation, version = data.version, selectedFile = file;
+    const current = () => epoch === generation && version === data?.version && selectedFile === options.getFile();
+    const report = text => { q("#s18MergeHint").textContent = text; };
+    if (options.isRunning()) { report("流水线正在运行，结束后可预览统一。"); return; }
+    active = true;
+    controls();
+    report("正在核对所选原值和影响行数…");
+    let error = "";
+    try {
+      const {job_id: id} = await post("preview", {
+        selection: {attributes: [name], values: {[name]: Object.keys(mapping)}},
+        mapping: {[name]: mapping}, requirement: `统一「${name}」的 ${Object.keys(mapping).length} 种写法`,
+      });
+      if (!id) throw Error("未取得预览任务，请重新加载。");
+      while (current()) {
+        const job = await options.api(`/api/std-workspace/job?file=${encodeURIComponent(selectedFile)}&id=${encodeURIComponent(id)}`);
+        if (!current()) return;
+        if (job.base_version !== version) throw Error("预览版本已变化，请重新加载。");
+        if (job.status === "done") {
+          await showPagedJob(id, true);
+          if (current()) jumpToArea("s18Preview");
+          return;
+        }
+        if (!["pending", "running"].includes(job.status)) throw Error(job.message || "预览失败，请重试。");
+        await new Promise(resolve => setTimeout(resolve, 350));
+      }
+    } catch (e) {
+      error = e.message;
+    } finally {
+      if (current()) {
+        active = false;
+        controls();
+        if (error) report(error);
+      }
+    }
   }
 
   function matchingRowsForSelectedValues(attrName, valSet) {
@@ -545,38 +753,35 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
   function renderAttrSuggestion(attrName) {
     const card = q("#s18AttrSugCard");
     if (!card) return;
-    const sug = attrName && gridData?.suggestions ? gridData.suggestions[attrName] : null;
-    if (!sug) {
-      activeSugAttr = "";
+    const sug = attrName && gridData?.suggestions?.[attrName];
+    const switchingAttr = activeSugAttr !== attrName;
+    if (!sug || switchingAttr) {
       selectedSugVals.clear();
       sugValFilter = "";
       sugAsinExpanded = false;
-      card.hidden = true;
-      renderAttrQuickBar();
-      return;
+      mergeTarget = "";
+      card.querySelector(".s18-more-actions").open = false;
     }
-    if (activeSugAttr !== attrName) {
-      selectedSugVals.clear();
-      sugValFilter = "";
-      sugAsinExpanded = false;
-    }
-    activeSugAttr = attrName;
-    card.hidden = false;
+    activeSugAttr = sug ? attrName : "";
+    card.hidden = !sug;
+    q("#s18PickAttr").hidden = !!sug;
     renderAttrQuickBar();
+    if (!sug) return;
 
     const uvals = sug.unique_values || [];
-    const validVals = new Set(uvals.map(u => String(u.value ?? "").trim()));
-    for (const v of [...selectedSugVals]) {
-      if (!validVals.has(v)) selectedSugVals.delete(v);
+    const validVals = new Set(uvals.map(item => item.value));
+    for (const raw of selectedSugVals) {
+      if (!validVals.has(raw)) selectedSugVals.delete(raw);
     }
-
-    const baseDiffBadge = sug.changed_from_baseline
-      ? ` <span class="s18-plan-badge edited">初始 ${esc(sug.baseline_unique_count)} 种 → 当前 ${esc(sug.unique_count)} 种</span>`
-      : "";
-    q("#s18AttrSugTitle").innerHTML = `${esc(attrName)} <span class="s18-plan-badge ${sug.needs_fix ? "fix" : "clean"}">${sug.needs_fix ? "建议标准化" : "较规范"}</span>${baseDiffBadge} <span class="s18-help" style="margin:0">（${sug.unique_count || 0} 种唯一值${sug.unit ? ` · 目标单位 ${esc(sug.unit)}` : ""}${sug.deterministic_map_count ? ` · 可确定性格式化 ${sug.deterministic_map_count} 项` : ""}）</span>`;
+    if (!selectedSugVals.size) mergeTarget = "";
+    const suggested = quickRows(sug);
+    const targetOptions = new Set([...suggested.map(item => sug.quick_map[item.value]), ...(sug.std_values || []), ...validVals]);
+    q("#s18AttrSugTitle").innerHTML = `${esc(attrName)}
+      <span class="s18-help">${esc(uvals.length)} 种取值${sug.unit ? " · 目标单位 " + esc(sug.unit) : ""}${sug.changed_from_baseline ? " · 最初 " + esc(sug.baseline_unique_count) + " 种" : ""}</span>`;
 
     const qStr = sugValFilter.trim().toLocaleLowerCase();
-    const visibleVals = qStr ? uvals.filter(u => (u.value || "(空)").toLocaleLowerCase().includes(qStr)) : uvals;
+    const ordered = [...suggested, ...uvals.filter(u => !Object.hasOwn(sug.quick_map || {}, u.value))];
+    const visibleVals = qStr ? ordered.filter(u => (u.value || "(空)").toLocaleLowerCase().includes(qStr)) : ordered;
     const matchedRows = matchingRowsForSelectedValues(attrName, selectedSugVals);
     const uniqueAsinsMap = new Map();
     for (const r of matchedRows) {
@@ -587,15 +792,19 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
     const uniqueAsins = [...uniqueAsinsMap.values()];
 
-    const chips = visibleVals.map((u, idx) => {
-      const rawVal = String(u.value ?? "").trim();
-      const checked = selectedSugVals.has(rawVal);
-      return `<label class="s18-sug-chip${checked ? " is-selected" : ""}" data-sug-val-idx="${idx}"><input type="checkbox" data-sug-val-cb="${esc(rawVal)}" ${checked ? "checked" : ""}><span>${esc(rawVal || "(空)")}</span><span class="s18-unique-count">×${esc(u.count)}</span></label>`;
+    const chips = visibleVals.map(u => {
+      const raw = u.value;
+      const checked = selectedSugVals.has(raw);
+      const suggestedValue = Object.hasOwn(sug.quick_map || {}, raw) ? sug.quick_map[raw] : "";
+      const label = suggestedValue || (u.requires_evidence ? "缺少依据" : "保留原值");
+      return `<label class="s18-sug-chip${checked ? " is-selected" : ""}">
+        <input type="checkbox" data-sug-val-cb="${esc(raw)}" ${checked ? "checked" : ""}>
+        <span class="s18-source-value">${esc(raw || "(空)")} <span class="s18-unique-count">×${esc(u.count)}</span></span>
+        <span class="${suggestedValue ? "s18-can-merge" : "s18-help"}" data-merge-result="${esc(label)}" data-suggested="${!!suggestedValue}">${esc(label)}</span></label>`;
     }).join("");
-
     const shownAsins = sugAsinExpanded ? uniqueAsins : uniqueAsins.slice(0, 30);
     const asinPanelHtml = selectedSugVals.size
-      ? `<div class="s18-asin-panel">
+      ? `<details class="s18-asin-panel"><summary>查看关联商品 · ${matchedRows.length} 行</summary>
           <div class="s18-row s18-between">
             <strong>已选 ${selectedSugVals.size} 个唯一值 · 命中 ${matchedRows.length} 行 · 唯一 ASIN 链接（${uniqueAsins.length} 个）</strong>
             ${uniqueAsins.length > 30 ? `<button type="button" class="btn-sm btn-ghost" id="s18ToggleMoreAsins">${sugAsinExpanded ? "收起" : `展开全部 ${uniqueAsins.length} 个`}</button>` : ""}
@@ -604,8 +813,8 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
             ? `<a class="s18-asin-chip" href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" title="${esc(x.asin)} · 当前值：${esc(x.val || "(空)")}">${esc(x.asin)} ↗</a>`
             : `<span class="s18-asin-chip">${esc(x.asin)}</span>`
           ).join("") || `<span class="s18-help" style="margin:0">暂无可展示的 ASIN 链接</span>`}</div>
-        </div>`
-      : `<div class="s18-help" style="margin:6px 0 2px">勾选上方任意唯一值，即可查看对应的唯一 ASIN 链接、执行多模态复核，或删除选中值所在商品行。</div>`;
+        </details>`
+      : '<span class="s18-help">仅在商品信息存疑时逐行复核。</span>';
 
     const baselineDiffHtml = sug.changed_from_baseline
       ? `<details class="s18-baseline-diff"><summary>对比改动前后唯一值（初始 ${esc(sug.baseline_unique_count)} 种 → 当前 ${esc(sug.unique_count)} 种）</summary>
@@ -616,31 +825,58 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         </details>`
       : "";
 
-    q("#s18AttrSugBody").innerHTML =
-      `<div class="s18-val-toolbar">
-        <div class="s18-row">
-          <input id="s18ValFilter" type="search" class="s18-val-filter" value="${esc(sugValFilter)}" placeholder="筛选唯一值…">
-          <button type="button" class="btn-sm btn-ghost" id="s18ValSelectAll">全选可见</button>
-          <button type="button" class="btn-sm btn-ghost" id="s18ValClearSel" ${selectedSugVals.size ? "" : "disabled"}>清空勾选</button>
-        </div>
-        <div class="s18-row">
-          <button type="button" class="btn-sm btn-ok" id="s18ValRejudge" ${selectedSugVals.size && !chatSending ? "" : "disabled"} title="对选中唯一值命中的商品行，结合标题、五点、详细参数与全部图片链接执行多模态复核">复核选中值${selectedSugVals.size ? `（${matchedRows.length} 行）` : ""}</button>
-          <button type="button" class="btn-sm btn-ghost s18-btn-danger" id="s18ValDeleteRows" ${selectedSugVals.size ? "" : "disabled"} title="删除选中唯一值所在的全部商品行（可在操作记录中回滚）">删除选中值所在行${selectedSugVals.size ? `（${matchedRows.length} 行）` : ""}</button>
-        </div>
-      </div>` +
-      `<div><strong>全表唯一值 · 商品行数（勾选可看 ASIN 链接 / 复核 / 删行）</strong><div class="s18-sug-chips" tabindex="0" aria-label="全表唯一值与频次">${chips || "暂无匹配取值"}</div></div>` +
-      asinPanelHtml +
-      baselineDiffHtml +
-      `<div style="margin-top:8px"><strong>诊断：</strong>${esc(sug.diagnosis || "无")}</div>` +
-      `<div style="margin-top:4px"><strong>建议方案：</strong>${esc(sug.recommended_plan || "按需规范")}</div>` +
-      (sug.std_values?.length ? `<div style="margin-top:4px"><strong>建议标准值：</strong>${esc(sug.std_values.join("、"))}</div>` : "");
-
     const bodyEl = q("#s18AttrSugBody");
+    const oldScroll = switchingAttr ? 0 : bodyEl.querySelector(".s18-sug-chips")?.scrollTop || 0;
+    const keepFocus = document.activeElement?.getAttribute("data-sug-val-cb");
+    bodyEl.innerHTML = `
+      <div class="s18-val-toolbar">
+        <input id="s18ValFilter" type="search" class="s18-val-filter" value="${esc(sugValFilter)}" aria-label="筛选原值" placeholder="筛选原值">
+        <button type="button" class="btn-sm btn-ghost" id="s18ValSelectAll">全选可见</button>
+        ${suggested.length ? `<button type="button" class="btn-sm btn-ghost" id="s18PickSuggested">只选建议项（${suggested.length}）</button>` : ""}
+        <button type="button" class="btn-sm btn-ghost" id="s18ValClearSel">清空勾选</button>
+      </div>
+      <div class="s18-value-head"><span>全表原值 × 商品行数</span><span>${selectedSugVals.size ? "所选标准值" : "建议标准值"}</span></div>
+      <div class="s18-sug-chips" tabindex="0" aria-label="全表唯一值与频次">${chips || '<p class="s18-help">没有匹配的取值</p>'}</div>
+      <div class="s18-merge-bar">
+        <label for="s18ValTarget">统一为</label>
+        <input id="s18ValTarget" type="text" maxlength="200" autocomplete="off" list="s18TargetOptions" placeholder="${selectedSugVals.size ? "选择或输入标准值" : "先勾选要合并的原值"}" value="${esc(mergeTarget)}">
+        <datalist id="s18TargetOptions">${[...targetOptions].filter(Boolean).map(val => `<option value="${esc(val)}"></option>`).join("")}</datalist>
+        <button type="button" class="btn-ok" id="s18MergePreview">预览统一</button>
+      </div>
+      <div id="s18MergeHint" class="s18-help" role="status"></div>
+      <div class="s18-row s18-between">
+        ${asinPanelHtml}
+        <button type="button" class="btn-sm btn-ghost" id="s18ValRejudge" title="结合属性填写说明、步骤 17 各轮标注、商品原文和图片逐行复核，需调用模型">AI 复核所选商品${selectedSugVals.size ? `（${matchedRows.length} 行）` : ""}</button>
+      </div>
+      ${baselineDiffHtml}
+      <details class="s18-guidance" ${!suggested.length && sug.needs_fix ? "open" : ""}><summary>属性口径与建议</summary>
+        ${sug.hint ? `<p>${esc(sug.hint)}</p>` : ""}
+        <p>${esc(sug.diagnosis)} ${esc(sug.recommended_plan)}</p>
+        ${sug.std_values?.length ? `<p>建议值　${esc(sug.std_values.join("、"))}</p>` : ""}
+      </details>`;
+    const valueBox = bodyEl.querySelector(".s18-sug-chips");
+    valueBox.scrollTop = oldScroll;
+    if (keepFocus != null) valueBox.querySelector(`[data-sug-val-cb="${CSS.escape(keepFocus)}"]`)?.focus({preventScroll:true});
+    q("#s18ValTarget").oninput = e => { mergeTarget = e.target.value; updateMergeControls(); };
+    q("#s18ValTarget").onkeydown = e => {
+      if (e.key === "Enter" && !e.isComposing && !q("#s18MergePreview").disabled) previewMerge();
+    };
+    q("#s18MergePreview").onclick = previewMerge;
+    q("#s18PickSuggested")?.addEventListener("click", () => {
+      selectedSugVals = new Set(suggested.map(item => item.value));
+      mergeTarget = "";
+      sugValFilter = "";
+      renderAttrSuggestion(attrName);
+    });
+    updateMergeControls();
     bodyEl.querySelector("#s18ValFilter")?.addEventListener("input", e => {
+      if (e.isComposing) return;
       sugValFilter = e.target.value;
+      const cursor = e.target.selectionStart;
+      valueBox.scrollTop = 0;
       renderAttrSuggestion(activeSugAttr);
       const nf = q("#s18ValFilter");
-      if (nf) { nf.focus(); nf.setSelectionRange(nf.value.length, nf.value.length); }
+      if (nf) { nf.focus({preventScroll:true}); nf.setSelectionRange(cursor, cursor); }
     });
     bodyEl.querySelector("#s18ValSelectAll")?.addEventListener("click", () => {
       visibleVals.forEach(u => selectedSugVals.add(String(u.value ?? "").trim()));
@@ -650,29 +886,30 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       selectedSugVals.clear();
       renderAttrSuggestion(activeSugAttr);
     });
-    bodyEl.querySelectorAll("[data-sug-val-cb]").forEach(cb => {
-      cb.addEventListener("change", () => {
-        const val = cb.getAttribute("data-sug-val-cb") ?? "";
-        if (cb.checked) selectedSugVals.add(val);
-        else selectedSugVals.delete(val);
-        renderAttrSuggestion(activeSugAttr);
-      });
-    });
+    valueBox.onchange = e => {
+      const cb = e.target;
+
+      const val = cb.getAttribute("data-sug-val-cb") ?? "";
+      if (cb.checked) selectedSugVals.add(val);
+      else selectedSugVals.delete(val);
+      renderAttrSuggestion(activeSugAttr);
+    };
     bodyEl.querySelector("#s18ToggleMoreAsins")?.addEventListener("click", () => {
       sugAsinExpanded = !sugAsinExpanded;
       renderAttrSuggestion(activeSugAttr);
+      q(".s18-asin-panel").open = true;
     });
     bodyEl.querySelector("#s18ValRejudge")?.addEventListener("click", () => {
       if (!activeSugAttr || !selectedSugVals.size) return;
       const valsList = [...selectedSugVals];
       const rowsToCheck = matchingRowsForSelectedValues(activeSugAttr, selectedSugVals);
-      const asins = [...new Set(rowsToCheck.map(r => String(r.asin || "").trim()).filter(Boolean))];
-      const rowIds = rowsToCheck.map(r => String(r.row_id || "").trim()).filter(Boolean);
       const valsPreview = valsList.map(v => v || "(空)").join("、");
-      const reqMsg = `请对属性「${activeSugAttr}」中当前取值为【${valsPreview}】的 ${rowsToCheck.length} 行商品（ASIN：${asins.slice(0, 60).join(", ")}${asins.length > 60 ? " 等" : ""}）执行逐行多模态复核（mode 必须为 apply，输出 rejudge_requests，scope="explicit"，row_ids=${JSON.stringify(rowIds)}），结合商品标题、五点描述、详细参数和全部图片链接重新核查并修正取值。`;
-      sendDshChat(reqMsg);
+      const reqMsg = `复核「${activeSugAttr}」中取值为【${valsPreview}】的 ${rowsToCheck.length} 行商品，按属性填写说明核对步骤 17 各轮标注、原文和图片。`;
+      sendDshChat(reqMsg, valsList);
     });
-    bodyEl.querySelector("#s18ValDeleteRows")?.addEventListener("click", async () => {
+  }
+
+  async function deleteSelectedRows() {
       if (!activeSugAttr || !selectedSugVals.size) return;
       const valsList = [...selectedSugVals];
       const rowsToDel = matchingRowsForSelectedValues(activeSugAttr, selectedSugVals);
@@ -683,18 +920,15 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         selectedSugVals.clear();
         options.toast?.(`已删除「${activeSugAttr}」中 ${rowsToDel.length} 行商品`, "ok");
         await load();
-        await loadGrid(file, generation);
       } catch (e) {
         notice(`删除商品行失败：${e.message}`, true);
       }
-    });
   }
 
   function renderExcelGrid() {
     const head = q("#s18ExcelHead"), bodyEl = q("#s18ExcelBody"), meta = q("#s18GridMeta"), pager = q("#s18GridPager");
     if (!head || !bodyEl) return;
     if (!gridData || !gridData.columns?.length) {
-      renderAttrQuickBar();
       head.innerHTML = "";
       const errMsg = gridData?.error || data?.error || "";
       bodyEl.innerHTML = `<tr><td class="s18-loading">${data?.ready ? "正在加载 Excel 工作表…" : esc(errMsg || "尚无可用输入，请先完成步骤16确认与步骤17标注。")}</td></tr>`;
@@ -702,8 +936,11 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       if (pager) pager.innerHTML = "";
       return;
     }
+    if (!chatPending && gridOnlyChanged) {
+      gridOnlyChanged = false;
+      q("#s18GridOnlyChanged").checked = false;
+    }
     const cols = gridData.columns;
-    renderAttrQuickBar();
     const sugs = gridData.suggestions || {};
     const { cellMap, deletedSet } = previewChangeMaps();
     const changedRowIds = new Set();
@@ -767,10 +1004,10 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     head.querySelectorAll("[data-grid-attr]").forEach(btn => {
       btn.onclick = () => {
         const name = btn.dataset.gridAttr;
-        if (activeSugAttr === name) renderAttrSuggestion("");
-        else renderAttrSuggestion(name);
-        renderExcelGrid();
-        head.querySelector(`[data-grid-attr="${CSS.escape(name)}"]`)?.focus({preventScroll:true});
+        quickOnly = false;
+        q("#s18AttrSearch").value = "";
+        selectAttribute(name);
+        q("#s18ValFilter")?.focus({preventScroll:true});
       };
     });
 
@@ -780,7 +1017,10 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
   }
 
   function startInlineCellEdit(td) {
-    if (!data?.ready || data.stale || active || chatSending || td.querySelector("input")) return;
+    const epoch = generation, version = gridData?.version, selectedFile = file;
+    const current = () => epoch === generation && selectedFile === options.getFile() &&
+      version && version === data?.version && version === gridData?.version && !data.stale;
+    if (!data?.ready || !current() || active || chatSending || pagedPreview?.quick || td.querySelector("input")) return;
     const rowId = td.dataset.cellRow, attr = td.dataset.cellAttr;
     const row = (gridData?.rows || []).find(r => String(r.row_id) === String(rowId));
     if (!row) return;
@@ -799,12 +1039,13 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       if (settled) return;
       settled = true;
       const nextVal = input.value.trim();
-      if (!save || nextVal === oldVal.trim()) {
+      if (!current() || !save || nextVal === oldVal.trim()) {
         renderExcelGrid();
         return;
       }
       try {
         const res = await post("cell-edit", { row_id: rowId, attribute: attr, value: nextVal });
+        if (!current()) return;
         if (res.changed) {
           options.toast?.(`已更新「${attr}」：${oldVal || "(空)"} → ${nextVal || "(空)"}`, "ok");
           await load();
@@ -869,7 +1110,12 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         <td class="s18-col-link">${linkHtml}</td>
         ${attrs.map(a => {
           const ch = changeMap.get(`${rid}\0${a}`);
-          if (ch) return `<td class="s18-cell-changed"><span class="s18-cell-old">${esc(ch.before || "(空)")}</span>→<span class="s18-cell-new">${esc(ch.after || "(空)")}</span></td>`;
+          if (ch) {
+            const detail = ch.step17_rounds ? `<details class="s18-review-proof"><summary>查看复核依据</summary>
+              <p>填写说明　${esc(gridData?.suggestions?.[a]?.hint || "未提供")}</p>
+              <p>步骤 17　${esc(ch.step17_rounds)}</p><p>本次依据　${esc(ch.rejudge_basis || "未提供")}</p></details>` : "";
+            return `<td class="s18-cell-changed"><span class="s18-cell-old">${esc(ch.before || "(空)")}</span>→<span class="s18-cell-new">${esc(ch.after || "(空)")}</span>${detail}</td>`;
+          }
           return `<td>${esc(r?.values?.[a] ?? "")}</td>`;
         }).join("")}
       </tr>`;
@@ -1176,15 +1422,13 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
   }
 
   function renderChatLog(opts = {}) {
-    const log = q("#s18ChatLog"), stream = q("#s18ChatStream"), meta = q("#s18ChatSessionMeta");
+    const log = q("#s18ChatLog"), stream = q("#s18ChatStream");
     if (!log) return;
     const keepScroll = !!(opts && opts.keepScroll);
     const prevScrollTop = keepScroll && stream ? stream.scrollTop : 0;
     const msgs = gridData?.chat?.messages || [];
-    const sid = gridData?.chat?.session_id || "";
-    if (meta) meta.textContent = sid ? `会话 ${sid.slice(0, 18)}… · 上下对话结构 · 可先要建议再确认执行，支持多轮修改` : "上下对话结构 · 可先让 CLI 给一轮建议，确认后再执行修改；Excel 工作表与改动前后唯一值展示在对话流中";
     if (!msgs.length) {
-      log.innerHTML = `<div class="s18-chat-empty">在下方输入框发送自然语言要求，或直接点击「先给建议」让 CLI 先诊断且不改表；也可点击上方 Excel 表格的任意属性表头将标准化建议一键复制过来。例如：<br>• 点击「先给建议」看一轮诊断 → 确认后回复「按上面执行」生成修改预览<br>• 直接说「把『材质』中的 304不锈钢/不锈钢统一为『不锈钢』，同时把『水箱容量』全部统一为 L 单位」，生成预览后点击确认应用<br>• 逐行核查「整机结构形态」第1/2/3次分歧的商品，结合标题、五点描述和图片链接重新判定</div>`;
+      log.innerHTML = '<div class="s18-chat-empty">需要区分相近含义时，点「先给建议」查看 AI 的判断依据，再决定采纳哪些调整。</div>';
       return;
     }
     // 多轮对话后历史建议/唯一值 diff 会累积到数万 DOM 节点（实测 4.3 万）。
@@ -1247,7 +1491,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
           <div class="s18-dsh-reply-text">${esc(m.text || "")}</div>
           ${detailed && Array.isArray(m.suggestions) && m.suggestions.length ? renderS18Suggestions(m.suggestions, idx) : ""}
           ${detailed && m.taxonomy && Array.isArray(m.taxonomy.types) ? `<div class="s18-dsh-section">${taxonomyHtml(m.taxonomy, m.correction_report)}
-            ${m.applied
+            ${m.unchanged ? `<p class="s18-help">当前表格已符合分类，无需重复写入。</p>` : m.applied
               ? `<div class="s18-dsh-actions"><span class="s18-plan-badge clean">已写入表中</span></div>`
               : `<div class="s18-dsh-actions">
                    <span class="s18-help" style="margin:0">产品类型预览尚未写入表格</span>
@@ -1279,11 +1523,15 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
 
     log.querySelectorAll("[data-chat-discard]").forEach(btn => {
       btn.onclick = async () => {
+        const pending = chatPending;
+        try { await post("dsh-chat-discard"); }
+        catch (e) { notice("取消预览失败，请重试。" + e.message, true); return; }
+        if (pending !== chatPending) return;
         chatPending = null;
         if (gridData?.chat) gridData.chat.pending_proposal = null;
-        try { await post("dsh-chat-discard"); } catch (_) {}
         renderChatLog();
         renderExcelGrid();
+        controls();
         const statusEl = q("#s18ChatStatus");
         if (statusEl) statusEl.textContent = "已取消本次预览，数据未修改。";
       };
@@ -1298,7 +1546,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       btn.onclick = () => cancelTaxonomyPreview(Number(btn.getAttribute("data-taxonomy-cancel")));
     });
     autoGrowS18SugTextareas();
-    if (stream && msgs.length) stream.scrollTop = keepScroll ? prevScrollTop : stream.scrollHeight;
+    if (stream && msgs.length && !opts.startAtSheet) stream.scrollTop = keepScroll ? prevScrollTop : stream.scrollHeight;
     refreshS18SugCount();
     controls();
   }
@@ -1308,26 +1556,40 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
   }
 
   async function loadGrid(selectedFile, epoch) {
+    const requestId = ++gridRequest;
     try {
       const res = await options.api(`/api/std-workspace/grid?file=${encodeURIComponent(selectedFile)}`);
-      if (epoch !== generation || selectedFile !== options.getFile()) return;
+      if (requestId !== gridRequest || epoch !== generation || selectedFile !== options.getFile()) return;
+      const changed = gridData?.version !== res.version;
+      if (changed) {
+        selectedSugVals.clear();
+        sugValFilter = mergeTarget = "";
+        sugAsinExpanded = false;
+      }
       gridData = res;
+      prepareAttrList();
       const badge = q("#s18DshBadge");
       if (badge) {
         badge.className = `s18-plan-badge ${res.dsh_available ? "clean" : "fix"}`;
-        badge.textContent = res.dsh_available ? "DeepSeek CLI 就绪" : "未检测到 dsh.cmd";
+        badge.textContent = res.dsh_available ? "DeepSeek CLI 就绪" : "对话不可用 · 仍可快速统一";
         badge.title = res.dsh_path || "";
       }
-      if (activeSugAttr && !res.suggestions?.[activeSugAttr]) activeSugAttr = "";
+      if (!activeSugAttr || !res.suggestions?.[activeSugAttr]) activeSugAttr = attrList[0]?.name || "";
       if (!chatSending) {
         chatPending = res.chat?.pending_proposal || null;
       }
       renderAttrSuggestion(activeSugAttr);
       renderExcelGrid();
-      renderChatLog();
+      renderChatLog({startAtSheet: !chatPending});
+      if (!chatPending && !pagedPreview?.quick) jumpToArea("s18QuickDesk");
       controls();
     } catch (e) {
-      if (epoch === generation) {
+      if (epoch === generation && requestId === gridRequest) {
+        gridData = null;
+        attrList = [];
+        renderAttrSuggestion("");
+        renderExcelGrid();
+        controls();
         const bodyEl = q("#s18ExcelBody");
         if (bodyEl) bodyEl.innerHTML = `<tr><td class="s18-error">工作表加载失败：${esc(e.message)}</td></tr>`;
       }
@@ -1374,7 +1636,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         renderExcelGrid();
       } else {
         if (statusEl) statusEl.textContent = `失败：${job.message || job.status}`;
-        notice(`DeepSeek CLI 对话失败：${job.message || job.status}`, true);
+        notice(`处理失败：${job.message || job.status}`, true);
       }
       controls();
     } catch (e) {
@@ -1388,7 +1650,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
   }
 
-  async function sendDshChat(forcedText) {
+  async function sendDshChat(forcedText, rejudgeValues) {
     const input = q("#s18ChatInput");
     const fromButton = typeof forcedText === "string" && forcedText.trim();
     const msg = (fromButton ? forcedText : (input?.value || "")).trim();
@@ -1401,7 +1663,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     // 「建议表/选中/处理」也是明确的采纳并执行语义；"先给建议"按钮是 fromButton，
     // 即使曾勾选过也必须只要建议、不能把旧勾选误当成本轮采纳。
     const wantsAdopt = /采纳|采用.*意见|按所选|按勾选|按采纳|建议表|选中|勾选/.test(msg);
-    if (wantsAdopt && !adopted.length) {
+    if (!rejudgeValues && wantsAdopt && !adopted.length) {
       notice("请先勾选要采纳的属性建议（可先编辑建议文本和取值）。", true);
       return;
     }
@@ -1423,12 +1685,14 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
     const sendMsg = (adopted.length && wantsModify) ? buildS18AdoptMessage(msg, adopted) : msg;
     const adoptMarks = (adopted.length && wantsModify) ? collectS18AdoptMarks() : [];
+    const epoch = generation;
     chatSending = true;
     controls();
     const statusEl = q("#s18ChatStatus");
-    if (statusEl) statusEl.textContent = "正在发送给 DeepSeek Harness CLI…";
+    if (statusEl) statusEl.textContent = rejudgeValues ? "正在提交所选商品复核…" : "正在发送给 DeepSeek Harness CLI…";
     try {
-      const r = await post("dsh-chat", { message: sendMsg, selected_attrs: activeSugAttr ? [activeSugAttr] : [], adopt_marks: adoptMarks });
+      const r = await post("dsh-chat", { message: sendMsg, selected_attrs: activeSugAttr ? [activeSugAttr] : [], adopt_marks: adoptMarks, rejudge_values: rejudgeValues });
+      if (epoch !== generation) return;
       chatPending = null;
       renderChatLog();
       renderExcelGrid();
@@ -1436,18 +1700,38 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       activeChatJobId = r.job_id;
       pollChatJob(r.job_id, generation);
     } catch (e) {
+      if (epoch !== generation) return;
       chatSending = false;
       if (statusEl) statusEl.textContent = `提交失败：${e.message}`;
-      notice(`DeepSeek CLI 调用失败：${e.message}`, true);
+      notice(`提交失败：${e.message}`, true);
       controls();
     }
   }
 
   function bindExcelAndChatControls() {
+    qa("[data-s18-jump]").forEach(button => {
+      button.onclick = () => {
+        jumpToArea(button.dataset.s18Jump);
+        if (button.dataset.s18Jump === "s18ChatLog") q("#s18ChatInput").focus({preventScroll:true});
+      };
+    });
+    q("#s18AttrSearch").oninput = renderAttrQuickBar;
+    q("#s18AttrFilters").onclick = e => {
+      const button = e.target.closest("[data-quick-filter]");
+      if (!button) return;
+      quickOnly = button.dataset.quickFilter === "ready";
+      renderAttrQuickBar();
+      q("#s18AttrQuickBar").scrollTop = 0;
+    };
+    q("#s18AttrQuickBar").onclick = e => {
+      const button = e.target.closest("[data-quick-attr]");
+      if (button) selectAttribute(button.dataset.quickAttr);
+    };
+    q("#s18ValDeleteRows").onclick = deleteSelectedRows;
     q("#s18GridRefresh")?.addEventListener("click", () => loadGrid(file, generation));
     q("#s18GridSearch")?.addEventListener("input", e => { gridSearch = e.target.value; gridPage = 0; renderExcelGrid(); });
     q("#s18GridOnlyChanged")?.addEventListener("change", e => { gridOnlyChanged = !!e.target.checked; gridPage = 0; renderExcelGrid(); });
-    q("#s18AttrSugClose")?.addEventListener("click", () => { renderAttrSuggestion(""); renderExcelGrid(); });
+    q("#s18AttrSugClose")?.addEventListener("click", () => selectAttribute(""));
     q("#s18AttrDeleteCol")?.addEventListener("click", async () => {
       if (!activeSugAttr) return;
       const targetAttr = activeSugAttr;
@@ -1625,12 +1909,8 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         }
       }
       if (btn) {
-        btn.textContent = on ? "还原对话" : "放大对话";
+        btn.textContent = on ? "还原面板" : "放大面板";
         btn.setAttribute("aria-pressed", on ? "true" : "false");
-      }
-      if (on) {
-        const stream = q("#s18ChatStream");
-        if (stream) stream.scrollTop = stream.scrollHeight;
       }
     };
     q("#s18ChatExpand")?.addEventListener("click", () => {
@@ -1651,6 +1931,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         if (gridData) gridData.chat = { session_id: "", messages: [] };
         renderChatLog();
         renderExcelGrid();
+        controls();
         const statusEl = q("#s18ChatStatus");
         if (statusEl) statusEl.textContent = "已开启新会话";
       } catch (e) { notice(e.message, true); }

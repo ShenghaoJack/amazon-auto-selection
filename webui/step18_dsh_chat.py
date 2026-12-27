@@ -12,8 +12,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
+from tools.attr_stability.feature_groups import annotation_hint
+from tools.attr_stability.hint_schema import validate_value
+from tools.attr_stability.rule_pipeline import rule_configs
 from tools.attr_stability.spec_io import spec_lock, write_json_atomic
-from tools.attr_stability.step18_workspace import Workspace, read_json, stamp, value as cell_value
+from tools.attr_stability.std_rules import ST_SPLIT, ST_UNIT, apply_rule
+from tools.attr_stability.step18_evidence import load_step17_rounds, round_summary
+from tools.attr_stability.step18_workspace import Workspace, mapping_allowed, read_json, stamp, value as cell_value
+from tools.attr_stability.unknowns import filter_unknown_words, illegal_reason, is_unknown, resolve_unknowns
 
 _MARKET_DOMAINS = {
     "US": "www.amazon.com",
@@ -341,13 +347,12 @@ def _deterministic_format_map(attr: dict[str, Any], unique_values: list[dict[str
             if not m:
                 continue
             a, b, c, u_raw = m.groups()
-            if a == b == c == "1":
+            dimensions = (float(a), float(b), float(c))
+            if not u_raw or min(dimensions) <= 0 or dimensions == (1, 1, 1):
                 continue
-            u_norm = ""
-            if u_raw:
-                ul = u_raw.lower().rstrip(".")
-                u_norm = "inches" if ul in ("inch", "inches") else ul
-            norm_val = f"{a} x {b} x {c}" + (f" {u_norm}" if u_norm else "")
+            ul = u_raw.lower().rstrip(".")
+            u_norm = "inches" if ul in ("inch", "inches") else ul
+            norm_val = f"{a} x {b} x {c} {u_norm}"
             if norm_val != raw:
                 out[raw] = norm_val
         return out
@@ -359,13 +364,87 @@ def _deterministic_format_map(attr: dict[str, Any], unique_values: list[dict[str
         is_fresh_time = "保鲜" in name
         for u in unique_values:
             raw = str(u.get("value") or "").strip()
-            if not raw or raw in ("未明确", "无", "不适用"):
+            # The general converter also accepts approximate values and parenthetical
+            # equivalents. Quick suggestions must not remove those qualifications.
+            if not re.match(r"^[+-]?\d", raw) or re.search(r"[()（）约≈,，、]|\d[\s\u200b]+\d", raw):
+                continue
+            # Mixed fractions (1-1/2 in) are not ranges. Compatibility
+            # normalization can also turn a superscript digit into a digit.
+            if re.search(r"\d\s*[/⁄∕／]\s*\d|\d[⁰¹²³⁴⁵⁶⁷⁸⁹]|[¼½¾⅐-⅞]", raw):
                 continue
             if is_fresh_time and _FEED_DURATION_NOISE_RE.search(raw):
                 continue
-            val, st = normalize_numeric(raw, params)
-            if st == "normalized" and val and val != raw:
+            # A tilde can also mark a rough equivalent. Never take the suffix
+            # alone when both endpoints cannot be converted as a range.
+            val, st = normalize_numeric(raw.replace("~", "-").replace("～", "-"), params)
+            if st != "ok" or val == raw or normalize_numeric(val, params) != (val, "ok"):
+                continue
+            # Confirm the export rule accepts this number (including zero/range policy).
+            if apply_rule({**attr, "params": params}, val, {})[1] == ST_UNIT:
                 out[raw] = val
+    return out
+
+
+def _declared_value_map(attr: dict[str, Any], unique_values: list[dict[str, Any]]) -> dict[str, str]:
+    """Only suggest exact aliases and combinations of known, declared options."""
+    rule = attr.get("rule")
+    if rule not in ("enum", "multi"):
+        return {}
+    params = attr.get("params") or {}
+    unknowns = resolve_unknowns(params.get("unknown_values")) | {"待归类", "待人工"}
+    allowed, _ = filter_unknown_words(params.get("values") or [], unknowns)
+    if not allowed:
+        return {}
+
+    # A workspace may contain both reviewed aliases and Step 16 value_aliases.
+    # Conflicts, chained renames and deletion markers need a human decision.
+    aliases = params.get("aliases") or {}
+    declared = params.get("value_aliases") or {}
+    if not isinstance(aliases, dict) or not isinstance(declared, dict):
+        return {}
+    targets = {**declared, **aliases}
+    destinations = {v for v in targets.values() if isinstance(v, str)}
+    safe_aliases = {
+        old: new for old, new in targets.items()
+        if isinstance(new, str) and new in allowed and new not in targets
+        and old not in destinations and old not in allowed and not is_unknown(old, unknowns) and not illegal_reason(old)
+        and declared.get(old, new) == new
+    }
+    if rule == "enum":
+        recheck = params.get("recheck") or {}
+        return {item["value"]: safe_aliases[item["value"]] for item in unique_values
+                if item["value"] in safe_aliases and item["value"] not in recheck
+                and safe_aliases[item["value"]] not in recheck}
+
+    join_sep = params.get("join_sep") or "+"
+    if not isinstance(join_sep, str):
+        return {}
+    schema = {"kind": "multi_enum", "multi_enum": {
+        "allowed_values": allowed, "value_aliases": safe_aliases,
+        "separator": join_sep, "canonical_order": params.get("canonical_order") or allowed,
+    }}
+    # Avoid treating e.g. signs, slashes and decimal commas as generic separators.
+    seps = params.get("split_seps") or ["、", "，", ",", ";", "；"]
+    separators = [s for s in seps if isinstance(s, str) and s]
+    split = re.compile("|".join(re.escape(s) for s in [join_sep, *separators]))
+    compound_labels = [label for label in [*allowed, *safe_aliases] if split.search(label)]
+    special = params.get("special") or {}
+    out = {}
+    for item in unique_values:
+        raw = item["value"]
+        if raw in allowed or is_unknown(raw, unknowns) or raw in special:
+            continue
+        parts = [part.strip() for part in split.split(raw)]
+        if not all(parts) or re.search(r"\d[,，]\d", raw) or any(label in raw for label in compound_labels):
+            continue
+        checked = validate_value(join_sep.join(parts), schema)
+        target = checked["value"]
+        if not checked["ok"] or target == raw or target in special or is_unknown(target, unknowns):
+            continue
+        # Export can split an allowed label on additional separators such as "/".
+        output, status, _, _ = apply_rule(attr, target, {})
+        if status == ST_SPLIT and target in output.values():
+            out[raw] = target
     return out
 
 
@@ -449,9 +528,6 @@ def _heuristic_suggestion(attr: dict[str, Any], unique_values: list[dict[str, An
             sample = " / ".join(dup_groups[0][:3])
             notes.append(f"存在格式/分隔符/大小写近似重复值（如 {sample}）")
             actions.append("合并同义或仅分隔符/大小写不同的取值，并统一多选分隔符与顺序")
-        if len(non_empty) > 12:
-            notes.append(f"当前去重取值较多（{len(non_empty)} 种）")
-            actions.append("收敛近义表达，合并低频长尾取值到核心标准值")
 
     needs_fix = bool(notes)
     diagnosis = "；".join(notes) if notes else "当前取值整体较规范，可按需微调。"
@@ -556,12 +632,11 @@ def append_product_type_chat_message(workspace: Workspace, job_id: str, result: 
     parents = {str(t.get("parent_type") or t.get("name") or "").strip() for t in types}
     parents.discard("")
     key_text = "、".join(keys) if keys else "自动识别"
-    text = (
-        f"已综合全表全部属性和全部唯一值，归纳出 {len(types)} 个二级产品类型"
-        f"（{len(parents)} 个一级产品大类）。主要判别属性：{key_text}"
-        "（仅作摘要参考，全部属性已参与判定）。下方为产品类型 / 产品细分类型表；"
-        "确认分类预览并应用后才会写入表格。"
-    )
+    unchanged = result.get("patches") == [] and not result.get("warnings")
+    origin = "分类依据未变，沿用上次完整结果" if result.get("classification_reused") else "已根据全表属性归纳分类"
+    text = f"{origin}，共 {len(parents)} 个大类、{len(types)} 个细分类型。主要判别属性为{key_text}。"
+    if not unchanged:
+        text += "请核对分类和判定条件，确认后才写入表格。"
     message = {
         "role": "assistant",
         "mode": "redefine_product_type",
@@ -569,6 +644,7 @@ def append_product_type_chat_message(workspace: Workspace, job_id: str, result: 
         "text": text,
         "proposal_id": str(result.get("id") or ""),
         "taxonomy_job_id": str(job_id or ""),
+        "unchanged": unchanged,
         "taxonomy": taxonomy,
         "correction_report": result.get("correction_report") if isinstance(result.get("correction_report"), dict) else {},
         "changed_columns": int(result.get("changed_columns") or 0),
@@ -688,7 +764,7 @@ def build_grid_payload(
     rows = state.get("rows") or []
 
     plan_by_attr: dict[str, dict] = {}
-    if isinstance(std_plan, dict):
+    if isinstance(std_plan, dict) and not std_plan.get("stale"):
         for item in std_plan.get("items") or []:
             if isinstance(item, dict) and item.get("attribute"):
                 plan_by_attr[str(item["attribute"])] = item
@@ -715,12 +791,27 @@ def build_grid_payload(
     baseline_rows = baseline.get("rows") or []
     is_baseline = baseline.get("version") == state.get("version")
 
+    # The spec holds the column labels. Use the same effective rules as export,
+    # falling back to the original grid for historical or incomplete workspaces.
+    try:
+        rules = {cfg["name"]: cfg for cfg in rule_configs(state.get("definitions") or {})}
+    except (ValueError, TypeError, AttributeError):
+        rules = {}
     suggestions: dict[str, dict[str, Any]] = {}
     for attr in attrs:
         name = attr["name"]
+        if name in rules:
+            cfg = rules[name]
+            attr = {**attr, "rule": cfg["rule"], "params": cfg["params"], "unit": cfg["params"].get("unit", "")}
         unique_values = _unique_value_counts(rows, name)
         baseline_values = unique_values if is_baseline else _unique_value_counts(baseline_rows, name)
         det_map = _deterministic_format_map(attr, unique_values)
+        if not det_map:
+            det_map = _declared_value_map(attr, unique_values)
+        quick_map = {
+            old: new for old, new in det_map.items()
+            if new not in det_map and len(new) <= 200 and mapping_allowed(old, new)
+        }
         plan_item = plan_by_attr.get(name)
         if plan_item:
             sug = {
@@ -733,16 +824,23 @@ def build_grid_payload(
             }
         else:
             sug = _heuristic_suggestion(attr, unique_values)
+        if quick_map and not sug["needs_fix"]:
+            sug.update(needs_fix=True, diagnosis=f"有 {len(quick_map)} 种写法可按现有规则统一",
+                       recommended_plan="查看原值和标准值，勾选后预览变更")
         sug["attribute"] = name
         sug["rule"] = str(attr.get("rule") or "")
         sug["unit"] = str(attr.get("unit") or "")
-        sug["hint"] = str(attr.get("hint") or "")
+        sug["hint"] = annotation_hint(attr)
         sug["unique_count"] = len(unique_values)
-        sug["unique_values"] = unique_values
+        sug["unique_values"] = [
+            {**item, "requires_evidence": not mapping_allowed(item["value"], "是")}
+            for item in unique_values
+        ]
         sug["baseline_unique_count"] = len(baseline_values)
         sug["baseline_unique_values"] = baseline_values
         sug["changed_from_baseline"] = (not is_baseline) and (baseline_values != unique_values)
-        sug["deterministic_map_count"] = len(det_map)
+        sug["deterministic_map_count"] = len(quick_map)
+        sug["quick_map"] = quick_map
         sug["copy_prompt"] = _build_copy_prompt(name, sug, unique_values)
         suggestions[name] = sug
 
@@ -865,106 +963,6 @@ def _extract_row_text_and_images(row_input: dict[str, Any]) -> tuple[dict[str, s
     return text_data, images_data
 
 
-def _load_step17_rounds(workspace: Workspace) -> dict[tuple[str, str], dict[str, Any]]:
-    """Load Step 17 round 1, round 2, round 3 annotation values from 稳定性结果.json and runs/a3_conflicts."""
-    step17_dir = workspace.root / "17_属性标注"
-    out: dict[tuple[str, str], dict[str, Any]] = {}
-
-    def _slot(rid: str, attr: str) -> dict[str, Any]:
-        return out.setdefault((rid, attr), {"round1": "", "round2": "", "round3": "", "agree": None})
-
-    result_path = step17_dir / "稳定性结果.json"
-    if result_path.is_file():
-        try:
-            raw = read_json(result_path)
-            used_runs = [str(x) for x in (raw.get("used_runs") or [])]
-            run_to_key: dict[str, str] = {}
-            for idx, rname in enumerate(used_runs[:3]):
-                run_to_key[rname] = f"round{idx + 1}"
-            run_to_key.setdefault("a1", "round1")
-            run_to_key.setdefault("a2", "round2")
-            run_to_key.setdefault("a3", "round3")
-
-            cells = raw.get("cells")
-            if isinstance(cells, dict):
-                for key, info in cells.items():
-                    if not isinstance(info, dict) or "|attr." not in str(key):
-                        continue
-                    rid, attr_part = str(key).split("|attr.", 1)
-                    if attr_part.endswith(("_依据", "_来源")):
-                        continue
-                    slot = _slot(rid, attr_part)
-                    if "agree" in info:
-                        slot["agree"] = bool(info.get("agree"))
-                    for vitem in info.get("values") or []:
-                        if not isinstance(vitem, dict):
-                            continue
-                        val_str = cell_value(vitem.get("value")).strip()
-                        for runner_tag in vitem.get("by") or []:
-                            rk = run_to_key.get(str(runner_tag))
-                            if rk:
-                                slot[rk] = val_str
-        except (OSError, ValueError):
-            pass
-
-    # Fallback / supplement from runs/a1.json, a2.json, a3.json if present
-    runs_dir = step17_dir / "runs"
-    for rfile, rkey in (("a1.json", "round1"), ("a2.json", "round2"), ("a3.json", "round3")):
-        fpath = runs_dir / rfile
-        if not fpath.is_file():
-            continue
-        try:
-            rdata = read_json(fpath)
-            rows_list = rdata if isinstance(rdata, list) else (rdata.get("rows") or rdata.get("records") or [])
-            if isinstance(rows_list, list):
-                for rec in rows_list:
-                    if not isinstance(rec, dict):
-                        continue
-                    rid = cell_value(rec.get("xl_row") or rec.get("id")).strip()
-                    if not rid:
-                        continue
-                    rattrs = rec.get("attributes") or rec.get("attrs") or {}
-                    if isinstance(rattrs, dict):
-                        for aname, aval in rattrs.items():
-                            if str(aname).endswith(("_依据", "_来源")):
-                                continue
-                            slot = _slot(rid, str(aname))
-                            if not slot[rkey]:
-                                val_str = cell_value(aval.get("value") if isinstance(aval, dict) else aval).strip()
-                                if val_str:
-                                    slot[rkey] = val_str
-        except (OSError, ValueError):
-            pass
-
-    # Round 3 conflict adjudication files: runs/a3_conflicts/<hash>/*.json
-    a3_dir = runs_dir / "a3_conflicts"
-    if a3_dir.is_dir():
-        a3_files = sorted(a3_dir.rglob("*.json"), key=lambda p: p.stat().st_mtime)
-        for fpath in a3_files:
-            try:
-                adata = read_json(fpath)
-            except (OSError, ValueError):
-                continue
-            answers = adata.get("answers") if isinstance(adata, dict) else None
-            if not isinstance(answers, dict):
-                continue
-            for rid, attr_map in answers.items():
-                if not isinstance(attr_map, dict):
-                    continue
-                for aname, cell in attr_map.items():
-                    if not isinstance(cell, dict):
-                        continue
-                    slot = _slot(str(rid), str(aname))
-                    val_str = cell_value(cell.get("value")).strip()
-                    if val_str:
-                        slot["round3"] = val_str
-                    basis_str = cell_value(cell.get("basis")).strip()
-                    if basis_str:
-                        slot["round3_basis"] = basis_str
-
-    return out
-
-
 def _load_step17_vision(workspace: Workspace) -> tuple[dict[str, str], dict[str, str]]:
     """Load Step 17 vision-filled values and visual bases from 视觉补充.json."""
     vpath = workspace.root / "17_属性标注" / "视觉补充.json"
@@ -981,26 +979,13 @@ def _load_step17_vision(workspace: Workspace) -> tuple[dict[str, str], dict[str,
     return {}, {}
 
 
-def write_dsh_evidence_snapshot(
-    workspace: Workspace,
-    state: dict[str, Any],
-    *,
-    std_plan: dict | None = None,
-    config_values: dict | None = None,
-) -> tuple[Path, dict[str, Any]]:
-    """Persist full read-only evidence snapshot (all attrs + Step 17 rounds 1/2/3 + text + images + vision)."""
-    rounds_map = _load_step17_rounds(workspace)
+def _evidence_rows(workspace, state, market):
+    """Return only requested rows/attributes when the user explicitly picked values."""
+    rounds_map = load_step17_rounds(workspace, state)
     vision_filled, vision_sources = _load_step17_vision(workspace)
-    market = infer_market(workspace.cat, config_values)
     attrs = state.get("attributes") or []
     attr_names = [a["name"] for a in attrs]
     rows = state.get("rows") or []
-
-    plan_by_attr = {
-        str(it["attribute"]): it
-        for it in ((std_plan or {}).get("items") or [])
-        if isinstance(it, dict) and it.get("attribute")
-    }
 
     attr_round_stats: dict[str, dict[str, int]] = {
         name: {"disagree_count": 0, "round3_count": 0, "vision_filled_count": 0}
@@ -1033,15 +1018,11 @@ def write_dsh_evidence_snapshot(
                 "value": cell_value(cell.get("value")).strip(),
                 "source": cell_value(cell.get("source")).strip(),
                 "basis": cell_value(cell.get("basis")).strip(),
-                "round1": rmeta.get("round1", ""),
-                "round2": rmeta.get("round2", ""),
-                "round3": rmeta.get("round3", ""),
-                "agree": rmeta.get("agree"),
+                "round1": "", "round2": "", "round3": "", "agree": None,
+                **rmeta,
                 "vision_value": v_val,
                 "vision_basis": v_basis,
             }
-            if rmeta.get("round3_basis"):
-                item["round3_basis"] = rmeta["round3_basis"]
             ev_attrs[name] = item
 
         evidence_rows.append({
@@ -1054,6 +1035,26 @@ def write_dsh_evidence_snapshot(
             "attributes": ev_attrs,
         })
 
+    return {"rows": evidence_rows, "attr_round_stats": attr_round_stats}
+
+
+def write_dsh_evidence_snapshot(
+    workspace: Workspace,
+    state: dict[str, Any],
+    *,
+    std_plan: dict | None = None,
+    config_values: dict | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Persist the complete evidence snapshot for free-form CLI requests."""
+    attrs, rows = state["attributes"], state["rows"]
+    market = infer_market(workspace.cat, config_values)
+    bundle = _evidence_rows(workspace, state, market)
+    evidence_rows, attr_round_stats = bundle["rows"], bundle["attr_round_stats"]
+    plan_by_attr = {
+        str(it["attribute"]): it
+        for it in ((std_plan or {}).get("items") or [])
+        if isinstance(it, dict) and it.get("attribute")
+    }
     attr_catalog: list[dict[str, Any]] = []
     for attr in attrs:
         name = attr["name"]
@@ -1074,7 +1075,7 @@ def write_dsh_evidence_snapshot(
             "shape": str(attr.get("shape") or ""),
             "rule": str(attr.get("rule") or ""),
             "unit": str(attr.get("unit") or ""),
-            "hint": str(attr.get("hint") or ""),
+            "hint": annotation_hint(attr),
             "unique_values": uvals,
             "suggestion": sug,
             **attr_round_stats[name],
@@ -1092,7 +1093,7 @@ def write_dsh_evidence_snapshot(
     path = workspace.store / _DSH_EVIDENCE_FILENAME
     with spec_lock(workspace.store):
         write_json_atomic(path, snapshot_obj)
-    return path, {"rows": evidence_rows, "attr_round_stats": attr_round_stats}
+    return path, bundle
 
 
 def _build_dsh_prompt(
@@ -1138,6 +1139,7 @@ def _build_dsh_prompt(
         rstat = ev_attr_stats.get(name) or {}
         entry: dict[str, Any] = {
             "name": name,
+            "hint": annotation_hint(attr),
             "shape": str(attr.get("shape") or ""),
             "rule": str(attr.get("rule") or ""),
             "unit": str(attr.get("unit") or ""),
@@ -1185,11 +1187,9 @@ def _build_dsh_prompt(
             if not cell:
                 continue
             item = {"cur": cell.get("value", "")}
-            if cell.get("round1") or cell.get("round2") or cell.get("round3"):
-                item["r1"] = cell.get("round1", "")
-                item["r2"] = cell.get("round2", "")
-                if cell.get("round3"):
-                    item["r3"] = cell.get("round3", "")
+            for key, vote in cell.items():
+                if vote and re.fullmatch(r"round\d+", key):
+                    item[key.replace("round", "r")] = vote
             if cell.get("vision_value") or cell.get("vision_basis"):
                 item["vision"] = cell.get("vision_value", "")
                 if cell.get("vision_basis"):
@@ -1362,9 +1362,9 @@ def _build_multimodal_rejudge_prompt(
     for meta in attr_metas:
         name = meta["name"]
         cell = row_attrs.get(name) or {}
-        rounds = f"第1次={cell.get('round1') or '-'} / 第2次={cell.get('round2') or '-'} / 第3次={cell.get('round3') or '-'}"
+        rounds = round_summary(cell)
         unit = f"，目标单位={meta.get('unit')}" if meta.get("unit") else ""
-        hint = f"，定义/提示={meta.get('hint')}" if meta.get("hint") else ""
+        hint = "，属性填写说明（hint）=" + (annotation_hint(meta) or "未提供")
         attr_lines.append(
             f"- {name}（形态={meta.get('shape') or meta.get('rule') or ''}{unit}{hint}）\n"
             f"  当前值：{cell.get('value') or '(空)'}；步骤17标注：{rounds}"
@@ -1390,7 +1390,8 @@ def _build_multimodal_rejudge_prompt(
         + "\n".join(attr_lines)
         + "\n\n严格约束：\n"
         "1. 必须综合「标题 + 亮点 + 五点描述 + 详细参数 + 全部随附图片」进行判断；若文本未提及但图片清晰可见，可直接以图片为依据；若图文均无明确证据，填「未明确」，禁止猜测。\n"
-        "2. 只输出一个合法 JSON 对象：\n"
+        "2. 逐属性按各自填写说明核对。当前值和历史各轮只用于定位分歧，不按多数票决定，不跨行或跨属性使用。未记录表示缺少该轮，不能当作否定证据。\n"
+        "3. 只输出一个合法 JSON 对象：\n"
         '{"attributes": {"属性名": {"value": "最终标准值", "source": "标题+五点+图片", "basis": "具体原文摘录及图中可见依据"}}}\n'
     )
 
@@ -1485,8 +1486,9 @@ def _execute_multimodal_rejudge(
             for a in req_attrs:
                 if a not in attr_list:
                     attr_list.append(a)
-            if requirement not in req_list:
-                req_list.append(requirement)
+            scoped = f"【{'、'.join(req_attrs)}】{requirement}"
+            if scoped not in req_list:
+                req_list.append(scoped)
 
     if not tasks:
         return [], warnings
@@ -1944,12 +1946,24 @@ def _mark_s18_suggestions_adopted(
     return out
 
 
+def select_rejudge_rows(workspace, current, selected_attrs, rejudge_values, adopt_marks):
+    if (not isinstance(selected_attrs, list) or len(selected_attrs) != 1
+            or not isinstance(selected_attrs[0], str) or not rejudge_values or adopt_marks):
+        raise ValueError("请指定一个属性及待复核的原值")
+    name = selected_attrs[0]
+    _, rows = workspace.select(current, {"attributes": selected_attrs, "values": {name: rejudge_values}})
+    if {r["attributes"][name]["value"] for r in rows} != set(rejudge_values):
+        raise ValueError("部分待复核原值已变化，请刷新表格重新选择")
+    return name, rows
+
+
 def run_dsh_chat_turn(
     workspace: Workspace,
     user_message: str,
     *,
     expected_version: str,
     selected_attrs: list[str] | None = None,
+    rejudge_values: list[str] | None = None,
     std_plan: dict | None = None,
     adopt_marks: list[dict[str, Any]] | None = None,
     config_values: dict | None = None,
@@ -1972,31 +1986,33 @@ def run_dsh_chat_turn(
     start_generation = int(chat_state.get("generation") or 0)
     session_id = chat_state.get("session_id") or None
 
-    if progress:
-        progress("正在整理全量属性、步骤17三次标注及图文证据，准备调用 DeepSeek Harness CLI…")
-
-    evidence_path, evidence_bundle = write_dsh_evidence_snapshot(
-        workspace,
-        current,
-        std_plan=std_plan,
-        config_values=config_values,
-    )
-    prompt = _build_dsh_prompt(
-        current,
-        msg,
-        selected_attrs=selected_attrs,
-        std_plan=std_plan,
-        is_followup=bool(session_id),
-        evidence_path=evidence_path,
-        evidence_bundle=evidence_bundle,
-    )
-    invoke_fn = runner or invoke_dsh
-    cli_res = invoke_fn(
-        prompt,
-        session_id=session_id,
-        cwd=workspace.root,
-        config_values=config_values,
-    )
+    if rejudge_values is not None:
+        # The panel has already specified an exact selection. No CLI planning
+        # or full evidence dump is needed, and a model cannot widen the scope.
+        name, selected_rows = select_rejudge_rows(workspace, current, selected_attrs, rejudge_values, adopt_marks)
+        if progress:
+            progress(f"正在整理「{name}」的填写说明、步骤17各轮标注和商品资料")
+        scoped = {**current, "rows": selected_rows,
+                  "attributes": [a for a in current["attributes"] if a["name"] == name]}
+        evidence_bundle = _evidence_rows(workspace, scoped, infer_market(workspace.cat, config_values))
+        cli_res = {}
+        parsed = {"mode": "apply", "rejudge_requests": [{
+            "attributes": selected_attrs, "row_ids": [r["id"] for r in selected_rows],
+            "scope": "explicit", "requirement": "按本属性填写说明核对各轮分歧，以本商品原文和图片为准",
+        }]}
+    else:
+        if progress:
+            progress("正在整理全量属性、步骤17各轮标注及图文证据，准备调用 DeepSeek Harness CLI…")
+        evidence_path, evidence_bundle = write_dsh_evidence_snapshot(
+            workspace, current, std_plan=std_plan, config_values=config_values,
+        )
+        prompt = _build_dsh_prompt(
+            current, msg, selected_attrs=selected_attrs, std_plan=std_plan, is_followup=bool(session_id),
+            evidence_path=evidence_path, evidence_bundle=evidence_bundle,
+        )
+        invoke_fn = runner or invoke_dsh
+        cli_res = invoke_fn(prompt, session_id=session_id, cwd=workspace.root, config_values=config_values)
+        parsed = extract_json_object(str(cli_res.get("text") or "").strip())
     new_session_id = str(cli_res.get("session_id") or session_id or "")
     raw_text = str(cli_res.get("text") or "").strip()
 
@@ -2020,10 +2036,9 @@ def run_dsh_chat_turn(
     if int(load_dsh_chat_state(workspace).get("generation") or 0) != start_generation:
         return _reset_response()
 
-    if progress:
+    if progress and rejudge_values is None:
         progress("正在解析 DeepSeek Harness CLI 返回并计算改动前后唯一值…")
 
-    parsed = extract_json_object(raw_text)
     mode = "advise"
     rejudge_only = False
     valid_attrs = {a["name"] for a in current.get("attributes") or []}
@@ -2092,19 +2107,30 @@ def run_dsh_chat_turn(
                 # 否则任务结束/刷新后这些建议又会全部显示成「未采纳」。
                 # adoption_stage=rejudge_only 让 UI 明确显示这是“已采纳·先重判”。
                 rejudge_only = True
+                if rejudge_values is not None:
+                    if not rejudge_edits:
+                        raise ValueError("所选商品均未返回有效判定，已保留原值。请检查模型设置和服务状态。")
+                    reply = f"「{name}」共复核 {len(selected_rows)} 行，已返回 {len(rejudge_edits)} 行判定。"
+                    if len(rejudge_edits) < len(selected_rows):
+                        reply += "未返回判定的行保留原值。"
+                else:
+                    reply = "本轮只复核商品，尚未批量统一原值。请先核对本次结果，再按最新取值生成统一建议。"
                 parsed = {
                     "mode": "apply",
-                    "reply": (
-                        "按「先重判、后映射」本轮只提交逐行多模态重判结果，未应用任何 "
-                        "value_maps / cell_edits。请先确认本预览；确认后再重新给一轮建议，"
-                        "基于重判后的最新唯一值生成映射。"
-                    ),
+                    "reply": reply,
                     "value_maps": {},
                     "cell_edits": rejudge_edits,
                     "delete_rows": [],
                     "rejudge_requests": [],
                 }
             compiled = compile_dsh_proposal(workspace, current, msg, parsed, job_id=job_id)
+            if rejudge_only:
+                by_row = {r["row_id"]: r["attributes"] for r in evidence_bundle["rows"]}
+                reasons = {(e["row_id"], e["attribute"]): e["reason"] for e in rejudge_edits}
+                for change in compiled["cell_preview"]:
+                    rid, attr = change["row_id"], change["attribute"]
+                    change["step17_rounds"] = round_summary(by_row[rid][attr])
+                    change["rejudge_basis"] = reasons[rid, attr]
             compiled.setdefault("suggestions", [])
             if extra_warnings:
                 compiled["warnings"] = [*(compiled.get("warnings") or []), *extra_warnings]

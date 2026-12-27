@@ -1350,6 +1350,15 @@ def test_union_scope_is_enforced_for_each_cell_in_mapping_plan(workspace):
 
 @pytest.mark.parametrize("mode", ["text", "vision"])
 def test_union_scope_is_enforced_for_every_rejudged_cell(workspace, mode):
+    path = workspace.root / "17_属性标注/稳定性结果.json"
+    raw = read_json(path)
+    raw["cells"] = {
+        "2|attr.功率": {"values": [{"value": "第一个功率", "by": ["a1"]}, {"value": "第二个功率", "by": ["a2"]}],
+                       "third_judgment": {"value": "仲裁功率"}},
+        "3|attr.材质": {"values": [{"value": "原始材质", "by": ["a1", "a2"]}]},
+        "2|attr.材质": {"values": [{"value": "未选材质", "by": ["a1"]}]},
+    }
+    write(path, raw)
     plan = {"operations": [{"type": "重判", "attributes": ["材质", "功率"]}], "unresolved": []}
     results = {"rows": [
         {"row_id": "2", "attributes": {"材质": {"value": "不锈钢", "source": "标题", "basis": "Stainless steel"},
@@ -1361,6 +1370,7 @@ def test_union_scope_is_enforced_for_every_rejudged_cell(workspace, mode):
     else:
         class PerRowModel(Model):
             def vision(self, prompt, images, **kwargs):
+                self.prompts.append(prompt)
                 return results
         model = PerRowModel(plan)
     req = request(workspace, ["材质", "功率"], "按原文重判选中值",
@@ -1370,6 +1380,12 @@ def test_union_scope_is_enforced_for_every_rejudged_cell(workspace, mode):
     changed = {(x["row_id"], x["attribute"]) for x in p["patches"] if x["type"] == "cell"}
     assert changed == {("2", "功率"), ("3", "材质")}
     assert p["scope_counts"] == {"材质": 1, "功率": 1}
+    prompts = "\n".join(model.prompts[1:])
+    assert "按原文判断；功率统一为W" in prompts
+    assert "第1次=第一个功率 / 第2次=第二个功率 / 第3次=仲裁功率" in prompts
+    assert "第1次=原始材质 / 第2次=原始材质 / 第3次=未记录" in prompts
+    assert "未选材质" not in prompts
+    assert "_step17_rounds" not in workspace.open()
 
 
 def test_unresolved_plan_aborts_and_compound_fill_uses_planning(workspace):

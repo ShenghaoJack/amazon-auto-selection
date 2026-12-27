@@ -332,3 +332,130 @@ def test_start_redefine_product_type_preview_apply_export_and_retry(tmp_path):
         assert called["args"][1]["expected_version"] == applied["version"]
     finally:
         s18_api.start_redefine_product_type = orig_start
+
+
+class _TypeModel:
+    def __init__(self):
+        self.prompts = []
+        self.types = [
+            {"name": "手动切碎器", "parent_type": "切碎器", "criteria": "供电方式=手动"},
+            {"name": "电动切碎器", "parent_type": "切碎器", "criteria": "供电方式=插电式或USB充电"},
+        ]
+        self.failure = ""
+
+    def chat_json(self, prompt, **kwargs):
+        assert kwargs["temperature"] == 0
+        self.prompts.append(prompt)
+        if "重新定义一套" in prompt:
+            return {"key_attributes": ["供电方式"], "types": self.types}
+        if self.failure == "error":
+            raise ValueError("模拟归类失败")
+        first, second = sorted(t["name"] for t in self.types)
+        return {"items": [
+            {"row_id": str(i), "value": first if i == 3 else second, "basis": "按供电方式"}
+            for i in range(1, 5) if not (self.failure == "missing" and i == 4)
+        ]}
+
+
+def test_cross_category_prompts_are_ordered_and_ignore_previous_classification():
+    state = _make_sample_state()
+    state["cat"] = "Desk Lamps-US"
+    state["attributes"] = [{"name": n} for n in ("供电方式", "颜色", "品牌", "产品类型", "产品细分类型")]
+    for i, row in enumerate(state["rows"]):
+        row["input"]["标题"] = f"Desk lamp {i}"
+        row["attributes"] = {k: {"value": v} for k, v in {
+            "供电方式": "插电" if i == 2 else "电池", "颜色": "暖白", "品牌": "示例品牌",
+            "产品类型": "旧一级占位", "产品细分类型": "旧二级占位",
+        }.items()}
+    llm = _TypeModel()
+    llm.types = [
+        {"priority": 7, "name": "电池灯", "parent_type": "移动灯", "criteria": "供电方式=电池"},
+        {"priority": 7, "name": "插电灯", "parent_type": "台灯", "criteria": "供电方式=插电"},
+    ]
+    for _ in range(2):
+        taxonomy = define_product_types_from_attrs(llm, state)
+        assert [(t["priority"], t["name"]) for t in taxonomy["types"]] == [(1, "插电灯"), (2, "电池灯")]
+        reclassify_product_types(llm, state, taxonomy)
+        state["rows"].reverse()
+        state["attributes"].reverse()
+        for row in state["rows"]:
+            row["attributes"] = dict(reversed(row["attributes"].items()))
+        llm.types.reverse()
+    definition, assignment = llm.prompts[:2]
+    assert llm.prompts[2:] == [definition, assignment]
+    assert "旧一级占位" not in definition + assignment and "旧二级占位" not in definition + assignment
+    assert "核心用途" in definition and "独立配件" in definition and "不为凑数量" in definition
+    assert "P1 大类=台灯，细分=插电灯" in assignment and "缺失不代表否定" in assignment
+    assert build_product_type_profile(state)["combo_attributes"] == ["供电方式"]
+
+
+def test_subtype_has_one_parent_and_one_boundary():
+    llm = _TypeModel()
+    first = llm.types[0]
+    llm.types = [first, dict(first)]
+    assert len(define_product_types_from_attrs(llm, _make_sample_state())["types"]) == 1
+    for change in ({"parent_type": "其他大类"}, {"criteria": "供电方式=插电式"}):
+        llm.types = [first, {**first, **change}]
+        with pytest.raises(ValueError, match="手动切碎器"):
+            define_product_types_from_attrs(llm, _make_sample_state())
+
+
+def _classify(ws, llm, guidance=""):
+    start = s18_api.start_redefine_product_type(
+        ws, {"expected_version": ws.open()["version"], "hierarchy": True, "guidance": guidance},
+        {"CAT": ws.cat, "DATA_ROOT": str(ws.root.parent)}, client_factory=lambda cfg: llm,
+    )
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        job = s18_api.job_status(ws, start["job_id"])
+        if job["status"] not in ("pending", "running"):
+            return job
+        time.sleep(0.02)
+    pytest.fail("分类预览超时")
+
+
+def test_reuse_complete_classification_but_rebuild_preview_for_current_version(tmp_path):
+    ws, llm = _build_workspace_fixture(tmp_path), _TypeModel()
+    first = _classify(ws, llm)["result"]
+    second = _classify(ws, llm)["result"]
+    assert len(llm.prompts) == 2
+    assert second["id"] != first["id"] and second["patches"] == first["patches"]
+    applied = ws.apply(second["id"], second["base_version"])
+    third = _classify(ws, llm)["result"]
+    assert len(llm.prompts) == 2
+    assert third["id"] not in (first["id"], second["id"])
+    assert third["base_version"] == applied["version"] and not third["patches"]
+    assert third["taxonomy"] == first["taxonomy"]
+    assert _classify(ws, llm, "优先按动力归类")["status"] == "done"
+    assert len(llm.prompts) == 4
+    from webui.step18_dsh_chat import apply_cell_edit
+    apply_cell_edit(ws, "1", "供电方式", "手动", applied["version"])
+    assert _classify(ws, llm)["status"] == "done"
+    assert len(llm.prompts) == 6
+
+
+def test_concurrent_identical_requests_share_classification_not_proposals(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    ws, llm = _build_workspace_fixture(tmp_path), _TypeModel()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: _classify(ws, llm), range(2)))
+    assert all(job["status"] == "done" for job in results)
+    assert len(llm.prompts) == 2
+    assert results[0]["result"]["id"] != results[1]["result"]["id"]
+    assert results[0]["result"]["patches"] == results[1]["result"]["patches"]
+
+
+@pytest.mark.parametrize("failure", ["error", "missing"])
+def test_failed_or_incomplete_classification_is_retried(tmp_path, failure):
+    ws, llm = _build_workspace_fixture(tmp_path), _TypeModel()
+    llm.failure = failure
+    first = _classify(ws, llm)
+    if failure == "error":
+        assert first["status"] == "failed"
+    else:
+        assert first["result"]["warnings"][0]["row_id"] == "4"
+    llm.failure = ""
+    retry = _classify(ws, llm)
+    assert retry["status"] == "done" and not retry["result"]["warnings"]
+    assert len(llm.prompts) == 4
