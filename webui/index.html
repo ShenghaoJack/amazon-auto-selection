@@ -1227,8 +1227,8 @@
 .workbench-actions{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
 #workbenchClose[hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="/step18-panel.css?v=20261225-s18-inspector1">
-<script src="/step18-panel.js?v=20261228-s18-quickfix1"></script>
+<link rel="stylesheet" href="/step18-panel.css?v=20261228-s18-ui2">
+<script src="/step18-panel.js?v=20261228-s18-ui2"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -1848,8 +1848,7 @@
   <section class="card fade-up" id="secStd">
     <div class="card-head">
       <div>
-        <div class="overline">06 · Step18 Standardize</div>
-        <h2>步骤18 标准化 · Excel 属性表 &amp; DeepSeek CLI 对话标准化</h2>
+        <h2>步骤 18 · 属性标准化</h2>
         <div class="sub" id="stdStatusHint">尚未生成(请先运行步骤17 标注)</div>
       </div>
       <div class="head-spacer"></div>
@@ -1857,32 +1856,51 @@
       <button id="s18Export" class="btn-ok" disabled>确认当前结果并导出交付</button>
     </div>
     <div class="card-body">
-      <!-- 主流程 0：DeepSeek 风格上下结构对话标准化（Excel工作表 & 唯一值对比内嵌于对话流） -->
-      <section class="s18-box s18-dsh-shell" id="s18ExcelWorkspace" aria-label="DeepSeek风格步骤18对话标准化">
+      <section class="s18-box s18-dsh-shell" id="s18ExcelWorkspace" aria-label="标准化工作区">
         <div class="s18-dsh-topbar">
-          <div>
-            <h3 style="margin:0 0 3px;padding:0;background:none">步骤18 对话式标准化（DeepSeek Harness CLI）</h3>
-<div id="s18ChatSessionMeta" class="s18-help" style="margin:0">上下对话结构 · 可先让 CLI 给一轮建议，确认后再执行修改；支持同时修改多个或全部属性</div>
-          </div>
+          <nav class="s18-row" aria-label="跳转到标准化工作区">
+            <button type="button" class="btn-sm btn-ghost" data-s18-jump="s18QuickDesk">快速统一</button>
+            <button type="button" class="btn-sm btn-ghost" data-s18-jump="s18Sheet" hidden>商品明细</button>
+            <button type="button" class="btn-sm btn-ghost" data-s18-jump="s18ChatLog">AI 对话</button>
+          </nav>
           <div class="s18-row">
-            <span id="s18DshBadge" class="s18-plan-badge">DeepSeek CLI 检测中…</span>
-            <button id="s18RedefineProductType" type="button" class="btn-sm btn-ok" disabled title="基于全表已标准化属性一键归纳互斥的二级产品类型（大类 + 细分）并生成纠偏对比预览">一键归纳二级产品类型</button>
+            <button id="s18RedefineProductType" type="button" class="btn-sm btn-ghost" disabled title="按已标准化属性归纳产品大类和细分类型，先生成预览">归纳产品类型</button>
             <button id="s18ResumeClassification" type="button" class="btn-sm btn-ghost" hidden>恢复分类预览</button>
             <button id="s18GridRefresh" type="button" class="btn-sm btn-ghost">刷新表格</button>
-            <button id="s18ChatExpand" type="button" class="btn-sm btn-ghost" aria-pressed="false">放大对话</button>
-            <button id="s18ChatReset" type="button" class="btn-sm btn-ghost" title="清空当前对话并开启新会话">新建会话</button>
+            <button id="s18ChatExpand" type="button" class="btn-sm btn-ghost" aria-pressed="false">放大面板</button>
           </div>
         </div>
 
-        <!-- 上方：DeepSeek 风格纵向对话流（内含当前全量 Excel 工作表 + 每轮对话的唯一值对比与 Excel 变更预览） -->
-        <div id="s18ChatStream" class="s18-dsh-stream" aria-live="polite">
-          <!-- 置顶系统/助手卡片：当前全量 Excel 属性工作表 -->
-          <div class="s18-dsh-turn assistant is-sheet-turn">
-            <div class="s18-dsh-avatar">DS</div>
-            <div class="s18-dsh-bubble is-full">
+        <div id="s18ChatStream" class="s18-dsh-stream">
+          <div id="s18QuickDesk" hidden>
+            <aside class="s18-attr-list" aria-label="选择属性">
+              <input id="s18AttrSearch" type="search" class="s18-grid-search" placeholder="搜索属性名" aria-label="搜索属性名">
+              <div id="s18AttrFilters" class="s18-attr-filters"></div>
+              <div id="s18AttrQuickBar" class="s18-attr-quickbar"></div>
+            </aside>
+            <div id="s18AttrSugCard" class="s18-sug-card" hidden>
+              <div class="s18-row s18-between">
+                <strong id="s18AttrSugTitle">取值整理</strong>
+                <div class="s18-row">
+                  <button id="s18AttrSugCopy" type="button" class="btn-sm btn-ghost">复制建议到对话</button>
+                  <button id="s18AttrSugClose" type="button" class="btn-sm btn-ghost">收起</button>
+                </div>
+              </div>
+              <div id="s18AttrSugBody" class="s18-sug-body"></div>
+              <details class="s18-more-actions">
+                <summary>更多操作</summary>
+                <div class="s18-row">
+                  <button id="s18ValDeleteRows" type="button" class="btn-sm btn-ghost s18-btn-danger" disabled>删除勾选值所在商品行</button>
+                  <button id="s18AttrDeleteCol" type="button" class="btn-sm btn-ghost s18-btn-danger">删除整列属性</button>
+                </div>
+              </details>
+            </div>
+            <div id="s18PickAttr" class="s18-help">选择一个属性，查看原值并批量统一写法。</div>
+          </div>
+          <div id="s18Sheet" hidden>
               <div class="s18-row s18-between" style="margin-bottom:8px">
                 <div>
-                  <strong>当前全量 Excel 属性工作表</strong>
+                  <strong>商品明细</strong>
                   <span id="s18GridMeta" class="s18-help" style="margin:0 0 0 8px"></span>
                 </div>
                 <div class="s18-row">
@@ -1890,31 +1908,6 @@
                   <label class="s18-grid-toggle"><input type="checkbox" id="s18GridOnlyChanged"> 仅看本次预览变更行</label>
                   <button id="s18CopyAllSuggestions" type="button" class="btn-sm btn-ghost" title="将全部待清洗属性的标准化建议一键追加到下方输入框">复制全部待清洗建议</button>
                 </div>
-              </div>
-
-              <!-- 属性快选工作台：搜索/筛选全部属性及其唯一值数量，点击即可展开唯一值工作区 -->
-              <div id="s18QuickDesk" class="s18-quick-desk" hidden>
-                <div class="s18-row s18-between">
-                  <strong>属性快选</strong>
-                  <span class="s18-help" style="margin:0">查看全部属性与可统一的值，点击属性进入唯一值工作区</span>
-                </div>
-                <input id="s18AttrSearch" type="search" class="s18-grid-search" style="width:100%;margin:8px 0 4px" placeholder="搜索属性名…">
-                <div id="s18AttrFilters" class="s18-attr-filters"></div>
-                <div id="s18AttrQuickBar" class="s18-attr-quickbar"></div>
-              </div>
-
-              <!-- 点击属性名后展开的「属性与唯一值工作区」（唯一值多选 / ASIN链接 / 删列删行 / 复核 / 前后唯一值对比） -->
-              <div id="s18AttrSugCard" class="s18-sug-card" hidden>
-                <div class="s18-row s18-between">
-                  <strong id="s18AttrSugTitle">属性标准化建议</strong>
-                  <div class="s18-row">
-                    <button id="s18AttrDeleteCol" type="button" class="btn-sm btn-ghost s18-btn-danger" title="从工作区删除该整列属性（可在操作记录中回滚）">删除整列属性</button>
-                    <button id="s18AttrSugCopy" type="button" class="btn-sm btn-ok">一键复制到对话框</button>
-                    <button id="s18AttrSugClose" type="button" class="btn-sm btn-ghost">关闭</button>
-                  </div>
-                </div>
-                <p id="s18PickAttr" class="s18-help">在上方快选条或表格列头中点击一个属性，查看全部原值与可统一的值。</p>
-                <div id="s18AttrSugBody" class="s18-sug-body"></div>
               </div>
 
               <div id="s18ExcelWrap" class="s18-excel-wrap">
@@ -1926,23 +1919,26 @@
                 </table>
               </div>
               <div class="s18-excel-footer">
-                <span class="s18-help" style="margin:0">仅展示 ASIN、父ASIN、ASIN链接（可点击）及全部属性值；点击属性列头查看当前唯一值与标准化建议并一键复制到下方输入框；双击单元格可直接手改。</span>
+                <span class="s18-help" style="margin:0">点击列名统一全表取值，双击单元格单独修改。</span>
                 <div class="s18-row" id="s18GridPager"></div>
               </div>
-            </div>
           </div>
 
           <!-- 对话历史与每轮回答（内嵌：改动前后唯一值对比 + 变更行 Excel 表格 + 确认应用按钮） -->
-          <div id="s18ChatLog" class="s18-dsh-turns"></div>
+          <div id="s18ChatLog" class="s18-dsh-turns" aria-live="polite"></div>
         </div>
 
         <!-- 下方：DeepSeek 风格底部圆角输入框 -->
         <div class="s18-dsh-composer-wrap">
           <div class="s18-dsh-composer">
-<textarea id="s18ChatInput" placeholder="给 DeepSeek Harness CLI 发消息：先问「帮我看看哪些属性/取值需要标准化，先给一轮建议」；确认后回复「按上面执行」生成修改预览，再点确认应用（Ctrl+Enter 发送）…"></textarea>
+            <textarea id="s18ChatInput" aria-label="AI 对话" placeholder="需要判断含义时，可请 AI 先给建议。Ctrl + Enter 发送"></textarea>
             <div class="s18-dsh-composer-bar">
-              <span id="s18ChatStatus" class="s18-help" style="margin:0"></span>
               <div class="s18-row">
+                <span id="s18DshBadge" class="s18-help">检测 AI 助手…</span>
+                <span id="s18ChatStatus" role="status" class="s18-help" style="margin:0"></span>
+              </div>
+              <div class="s18-row">
+                <button id="s18ChatReset" type="button" class="btn-sm btn-ghost" title="清空当前对话并开启新会话">新建会话</button>
                 <button id="s18ChatClearInput" type="button" class="btn-sm btn-ghost">清空</button>
                 <button id="s18ChatSuggest" type="button" class="btn-sm btn-ghost" disabled title="让 DeepSeek CLI 先生成一轮标准化诊断建议（不改表、不生成修改预览）">先给建议</button>
                 <button id="s18ChatSend" type="button" class="btn-ok s18-dsh-send" disabled>发送 ↑</button>
@@ -1953,7 +1949,7 @@
       </section>
 
       <section id="s18Preview" class="s18-preview" aria-label="修改预览" tabindex="-1" hidden>
-        <h3>核对回滚/撤销预览</h3><div id="s18PreviewContent"></div>
+        <h3>核对修改</h3><div id="s18PreviewContent"></div>
         <div class="s18-row s18-between" style="margin-top:14px"><button id="s18Cancel" type="button" class="btn-sm btn-ghost">取消</button><button id="s18Apply" type="button" class="btn-ok">确认应用</button></div>
       </section>
       <div id="s18Message" class="s18-message" aria-live="polite" hidden></div>

@@ -849,7 +849,6 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       <div class="s18-row s18-between">
         ${asinPanelHtml}
         <button type="button" class="btn-sm btn-ghost" id="s18ValRejudge" title="结合属性填写说明、步骤 17 各轮标注、商品原文和图片逐行复核，需调用模型">AI 复核所选商品${selectedSugVals.size ? `（${matchedRows.length} 行）` : ""}</button>
-        <button type="button" class="btn-sm btn-ghost s18-btn-danger" id="s18ValDeleteRows" title="删除所选原值对应的整行商品（可在操作记录中回滚）">删除所选商品行</button>
       </div>
       ${baselineDiffHtml}
       <details class="s18-guidance" ${!suggested.length && sug.needs_fix ? "open" : ""}><summary>属性口径与建议</summary>
@@ -910,7 +909,6 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       const reqMsg = `复核「${activeSugAttr}」中取值为【${valsPreview}】的 ${rowsToCheck.length} 行商品，按属性填写说明核对步骤 17 各轮标注、原文和图片。`;
       sendDshChat(reqMsg, valsList);
     });
-    bodyEl.querySelector("#s18ValDeleteRows")?.addEventListener("click", deleteSelectedRows);
   }
 
   async function deleteSelectedRows() {
