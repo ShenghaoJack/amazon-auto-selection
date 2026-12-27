@@ -8,6 +8,7 @@ window.Step18Panel = (() => {
   let attrList = [], quickOnly = false, mergeTarget = "", gridRequest = 0;
 let chatPending = null, activeChatJobId = "", chatSending = false, chatPollTimer = null;
 const __s18SugAdopted = new Set();
+const __s18SugRejudge = new Set();
 const __s18SugEdits = new Map();
 const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一轮全面诊断并给出建议（mode 必须为 advise，不要改表、不要生成修改预览）：\n"
   + "1）逐属性检查全量唯一值：单位/写法格式不统一、同义或粒度混杂可归并、重复/异常取值、空值及「未明确」缺口，以及可能错判的取值；\n"
@@ -1205,12 +1206,22 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
 
   function resetS18SugState() {
     __s18SugAdopted.clear();
+    __s18SugRejudge.clear();
     __s18SugEdits.clear();
   }
 
   function refreshS18SugCount() {
     qa("#s18ChatLog .s18-sug-count").forEach(el => {
-      el.textContent = __s18SugAdopted.size ? `已勾选 ${__s18SugAdopted.size} 条建议` : "勾选/编辑后发送「采纳这些意见」";
+      const nMap = __s18SugAdopted.size;
+      const nRej = __s18SugRejudge.size;
+      if (nMap || nRej) {
+        const parts = [];
+        if (nMap) parts.push(`${nMap} 项映射`);
+        if (nRej) parts.push(`${nRej} 项逐行复核`);
+        el.textContent = `已勾选 ${parts.join(" · ")}`;
+      } else {
+        el.textContent = "勾选映射或逐行复核后发送「采纳这些意见」";
+      }
     });
   }
 
@@ -1245,16 +1256,19 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
       const ed = __s18SugEdits.get(key);
       const persistedAdopted = s.adopted === true;
       const rejudgeOnlyAdopted = persistedAdopted && s.adoption_stage === "rejudge_only";
-      const adoptedLabel = rejudgeOnlyAdopted ? "已采纳（先重判）" : "已采纳";
-      if (persistedAdopted) __s18SugAdopted.delete(key);
-      const adopted = !persistedAdopted && __s18SugAdopted.has(key);
-      const locked = persistedAdopted ? "disabled" : "";
+      const mapsLocked = persistedAdopted && !rejudgeOnlyAdopted;
+      const adoptedLabel = rejudgeOnlyAdopted ? "已复核（可继续采纳映射）" : "已采纳";
+      if (mapsLocked) __s18SugAdopted.delete(key);
+      if (persistedAdopted) __s18SugRejudge.delete(key);
+      const adopted = !mapsLocked && __s18SugAdopted.has(key);
+      const rejudgeChecked = !persistedAdopted && __s18SugRejudge.has(key);
+      const locked = mapsLocked ? "disabled" : "";
       const mapRows = ed.maps.length
         ? ed.maps.map((p, mi) => `<div class="s18-sug-map-row">
             <input data-s18-sug-map="${key}:${mi}:from" value="${esc(p.from)}" placeholder="旧值" aria-label="${esc(s.attribute)}旧值" ${locked}>
             <span>→</span>
             <input data-s18-sug-map="${key}:${mi}:to" value="${esc(p.to)}" placeholder="建议新值" aria-label="${esc(s.attribute)}建议新值" ${locked}>
-            ${persistedAdopted ? "" : `<button type="button" class="s18-sug-del" data-s18-sug-del-map="${key}:${mi}" title="删除该取值映射">×</button>`}
+            ${mapsLocked ? "" : `<button type="button" class="s18-sug-del" data-s18-sug-del-map="${key}:${mi}" title="删除该取值映射">×</button>`}
           </div>`).join("")
         : `<div class="s18-help" style="margin:0 0 3px">暂无取值映射，可在左侧建议文本中说明</div>`;
       const cellRows = ed.cell_edits.length
@@ -1262,24 +1276,31 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
             <input data-s18-sug-cell="${key}:${ci}:asin" value="${esc(ce.asin || ce.row_id)}" placeholder="ASIN / 行" aria-label="ASIN或行号" ${locked}>
             <span>→</span>
             <input data-s18-sug-cell="${key}:${ci}:value" value="${esc(ce.value)}" placeholder="建议值" aria-label="逐行建议值" ${locked}>
-            ${persistedAdopted ? "" : `<button type="button" class="s18-sug-del" data-s18-sug-del-cell="${key}:${ci}" title="删除该逐行修正">×</button>`}
+            ${mapsLocked ? "" : `<button type="button" class="s18-sug-del" data-s18-sug-del-cell="${key}:${ci}" title="删除该逐行修正">×</button>`}
           </div>`).join("")
         : "";
+      const rejudgeDesc = ed.rejudge_requests.map(r => {
+        const attrs = Array.isArray(r.attributes) ? r.attributes.join("、") : "";
+        return [attrs, r.scope || "", r.requirement || ""].filter(Boolean).join(" · ");
+      }).join("；").slice(0, 260);
       const rejudgeSummary = ed.rejudge_requests.length
-        ? `<div class="s18-help" style="margin-top:5px;color:#fbbf24">另需逐行多模态核查：${esc(ed.rejudge_requests.map(r => {
-            const attrs = Array.isArray(r.attributes) ? r.attributes.join("、") : "";
-            return [attrs, r.scope || "", r.requirement || ""].filter(Boolean).join(" · ");
-          }).join("；").slice(0, 260))}</div>`
+        ? `<div class="s18-sug-rejudge-box">
+            <label class="s18-sug-rejudge-check${persistedAdopted ? " is-locked" : ""}">
+              <input type="checkbox" data-s18-sug-rejudge="${key}" ${rejudgeChecked ? "checked" : ""} ${persistedAdopted ? "disabled" : ""}>
+              <span>${rejudgeOnlyAdopted ? "已完成逐行多模态复核" : "执行逐行多模态复核（仅异常/分歧行，跳过已映射值）"}</span>
+            </label>
+            <div class="s18-help" style="margin:2px 0 0;color:#fbbf24">${esc(rejudgeDesc)}</div>
+          </div>`
         : "";
-      return `<tr class="${persistedAdopted ? "is-adopted is-locked" : (adopted ? "is-adopted" : "")}" data-s18-sug-row="${key}" data-s18-sug-persisted="${persistedAdopted ? "1" : "0"}">
-        <td>${persistedAdopted
-          ? `<label class="s18-sug-check is-locked" title="${rejudgeOnlyAdopted ? "该建议已采纳；本轮只执行逐行重判，value_maps 尚未应用，重判后请再采纳新建议" : "该建议已采纳并应用，不可再次勾选"}"><input type="checkbox" checked disabled>${adoptedLabel}</label>`
-          : `<label class="s18-sug-check"><input type="checkbox" data-s18-sug-adopt="${key}" ${adopted ? "checked" : ""}>${adopted ? "已勾选" : "采纳"}</label>`}</td>
-        <td><div class="s18-sug-attr">${esc(s.attribute)} <span class="s18-sug-status ${persistedAdopted ? "adopted" : "pending"}">${persistedAdopted ? adoptedLabel : "未采纳"}</span></div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行</div></td>
-        <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="6" placeholder="该属性的诊断/规则/边界/人工确认点" ${persistedAdopted ? "readonly" : ""}>${esc(ed.text)}</textarea></td>
+      return `<tr class="${mapsLocked ? "is-adopted is-locked" : ((adopted || rejudgeChecked) ? "is-adopted" : "")}" data-s18-sug-row="${key}" data-s18-sug-persisted="${mapsLocked ? "1" : "0"}">
+        <td>${mapsLocked
+          ? `<label class="s18-sug-check is-locked" title="该建议已采纳并应用，不可再次勾选"><input type="checkbox" checked disabled>${adoptedLabel}</label>`
+          : `<label class="s18-sug-check" title="勾选后应用本行取值映射与逐行修正（不自动触发多模态重判）"><input type="checkbox" data-s18-sug-adopt="${key}" ${adopted ? "checked" : ""}>${adopted ? "已勾映射" : "采纳映射"}</label>`}</td>
+        <td><div class="s18-sug-attr">${esc(s.attribute)} <span class="s18-sug-status ${persistedAdopted ? "adopted" : "pending"}">${persistedAdopted ? adoptedLabel : "未采纳"}</span></div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行${ed.rejudge_requests.length ? " · 可复核" : ""}</div></td>
+        <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="6" placeholder="该属性的诊断/规则/边界/人工确认点" ${mapsLocked ? "readonly" : ""}>${esc(ed.text)}</textarea></td>
         <td>
           ${mapRows}
-          ${persistedAdopted ? "" : `<button type="button" class="s18-sug-add" data-s18-sug-add-map="${key}">＋ 添加取值映射</button>`}
+          ${mapsLocked ? "" : `<button type="button" class="s18-sug-add" data-s18-sug-add-map="${key}">＋ 添加取值映射</button>`}
           ${cellRows}
           ${rejudgeSummary}
         </td>
@@ -1298,37 +1319,48 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     </div>`;
   }
 
+  function _s18SelectedKeys() {
+    const keys = new Set([...__s18SugAdopted, ...__s18SugRejudge]);
+    return [...keys].map(k => {
+      const [ti, si] = k.split(":").map(Number);
+      return { ti, si, k };
+    }).sort((a, b) => a.ti - b.ti || a.si - b.si);
+  }
+
   function collectS18AdoptedSuggestions() {
     const msgs = gridData?.chat?.messages || [];
     const out = [];
-    [...__s18SugAdopted].map(k => {
-      const [ti, si] = k.split(":").map(Number);
-      return { ti, si, k };
-    }).sort((a, b) => a.ti - b.ti || a.si - b.si).forEach(({ ti, si, k }) => {
+    _s18SelectedKeys().forEach(({ ti, si, k }) => {
       const m = msgs[ti];
       const s = m && Array.isArray(m.suggestions) ? m.suggestions[si] : null;
       const ed = __s18SugEdits.get(k);
       if (!s || !ed) return;
+      const wantMaps = __s18SugAdopted.has(k);
+      const wantRejudge = __s18SugRejudge.has(k);
       const maps = {};
-      ed.maps.forEach(p => {
-        const from = String(p.from || "").trim();
-        const to = String(p.to || "").trim();
-        if (from === to) return;
-        maps[from === "(空)" ? "" : from] = to;
-      });
-      const cellEdits = ed.cell_edits.filter(ce => String(ce.value || "").trim() !== "" && String(ce.asin || ce.row_id || "").trim()).map(ce => ({
-        asin: String(ce.asin || "").trim().toUpperCase(),
-        row_id: String(ce.row_id || "").trim(),
-        attribute: String(ce.attribute || s.attribute || "").trim(),
-        value: String(ce.value || "").trim(),
-        reason: String(ce.reason || "").trim(),
-      }));
+      if (wantMaps) {
+        ed.maps.forEach(p => {
+          const from = String(p.from || "").trim();
+          const to = String(p.to || "").trim();
+          if (from === to) return;
+          maps[from === "(空)" ? "" : from] = to;
+        });
+      }
+      const cellEdits = wantMaps
+        ? ed.cell_edits.filter(ce => String(ce.value || "").trim() !== "" && String(ce.asin || ce.row_id || "").trim()).map(ce => ({
+          asin: String(ce.asin || "").trim().toUpperCase(),
+          row_id: String(ce.row_id || "").trim(),
+          attribute: String(ce.attribute || s.attribute || "").trim(),
+          value: String(ce.value || "").trim(),
+          reason: String(ce.reason || "").trim(),
+        }))
+        : [];
       out.push({
         attribute: s.attribute,
         text: String(ed.text || "").trim(),
         value_maps: maps,
         cell_edits: cellEdits,
-        rejudge_requests: ed.rejudge_requests || [],
+        rejudge_requests: wantRejudge ? (ed.rejudge_requests || []) : [],
       });
     });
     return out;
@@ -1337,35 +1369,39 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
   function collectS18AdoptMarks() {
     const msgs = gridData?.chat?.messages || [];
     const out = [];
-    [...__s18SugAdopted].map(k => {
-      const [ti, si] = k.split(":").map(Number);
-      return { ti, si, k };
-    }).sort((a, b) => a.ti - b.ti || a.si - b.si).forEach(({ ti, si, k }) => {
+    _s18SelectedKeys().forEach(({ ti, si, k }) => {
       const m = msgs[ti];
       const s = m && Array.isArray(m.suggestions) ? m.suggestions[si] : null;
       const ed = __s18SugEdits.get(k);
-      if (!s || !ed || s.adopted === true) return;
+      const mapsLocked = s && s.adopted === true && s.adoption_stage !== "rejudge_only";
+      if (!s || !ed || mapsLocked) return;
+      const wantMaps = __s18SugAdopted.has(k);
+      const wantRejudge = __s18SugRejudge.has(k);
       const maps = {};
-      ed.maps.forEach(p => {
-        const from = String(p.from || "").trim();
-        const to = String(p.to || "").trim();
-        if (from === to) return;
-        maps[from === "(空)" ? "" : from] = to;
-      });
-      const cellEdits = ed.cell_edits.filter(ce => String(ce.value || "").trim() !== "" && String(ce.asin || ce.row_id || "").trim()).map(ce => ({
-        asin: String(ce.asin || "").trim().toUpperCase(),
-        row_id: String(ce.row_id || "").trim(),
-        attribute: String(ce.attribute || s.attribute || "").trim(),
-        value: String(ce.value || "").trim(),
-        reason: String(ce.reason || "").trim(),
-      }));
+      if (wantMaps) {
+        ed.maps.forEach(p => {
+          const from = String(p.from || "").trim();
+          const to = String(p.to || "").trim();
+          if (from === to) return;
+          maps[from === "(空)" ? "" : from] = to;
+        });
+      }
+      const cellEdits = wantMaps
+        ? ed.cell_edits.filter(ce => String(ce.value || "").trim() !== "" && String(ce.asin || ce.row_id || "").trim()).map(ce => ({
+          asin: String(ce.asin || "").trim().toUpperCase(),
+          row_id: String(ce.row_id || "").trim(),
+          attribute: String(ce.attribute || s.attribute || "").trim(),
+          value: String(ce.value || "").trim(),
+          reason: String(ce.reason || "").trim(),
+        }))
+        : [];
       out.push({
         turn: ti,
         suggestion: si,
         text: String(ed.text || "").trim(),
         value_maps: maps,
         cell_edits: cellEdits,
-        rejudge_requests: ed.rejudge_requests || [],
+        rejudge_requests: wantRejudge ? (ed.rejudge_requests || []) : [],
       });
     });
     return out;
@@ -1392,11 +1428,11 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     const gaps = [];
     const source = gridData?.suggestions || {};
     for (const item of adopted) {
-      if ((item.rejudge_requests || []).length) continue;
+      const maps = item.value_maps || {};
+      if (!Object.keys(maps).length) continue;
       const attr = String(item.attribute || "");
       const g = source[attr];
       if (!g || !Array.isArray(g.unique_values) || !g.unique_values.length) continue;
-      const maps = item.value_maps || {};
       const froms = new Set(Object.keys(maps).map(x => String(x).trim()).filter(Boolean));
       const atoms = new Set(["未明确"]);
       for (const value of Object.values(maps)) {
@@ -1617,6 +1653,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
         }
         if (String(res.mode || "").toLowerCase() === "apply" || res.proposal) {
           __s18SugAdopted.clear();
+          __s18SugRejudge.clear();
         }
         chatPending = res.proposal ? {
           id: res.proposal.id,
@@ -1669,9 +1706,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     }
     const wantsModify = !fromButton && /采纳|采用|应用|执行|按上面|按所选|按勾选|确认|改表|修改|处理|建议表|选中/.test(msg);
     if (adopted.length && wantsModify) {
-      // 本轮若带重判，实际只会执行重判，value_maps 不生效，覆盖校验会误报。
-      const hasRejudge = adopted.some(item => (item.rejudge_requests || []).length);
-      const gaps = hasRejudge ? [] : s18CoverageGaps(adopted);
+      const gaps = s18CoverageGaps(adopted);
       if (gaps.length) {
         const lines = gaps.slice(0, 10).map(g => {
           const vals = g.missing.slice(0, 10).map(m => `${m.value}×${m.count}`).join("；");
@@ -1844,11 +1879,20 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
           return;
         }
         const chk = e.target && e.target.matches && e.target.matches("[data-s18-sug-adopt]") ? e.target : null;
-        if (!chk) return;
-        const key = chk.getAttribute("data-s18-sug-adopt");
-        if (chk.checked) __s18SugAdopted.add(key); else __s18SugAdopted.delete(key);
-        const row = chk.closest("tr[data-s18-sug-row]");
-        if (row) row.classList.toggle("is-adopted", chk.checked);
+        if (chk) {
+          const key = chk.getAttribute("data-s18-sug-adopt");
+          if (chk.checked) __s18SugAdopted.add(key); else __s18SugAdopted.delete(key);
+          const row = chk.closest("tr[data-s18-sug-row]");
+          if (row) row.classList.toggle("is-adopted", __s18SugAdopted.has(key) || __s18SugRejudge.has(key));
+          refreshS18SugCount();
+          return;
+        }
+        const rchk = e.target && e.target.matches && e.target.matches("[data-s18-sug-rejudge]") ? e.target : null;
+        if (!rchk) return;
+        const rkey = rchk.getAttribute("data-s18-sug-rejudge");
+        if (rchk.checked) __s18SugRejudge.add(rkey); else __s18SugRejudge.delete(rkey);
+        const rrow = rchk.closest("tr[data-s18-sug-row]");
+        if (rrow) rrow.classList.toggle("is-adopted", __s18SugAdopted.has(rkey) || __s18SugRejudge.has(rkey));
         refreshS18SugCount();
       });
       chatLogEl.addEventListener("click", e => {

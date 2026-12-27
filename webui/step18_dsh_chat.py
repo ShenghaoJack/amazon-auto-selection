@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -1303,7 +1304,7 @@ def _build_dsh_prompt(
         '  "rejudge_requests": [\n'
         '    {\n'
         '      "attributes": ["属性名1"],\n'
-        '      "scope": "disagreements | unknowns | all | explicit",\n'
+        '      "scope": "disagreements | unknowns | explicit（严禁轻易用 all 全表重判，默认仅对分歧/未知/具体异常行提重判）",\n'
         '      "row_ids": ["仅 scope=explicit 时可选填写"],\n'
         '      "asins": ["仅 scope=explicit 时可选填写"],\n'
         '      "requirement": "结合标题、五点描述和图片链接（主图+全部附图）重新判定的具体要求"\n'
@@ -1396,23 +1397,77 @@ def _build_multimodal_rejudge_prompt(
     )
 
 
+_REJUDGE_ATTR_CHUNK_SIZE = 10
+_REJUDGE_NET_RETRY_DELAYS = (2.0, 5.0)
+_REJUDGE_TRANSIENT_MARKERS = (
+    "timeout",
+    "timed out",
+    "readtimeout",
+    "connecttimeout",
+    "超时",
+    "connection",
+    "connecterror",
+    "ssl",
+    "eof",
+    "reset by peer",
+    "broken pipe",
+    "remoteprotocol",
+    "server disconnected",
+    "temporarily unavailable",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "502",
+    "503",
+    "504",
+    "429",
+    "rate limit",
+    "too many requests",
+)
+
+
+def _is_transient_rejudge_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    msg = f"{type(exc).__name__} {exc}".lower()
+    if any(code in msg for code in ("401", "403", "invalid_api_key", "unauthorized", "forbidden")):
+        return False
+    return any(marker in msg for marker in _REJUDGE_TRANSIENT_MARKERS)
+
+
 def _call_vision_with_fallback(client: Any, prompt: str, urls: list[str]) -> Any:
-    """Invoke LLMClient.vision with all split image URLs, gracefully reducing image count on 400."""
-    if not urls:
-        return client.chat_json(prompt, temperature=0.1, max_tokens=2000)
-    try:
-        return client.vision(prompt, urls, temperature=0.1, max_tokens=2500, detail="low", max_images=None)
-    except Exception as first_exc:
-        if len(urls) <= 1 or "400" not in str(first_exc):
-            raise
-        for cap in (6, 4, 2, 1):
-            if cap >= len(urls):
-                continue
-            try:
-                return client.vision(prompt, urls[:cap], temperature=0.1, max_tokens=2500, detail="low", max_images=cap)
-            except Exception:
-                continue
-        raise first_exc
+    """Invoke LLMClient.vision with all split image URLs, reducing image count on 400 and retrying transient network errors."""
+    def _invoke_once() -> Any:
+        if not urls:
+            return client.chat_json(prompt, temperature=0.1, max_tokens=4000)
+        try:
+            return client.vision(prompt, urls, temperature=0.1, max_tokens=4000, detail="low", max_images=None)
+        except Exception as first_exc:
+            if len(urls) <= 1 or "400" not in str(first_exc):
+                raise
+            for cap in (6, 4, 2, 1):
+                if cap >= len(urls):
+                    continue
+                try:
+                    return client.vision(prompt, urls[:cap], temperature=0.1, max_tokens=4000, detail="low", max_images=cap)
+                except Exception:
+                    continue
+            raise first_exc
+
+    last_exc: Exception | None = None
+    attempts = len(_REJUDGE_NET_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            return _invoke_once()
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= len(_REJUDGE_NET_RETRY_DELAYS) or not _is_transient_rejudge_error(exc):
+                raise
+            delay = _REJUDGE_NET_RETRY_DELAYS[attempt]
+            if delay > 0:
+                time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _execute_multimodal_rejudge(
@@ -1423,6 +1478,7 @@ def _execute_multimodal_rejudge(
     config_values: dict | None,
     progress: Callable[[str], None] | None = None,
     vision_client: Any = None,
+    skip_mapped_values: dict[str, set[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Execute row-by-row multimodal (标题 + 五点 + 拆分后的全部图片链接) rejudge for dsh_chat."""
     valid_attrs = {a["name"]: a for a in (current.get("attributes") or [])}
@@ -1482,11 +1538,22 @@ def _execute_multimodal_rejudge(
 
         for er in target_rows:
             rid = str(er["row_id"])
-            attr_list, req_list = tasks.setdefault(rid, ([], []))
+            rattrs = er.get("attributes") or {}
+            # 方案A：若本轮同时带 value_maps，自动跳过已被用户明确映射的旧值（仅对非 explicit 范围生效）
+            effective_attrs = []
             for a in req_attrs:
+                if scope != "explicit" and skip_mapped_values and a in skip_mapped_values:
+                    cur_val = str((rattrs.get(a) or {}).get("value") or "").strip()
+                    if cur_val in skip_mapped_values[a]:
+                        continue
+                effective_attrs.append(a)
+            if not effective_attrs:
+                continue
+            attr_list, req_list = tasks.setdefault(rid, ([], []))
+            for a in effective_attrs:
                 if a not in attr_list:
                     attr_list.append(a)
-            scoped = f"【{'、'.join(req_attrs)}】{requirement}"
+            scoped = f"【{'、'.join(effective_attrs)}】{requirement}"
             if scoped not in req_list:
                 req_list.append(scoped)
 
@@ -1510,38 +1577,53 @@ def _execute_multimodal_rejudge(
     def _run_one(rid: str, attr_names: list[str], reqs: list[str]) -> tuple[str, list[dict[str, Any]], str]:
         erow = ev_by_id[rid]
         urls = list((erow.get("images") or {}).get("image_urls") or [])
-        metas = [valid_attrs[a] for a in attr_names]
-        prompt = _build_multimodal_rejudge_prompt(erow, metas, "；".join(reqs), len(urls), text_limits=dyn_limits)
-        out = _call_vision_with_fallback(client, prompt, urls)
-        if isinstance(out, str):
-            out = extract_json_object(out) or {}
-        if not isinstance(out, dict):
-            return rid, [], "多模态返回格式非 JSON"
-        attrs_out = out.get("attributes") if isinstance(out.get("attributes"), dict) else out
+        chunks = [
+            attr_names[i:i + _REJUDGE_ATTR_CHUNK_SIZE]
+            for i in range(0, len(attr_names), _REJUDGE_ATTR_CHUNK_SIZE)
+        ]
         edits: list[dict[str, Any]] = []
-        for aname in attr_names:
-            val_obj = attrs_out.get(aname)
-            if isinstance(val_obj, dict):
-                new_val = cell_value(val_obj.get("value")).strip()
-                src = str(val_obj.get("source") or "标题+五点+图片").strip()
-                basis = str(val_obj.get("basis") or "标题+五点+图片综合核查").strip()
-            elif isinstance(val_obj, str):
-                new_val = val_obj.strip()
-                src = "标题+五点+图片"
-                basis = "标题+五点+图片综合核查"
-            else:
+        chunk_errs: list[str] = []
+        for chunk_attrs in chunks:
+            chunk_set = set(chunk_attrs)
+            chunk_reqs = [r for r in reqs if any(a in r for a in chunk_set)] or reqs
+            metas = [valid_attrs[a] for a in chunk_attrs]
+            prompt = _build_multimodal_rejudge_prompt(
+                erow, metas, "；".join(chunk_reqs), len(urls), text_limits=dyn_limits,
+            )
+            try:
+                out = _call_vision_with_fallback(client, prompt, urls)
+            except Exception as exc:
+                chunk_errs.append(f"分片({chunk_attrs[0]}等{len(chunk_attrs)}项)调用失败: {exc}")
                 continue
-            if new_val:
-                edits.append({
-                    "row_id": rid,
-                    "asin": erow.get("asin") or "",
-                    "attribute": aname,
-                    "value": new_val,
-                    "source": src,
-                    "reason": basis,
-                    "_origin": "multimodal_rejudge",
-                })
-        return rid, edits, ""
+            if isinstance(out, str):
+                out = extract_json_object(out) or {}
+            if not isinstance(out, dict):
+                chunk_errs.append(f"分片({chunk_attrs[0]}等{len(chunk_attrs)}项)返回非JSON")
+                continue
+            attrs_out = out.get("attributes") if isinstance(out.get("attributes"), dict) else out
+            for aname in chunk_attrs:
+                val_obj = attrs_out.get(aname)
+                if isinstance(val_obj, dict):
+                    new_val = cell_value(val_obj.get("value")).strip()
+                    src = str(val_obj.get("source") or "标题+五点+图片").strip()
+                    basis = str(val_obj.get("basis") or "标题+五点+图片综合核查").strip()
+                elif isinstance(val_obj, str):
+                    new_val = val_obj.strip()
+                    src = "标题+五点+图片"
+                    basis = "标题+五点+图片综合核查"
+                else:
+                    continue
+                if new_val:
+                    edits.append({
+                        "row_id": rid,
+                        "asin": erow.get("asin") or "",
+                        "attribute": aname,
+                        "value": new_val,
+                        "source": src,
+                        "reason": basis,
+                        "_origin": "multimodal_rejudge",
+                    })
+        return rid, edits, "；".join(chunk_errs)
 
     with ThreadPoolExecutor(max_workers=min(6, max(1, total))) as pool:
         futs = {
@@ -1555,7 +1637,7 @@ def _execute_multimodal_rejudge(
                 _, edits, err = fut.result()
                 if err:
                     warnings.append({"attribute": "-", "reason": f"行 {rid} 多模态核查异常：{err}"})
-                else:
+                if edits:
                     generated_edits.extend(edits)
             except Exception as exc:
                 warnings.append({"attribute": "-", "reason": f"行 {rid} 多模态核查失败：{exc}"})
@@ -2085,8 +2167,24 @@ def run_dsh_chat_turn(
             }
         else:
             extra_warnings: list[dict[str, str]] = []
+            rejudge_edits: list[dict[str, Any]] = []
             rejudge_reqs = parsed.get("rejudge_requests")
+            has_user_maps = bool(
+                parsed.get("atom_maps")
+                or parsed.get("value_maps")
+                or parsed.get("cell_edits")
+                or parsed.get("delete_rows")
+            )
             if isinstance(rejudge_reqs, list) and rejudge_reqs:
+                # 收集用户本轮已明确指定映射的旧值，重判自动跳过这些行，避免浪费多模态调用或与映射打架
+                skip_mapped: dict[str, set[str]] = {}
+                raw_vm = parsed.get("value_maps")
+                if isinstance(raw_vm, dict):
+                    for aname, mp in raw_vm.items():
+                        if isinstance(mp, dict):
+                            keys = {str(k or "").strip() for k, v in mp.items() if str(k or "").strip() != str(v or "").strip()}
+                            if keys:
+                                skip_mapped[str(aname)] = keys
                 rejudge_edits, extra_warnings = _execute_multimodal_rejudge(
                     current,
                     rejudge_reqs,
@@ -2094,43 +2192,49 @@ def run_dsh_chat_turn(
                     config_values=config_values,
                     progress=progress,
                     vision_client=vision_client,
+                    skip_mapped_values=skip_mapped or None,
                 )
                 if int(load_dsh_chat_state(workspace).get("generation") or 0) != start_generation:
                     return _reset_response()
-                # 2026-12-25 用户口径「先重判、后映射」：同一轮里如果带
-                # rejudge_requests，就只执行多模态逐行重判；本轮模型返回的
-                # value_maps / 手工 cell_edits 一律先不应用（避免重判结果覆盖
-                # 已采纳映射，也避免把基于重判前旧唯一值的映射套到新值上）。
-                # 用户确认重判预览应用后，应重新要一轮针对最新唯一值的映射建议。
-                # 这种只重判轮还没有应用用户采纳的 value_maps，不能把建议当成
-                # “已应用映射”；但用户确实已经勾选采纳，必须持久化采纳标记，
-                # 否则任务结束/刷新后这些建议又会全部显示成「未采纳」。
-                # adoption_stage=rejudge_only 让 UI 明确显示这是“已采纳·先重判”。
-                rejudge_only = True
-                if rejudge_values is not None:
-                    if not rejudge_edits:
-                        raise ValueError("所选商品均未返回有效判定，已保留原值。请检查模型设置和服务状态。")
-                    reply = f"「{name}」共复核 {len(selected_rows)} 行，已返回 {len(rejudge_edits)} 行判定。"
-                    if len(rejudge_edits) < len(selected_rows):
-                        reply += "未返回判定的行保留原值。"
+                if not has_user_maps:
+                    # 仅勾了逐行多模态复核（可跨多个属性批量先重判）：生成纯重判预览，不锁定后续映射采纳
+                    rejudge_only = True
+                    if rejudge_values is not None:
+                        if not rejudge_edits:
+                            raise ValueError("所选商品均未返回有效判定，已保留原值。请检查模型设置和服务状态。")
+                        reply = f"「{name}」共复核 {len(selected_rows)} 行，已返回 {len(rejudge_edits)} 行判定。"
+                        if len(rejudge_edits) < len(selected_rows):
+                            reply += "未返回判定的行保留原值。"
+                    else:
+                        reply = f"已完成 {len(rejudge_edits)} 项逐行多模态复核（未修改映射）。请先核对本次复核结果，确认后再应用映射。"
+                    parsed = {
+                        "mode": "apply",
+                        "reply": reply,
+                        "value_maps": {},
+                        "cell_edits": rejudge_edits,
+                        "delete_rows": [],
+                        "rejudge_requests": [],
+                    }
                 else:
-                    reply = "本轮只复核商品，尚未批量统一原值。请先核对本次结果，再按最新取值生成统一建议。"
-                parsed = {
-                    "mode": "apply",
-                    "reply": reply,
-                    "value_maps": {},
-                    "cell_edits": rejudge_edits,
-                    "delete_rows": [],
-                    "rejudge_requests": [],
-                }
+                    # 方案A：同轮同时采纳了映射与逐行复核 → 保留用户的全部 value_maps/cell_edits，
+                    # 并把非冲突的逐行复核结果合并到同一份预览中（compile_dsh_proposal 内置冲突保护）。
+                    merged_edits = list(parsed.get("cell_edits") or []) + list(rejudge_edits)
+                    parsed = {
+                        **parsed,
+                        "mode": "apply",
+                        "cell_edits": merged_edits,
+                        "rejudge_requests": [],
+                    }
             compiled = compile_dsh_proposal(workspace, current, msg, parsed, job_id=job_id)
-            if rejudge_only:
-                by_row = {r["row_id"]: r["attributes"] for r in evidence_bundle["rows"]}
+            if rejudge_edits:
+                by_row = {r["row_id"]: r["attributes"] for r in (evidence_bundle or {}).get("rows") or []}
                 reasons = {(e["row_id"], e["attribute"]): e["reason"] for e in rejudge_edits}
                 for change in compiled["cell_preview"]:
                     rid, attr = change["row_id"], change["attribute"]
-                    change["step17_rounds"] = round_summary(by_row[rid][attr])
-                    change["rejudge_basis"] = reasons[rid, attr]
+                    if (rid, attr) in reasons:
+                        if rid in by_row and attr in by_row[rid]:
+                            change["step17_rounds"] = round_summary(by_row[rid][attr])
+                        change["rejudge_basis"] = reasons[rid, attr]
             compiled.setdefault("suggestions", [])
             if extra_warnings:
                 compiled["warnings"] = [*(compiled.get("warnings") or []), *extra_warnings]

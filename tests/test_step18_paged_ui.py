@@ -64,16 +64,13 @@ def test_paged_preview_filters_across_pages_and_applies_selection():
               }});
               window.Step18Panel.load();
             }''')
-            header = page.locator('[data-grid-attr="材质"]')
-            assert "31 种值" in header.inner_text()
-            header.click()
+            assert page.locator("#s18Sheet").is_hidden()
+            assert page.locator('[data-s18-jump="s18Sheet"]').is_hidden()
+            page.locator('[data-quick-attr="材质"]').click()
             values = page.locator("#s18AttrSugBody .s18-sug-chip")
             assert values.count() == 31
             assert "(空) ×1" in values.first.inner_text()
             assert "样本30 ×1" in values.last.inner_text()
-            page.locator("#s18GridSearch").fill("样本30")
-            assert page.locator("#s18ExcelBody tr").count() == 1
-            assert values.count() == 31
             page.locator("#s18RedefineProductType").click()
             page.locator("#s18ChangeRows").wait_for()
             resume = page.locator("#s18ResumeClassification")
@@ -280,16 +277,10 @@ def test_panel_rejudge_scope_and_refresh_guards():
             for text in ("容量以升计", "第1次=2 L / 第2次=3 L / 第3次=3 L", "标牌为 3L"):
                 expect(evidence).to_contain_text(text)
 
-            # The summary has advanced but the visible table still shows the old data.
-            cell = page.locator('[data-cell-row="1"]')
-            cell.dblclick()
-            editor = page.locator(".s18-cell-editor")
-            editor.fill("10L")
+            # 全量商品明细表已按要求隐藏，刷新后状态正常更新到 V2
+            assert page.locator("#s18Sheet").is_hidden()
             page.evaluate("() => {window.version='V2'; return Step18Panel.load()}")
             expect(page.locator("#stdStatusHint")).to_contain_text("V2")
-            editor.press("Enter")
-            cell.dblclick()
-            expect(editor).to_have_count(0)
             assert page.evaluate("unexpected") == []
         finally:
             browser.close()

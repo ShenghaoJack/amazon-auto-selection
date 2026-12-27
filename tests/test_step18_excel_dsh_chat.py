@@ -626,13 +626,16 @@ def test_value_button_scopes_model_and_uses_original_votes_after_manual_edit(tmp
 
 
 def test_dsh_chat_rejudge_runs_as_separate_phase_from_value_maps(tmp_path: Path):
-    """先重判后映射：同一轮响应同时带两者时，只生成重判预览，不套用旧 value_maps。"""
+    """方案A：同轮同时勾选映射与重判时，既保留用户编辑的 value_maps，又执行非冲突行重判；
+    仅勾选多属性重判（无 value_maps）时，批量先重判多个属性。"""
     ws = _make_workspace(tmp_path)
     state = ws.open()
     base = state["version"]
+    vision_calls: list[str] = []
 
     class Vision:
         def vision(self, prompt, image_urls, **kwargs):
+            vision_calls.append(prompt)
             return {"attributes": {"材质": {"value": "陶瓷", "source": "标题+五点+图片",
                                              "basis": "图片显示陶瓷"}}}
 
@@ -641,16 +644,22 @@ def test_dsh_chat_rejudge_runs_as_separate_phase_from_value_maps(tmp_path: Path)
 
     def fake_dsh(prompt, *, session_id=None, cwd=None, config_values=None):
         return {
-            "session_id": "session-mm-split",
+            "session_id": "session-mm-plan-a",
             "usage": {},
             "text": json.dumps({
                 "mode": "apply",
                 "reply": "同时收到映射与重判",
                 "value_maps": {"水箱容量": {"2500ml": "2.5L"}},
-                "rejudge_requests": [{
-                    "attributes": ["材质"], "scope": "explicit", "row_ids": ["1"],
-                    "requirement": "结合图片重新判定材质",
-                }],
+                "rejudge_requests": [
+                    {
+                        "attributes": ["材质"], "scope": "explicit", "row_ids": ["1"],
+                        "requirement": "结合图片重新判定材质",
+                    },
+                    {
+                        "attributes": ["水箱容量"], "scope": "all",
+                        "requirement": "核查水箱容量（已被 value_maps 映射的 2500ml 应自动跳过）",
+                    },
+                ],
             }, ensure_ascii=False),
         }
 
@@ -658,16 +667,107 @@ def test_dsh_chat_rejudge_runs_as_separate_phase_from_value_maps(tmp_path: Path)
         ws, "执行已采纳建议", expected_version=base,
         runner=fake_dsh, vision_client=Vision(),
     )
-    # 只有重判结果进入本轮预览（第1行材质 304不锈钢→陶瓷）
     assert out["mode"] == "apply"
-    assert out["changed_cells"] == 1
-    assert out["cell_preview"][0]["attribute"] == "材质"
-    assert out["cell_preview"][0]["after"] == "陶瓷"
-    # 同轮的 value_maps 不得在同一轮生效（第2行水箱容量仍是原值）
-    assert not any(d["attribute"] == "水箱容量" for d in out["unique_value_diff"])
+    # 既保留水箱容量的 value_maps，又包含第 1 行材质重判结果
+    assert out["changed_cells"] == 2
+    by_attr = {(c["row_id"], c["attribute"]): c["after"] for c in out["cell_preview"]}
+    assert by_attr[("1", "材质")] == "陶瓷"
+    assert by_attr[("2", "水箱容量")] == "2.5L"
+    assert any(d["attribute"] == "水箱容量" for d in out["unique_value_diff"])
     applied = ws.apply(out["proposal"]["id"], base)
     assert applied["rows"][0]["attributes"]["材质"]["value"] == "陶瓷"
-    assert applied["rows"][1]["attributes"]["水箱容量"]["value"] == "2500ml"
+    assert applied["rows"][1]["attributes"]["水箱容量"]["value"] == "2.5L"
+
+
+def test_dsh_chat_multi_attribute_rejudge_only_batch(tmp_path: Path):
+    """方案A：不勾映射、跨多个属性勾选逐行多模态复核时，一次批量先重判多个属性。"""
+    ws = _make_workspace(tmp_path)
+    base = ws.open()["version"]
+
+    class Vision:
+        def vision(self, prompt, image_urls, **kwargs):
+            return {"attributes": {
+                "材质": {"value": "陶瓷", "source": "标题+五点+图片", "basis": "图见陶瓷"},
+                "水箱容量": {"value": "3L", "source": "标题+五点+图片", "basis": "图见3L"},
+            }}
+
+        def chat_json(self, prompt, **kwargs):
+            return self.vision(prompt, [])
+
+    def fake_dsh(prompt, *, session_id=None, cwd=None, config_values=None):
+        return {
+            "session_id": "session-mm-multi",
+            "usage": {},
+            "text": json.dumps({
+                "mode": "apply",
+                "reply": "多属性先重判",
+                "value_maps": {},
+                "rejudge_requests": [
+                    {"attributes": ["材质"], "scope": "explicit", "row_ids": ["1"], "requirement": "核查材质"},
+                    {"attributes": ["水箱容量"], "scope": "explicit", "row_ids": ["1"], "requirement": "核查容量"},
+                ],
+            }, ensure_ascii=False),
+        }
+
+    out = run_dsh_chat_turn(
+        ws, "执行多属性复核", expected_version=base,
+        runner=fake_dsh, vision_client=Vision(),
+    )
+    assert out["mode"] == "apply"
+    by_attr = {(c["row_id"], c["attribute"]): c["after"] for c in out["cell_preview"]}
+    assert by_attr[("1", "材质")] == "陶瓷"
+    assert by_attr[("1", "水箱容量")] == "3L"
+
+
+def test_multimodal_rejudge_chunks_attributes_by_ten():
+    """单行勾选超过 10 个属性时，按每组 10 个属性自动分片调用，防止输出撞 max_tokens 截断。"""
+    from webui.step18_dsh_chat import _execute_multimodal_rejudge
+
+    attr_names = [f"属性{i:02d}" for i in range(1, 26)]
+    current = {
+        "attributes": [{"name": a, "hint": f"{a}说明"} for a in attr_names],
+    }
+    evidence_bundle = {
+        "rows": [{
+            "row_id": "1",
+            "asin": "B0TEST0001",
+            "title": "Demo Product",
+            "bullets": "Feature A",
+            "images": {"image_urls": ["https://example.com/1.jpg"]},
+            "attributes": {a: {"value": "旧值", "agree": False} for a in attr_names},
+        }],
+    }
+    call_sizes: list[int] = []
+    seen_max_tokens: list[int] = []
+
+    class ChunkVision:
+        def vision(self, prompt, image_urls, **kwargs):
+            seen_max_tokens.append(kwargs.get("max_tokens", 0))
+            matched = [a for a in attr_names if f"「{a}」" in prompt or f"- {a}" in prompt or f'"{a}"' in prompt]
+            call_sizes.append(len(matched))
+            return {
+                "attributes": {
+                    a: {"value": f"新值_{a}", "source": "标题+五点+图片", "basis": f"{a}核查通过"}
+                    for a in matched
+                }
+            }
+
+        def chat_json(self, prompt, **kwargs):
+            return self.vision(prompt, [], **kwargs)
+
+    edits, warnings = _execute_multimodal_rejudge(
+        current,
+        [{"attributes": attr_names, "scope": "explicit", "row_ids": ["1"], "requirement": "全量核查"}],
+        evidence_bundle=evidence_bundle,
+        config_values={},
+        vision_client=ChunkVision(),
+    )
+    assert warnings == []
+    # 25 个属性按 10 + 10 + 5 自动分成 3 次调用，每次 max_tokens=4000，25 项全部无截断返回
+    assert call_sizes == [10, 10, 5]
+    assert seen_max_tokens == [4000, 4000, 4000]
+    assert len(edits) == 25
+    assert {e["attribute"] for e in edits} == set(attr_names)
 
 
 def test_dsh_chat_rejudge_cannot_override_explicit_value_map(tmp_path: Path):
@@ -1099,8 +1199,8 @@ def test_dsh_chat_rejudge_round_persists_adopted_mark(tmp_path: Path):
         else:
             payload = {
                 "mode": "apply",
-                "reply": "收到采纳建议",
-                "value_maps": {"水箱容量": {"2500ml": "2.5L"}},
+                "reply": "收到仅复核请求",
+                "value_maps": {},
                 "rejudge_requests": [{"attributes": ["材质"], "scope": "explicit",
                                       "row_ids": ["1"], "requirement": "图片重判材质"}],
             }
@@ -1202,4 +1302,79 @@ def test_step18_atom_maps_deterministic_format_and_baseline_diff(tmp_path: Path)
     g1 = get_grid_payload(ws)
     assert g1["suggestions"]["材质"]["changed_from_baseline"] is True
     assert g1["suggestions"]["材质"]["baseline_unique_count"] > g1["suggestions"]["材质"]["unique_count"]
+
+
+def test_step18_rejudge_retries_transient_network_errors_and_preserves_other_chunks(monkeypatch):
+    """多模态复核遇到瞬时网络超时/连接异常应退避重试2次；非瞬时鉴权错误不重试；单个分片彻底失败不影响其他分片。"""
+    import webui.step18_dsh_chat as mod
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(mod.time, "sleep", lambda s: sleeps.append(s))
+
+    # 1) 前两次超时、第三次成功
+    attempts = {"n": 0}
+
+    class FlakyClient:
+        def vision(self, prompt, urls, **kw):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise TimeoutError("ReadTimeout: remote server timed out")
+            return {"attributes": {"材质": {"value": "不锈钢", "source": "图片", "basis": "实拍可见"}}}
+
+    out = mod._call_vision_with_fallback(FlakyClient(), "prompt", ["https://img.example/1.jpg"])
+    assert attempts["n"] == 3
+    assert sleeps == [2.0, 5.0]
+    assert out["attributes"]["材质"]["value"] == "不锈钢"
+
+    # 2) 401 鉴权错误不重试
+    sleeps.clear()
+    auth_calls = {"n": 0}
+
+    class AuthFailClient:
+        def vision(self, prompt, urls, **kw):
+            auth_calls["n"] += 1
+            raise RuntimeError("HTTP 401 Unauthorized: invalid_api_key")
+
+    with pytest.raises(RuntimeError, match="401"):
+        mod._call_vision_with_fallback(AuthFailClient(), "prompt", ["https://img.example/1.jpg"])
+    assert auth_calls["n"] == 1
+    assert sleeps == []
+
+    # 3) 多分片场景：第1片成功，第2片耗尽重试失败，第1片结果仍保留且产生 warning
+    monkeypatch.setattr(mod, "_REJUDGE_NET_RETRY_DELAYS", (0.0, 0.0))
+    attrs = [f"属性{i:02d}" for i in range(1, 13)]
+    current = {"attributes": [{"name": a, "hint": ""} for a in attrs]}
+    evidence_bundle = {
+        "rows": [
+            {
+                "row_id": "1",
+                "asin": "B0RETRY001",
+                "title": "Test",
+                "bullets": "Test bullets",
+                "images": {"image_urls": ["https://img.example/1.jpg"]},
+                "attributes": {a: {"value": "未明确"} for a in attrs},
+            }
+        ]
+    }
+    chunk_calls = {"n": 0}
+
+    class PartialFailClient:
+        def vision(self, prompt, urls, **kw):
+            chunk_calls["n"] += 1
+            if "- 属性11" in prompt:
+                raise ConnectionError("Connection reset by peer")
+            return {"attributes": {"属性01": {"value": "已核对", "source": "图片", "basis": "ok"}}}
+
+    edits, warnings = mod._execute_multimodal_rejudge(
+        current,
+        [{"attributes": attrs, "scope": "all", "requirement": "全量核对"}],
+        evidence_bundle=evidence_bundle,
+        config_values={},
+        vision_client=PartialFailClient(),
+    )
+    # 第1片调用1次成功，第2片调用1+2=3次后失败
+    assert chunk_calls["n"] == 4
+    assert len(edits) == 1 and edits[0]["attribute"] == "属性01" and edits[0]["value"] == "已核对"
+    assert any("调用失败" in w.get("reason", "") for w in warnings)
+
 
