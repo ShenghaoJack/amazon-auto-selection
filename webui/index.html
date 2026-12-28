@@ -1972,6 +1972,7 @@
       </div>
       <div class="head-spacer"></div>
       <span id="s19Meta" class="s18-help"></span>
+      <button id="s19ExportHtml" type="button" class="btn-sm btn-ok" disabled title="将当前步骤19面板内容一键导出为可离线交互查看的独立 HTML 报告">导出 HTML 报告</button>
       <button id="s19Reload" type="button" class="btn-sm btn-ghost">刷新</button>
     </div>
     <div class="card-body">
@@ -6986,11 +6987,13 @@ async function loadStep19(force) {
     if (!data.ok || !data.ready) {
       empty.textContent = data.message || data.error || "尚未生成步骤19结果。";
       meta.textContent = ""; s19Data = null;
+      const expBtn = $("s19ExportHtml"); if (expBtn) expBtn.disabled = true;
       return;
     }
     s19Data = data;
     s19SourceFile = sourceFile;
     empty.hidden = true; box.hidden = false;
+    const expBtn = $("s19ExportHtml"); if (expBtn) expBtn.disabled = false;
     const sm = data.summary || {};
     meta.textContent = `${data.cat} · 基准日 ${sm.as_of || ""} · 更新于 ${data.mtime || ""}`;
     const subs = (data.counts || []).map(c => c.subtype);
@@ -7001,6 +7004,7 @@ async function loadStep19(force) {
     renderStep19();
   } catch (err) {
     if (request !== s19LoadSerial) return;
+    const expBtn = $("s19ExportHtml"); if (expBtn) expBtn.disabled = true;
     empty.textContent = "加载失败：" + (err.message || err);
   }
 }
@@ -7636,12 +7640,30 @@ function renderStep19Brands() {
   const vChk = $("s19BrandVariesChk");
   if (vChk) vChk.onchange = e => { s19BrandOnlyVaries = !!e.target.checked; renderStep19Brands(); };
 }
+function exportStep19Html() {
+  if (!s19Data || !s19Data.ready) { toast("尚未加载步骤19数据，无法导出", "warn"); return; }
+  const params = new URLSearchParams();
+  if (s19OverrideCat) params.set("cat", s19OverrideCat);
+  else params.set("file", s19SourceFile || selFile || "config.yaml");
+  if (s19SelectedSub) params.set("sub", s19SelectedSub);
+  if (s19ActiveTab) params.set("tab", s19ActiveTab);
+  const url = `/api/step19-export-html?${params.toString()}`;
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 1000);
+}
 (function initStep19Panel() {
   document.querySelectorAll("[data-s19-tab]").forEach(btn => {
     btn.addEventListener("click", () => { s19ActiveTab = btn.dataset.s19Tab; renderStep19(); });
   });
   const rel = $("s19Reload");
   if (rel) rel.addEventListener("click", () => loadStep19(true));
+  const exp = $("s19ExportHtml");
+  if (exp) exp.addEventListener("click", exportStep19Html);
 })();
 
 async function loadStdVocab(force) {

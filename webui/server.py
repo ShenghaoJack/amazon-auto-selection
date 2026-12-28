@@ -3888,6 +3888,51 @@ class Handler(BaseHTTPRequestHandler):
         result["can_generate"] = self._can_run_cat(cat)
         return result
 
+    def _api_step19_export_html(self, q) -> None:
+        """GET /api/step19-export-html?file=…&cat=… → 导出与步骤19面板实时同源的独立交互 HTML 报告。"""
+        from webui.step19_export import build_step19_panel_html, safe_export_filename
+
+        innovation = self._api_step19_innovation(q)
+        if not innovation.get("ok") or not innovation.get("ready"):
+            self._json({"ok": False, "error": innovation.get("message") or "尚未生成步骤 19 四维分析结果。"}, 400)
+            return
+
+        cat = str(innovation.get("cat") or "").strip()
+        summary_data = None
+        try:
+            summary_params = {
+                "cat": cat,
+                "source_id": str(innovation.get("source_id") or ""),
+            }
+            req_file = q.get("file", [""])[0]
+            if req_file and not q.get("cat", [""])[0]:
+                summary_params["file"] = req_file
+            summary_data = self._api_step19_summary(summary_params, generate=False)
+        except Exception:
+            summary_data = None
+
+        initial_sub = str(q.get("sub", [""])[0] or "").strip()
+        initial_tab = str(q.get("tab", [""])[0] or "").strip()
+        html = build_step19_panel_html(
+            innovation,
+            summary_data,
+            initial_sub=initial_sub,
+            initial_tab=initial_tab,
+            webui_dir=WEBUI_DIR,
+        )
+        body = html.encode("utf-8")
+        filename = safe_export_filename(cat)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except CLIENT_GONE as exc:
+            log_client_abort(f"{self.command} {urlparse(self.path).path}", exc)
+
     def _api_integrated(self, q) -> dict:
         """GET /api/integrated-report?cat=… → 三份输入是否齐备 + 成品状态(按钮据此显示)。"""
         cat = safe_cat_name(q.get("cat", [""])[0])
@@ -4356,6 +4401,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_step19_innovation(q))
             elif path == "/api/step19-summary":
                 self._json(self._api_step19_summary({k: v[0] for k, v in q.items()}))
+            elif path == "/api/step19-export-html":
+                self._api_step19_export_html(q)
             elif path == "/api/keyword-lists":
                 cfg = self._status_cfg(q.get("file", [None])[0])
                 raw_preview = q.get("preview_core", [None])[0]
