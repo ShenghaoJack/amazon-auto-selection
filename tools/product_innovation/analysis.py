@@ -1,14 +1,25 @@
 """所有分母以最终细分类型内的唯一变体为单位。"""
+import re
 from collections import Counter, defaultdict
+from functools import lru_cache
 from itertools import combinations
 from statistics import mean
-import re
 
-from .growth import CONFIRMED, PENDING
+from tools.attr_stability.unknowns import is_unknown
+
+from .growth import CONFIRMED, EARLY, PENDING
 from .sources import DIMENSIONS, UNKNOWN
+from .verify import PSEUDO_LEVEL
 
-# 与原交付的“有效值覆盖率”一致；具体方案分布仍保留无需电源等有效信息。
-EXCLUDED = UNKNOWN | {"0", "无识别", "无联网（纯按键或重力式）", "无需电源", "无"}
+# 已明确缺少配置仍然是已知记录，保留原词供分布、复核和对照使用。
+_ABSENT = frozenset({
+    "否", "无", "没有", "不带", "不含", "不支持", "不具备", "未配备", "不配备", "未配置",
+    "不适配", "不提供", "无此项", "无此配置", "无此功能", "无识别", "无联网", "不联网",
+    "无需电源", "无需供电", "未安装", "未配", "不配", "未设", "未设置", "no", "false", "absent", "not supported", "not included",
+})
+_AFFIRMATIVE = {"是", "有", "支持", "具备", "配备", "yes", "true"}
+_BINARY = _AFFIRMATIVE | {"否", "无", "不支持", "不具备", "no", "false"}
+_ZERO = re.compile(r"0+(?:\.0+)?(?:个|台|颗|只|片|格|餐|次|组|条|件|ml|l|w|v|mah|db|cm|mm|kg|g)?")
 DESCRIPTORS = {"颜色", "商品重量(AI标注)", "商品尺寸(AI标注)", "推荐使用场景", "适用宠物种类"}
 # 连续数值/规格档位属性：在老品已覆盖的数值区间内的普通档位(如 3L/8餐/1-12份)不算四维创新机会，
 # 只有超出老品已观测区间或老品未明确时才记录为规格突破。
@@ -31,28 +42,76 @@ def tier(rate):
     return "差异" if rate else "未观察到"
 
 
-def _valid(k, v):
-    return v in ("是", "否") if k.startswith("是否") else v not in UNKNOWN
-
-
+@lru_cache(maxsize=8192)
 def _tokens(k, v):
-    """多值属性(顿号分隔)拆为原子项统计，单值与是否类原样返回。"""
-    if not _valid(k, v):
-        return []
-    if k.startswith("是否") or "、" not in v:
-        return [v]
-    parts = []
-    for item in v.split("、"):
-        t = item.strip()
-        if t and t not in UNKNOWN and t not in parts:
-            parts.append(t)
-    return parts or [v]
+    """按商品拆多选，显式否定也算已知，重复项只记一次。"""
+    raw = "" if v is None else str(v).strip()
+    if k.startswith("是否"):
+        # 是否列无法解释的文字仍按未知处理。
+        if not raw or raw in UNKNOWN or is_unknown(raw):
+            return ()
+        return (raw,) if raw.casefold() in _AFFIRMATIVE | {"1"} or not _positive(k, raw) else ()
+    parts = (t.strip() for t in raw.split("、"))
+    return tuple(dict.fromkeys(t for t in parts if t not in UNKNOWN and not is_unknown(t)))
+
+
+def _valid(k, v):
+    return bool(_tokens(k, v))
+
+
+@lru_cache(maxsize=8192)
+def _positive(k, token):
+    """按单个已知选项判断是否实际配备，不对“无”字前缀一刀切。"""
+    val = re.sub(r"\s+", "", token.casefold())
+    base = re.split(r"[(（]", val, maxsplit=1)[0]
+    if token.casefold() in _ABSENT or base in _ABSENT or _ZERO.fullmatch(base):
+        return False
+    if base.startswith(("不具备", "不支持", "不可", "不能", "无法", "未配备", "未配置", "不配备", "未安装", "没有",
+                        "不含", "不带", "未带", "未含", "未提供", "未设置", "未集成")):
+        return False
+    attr = k.casefold()
+    # “不 + 所问能力”是明确否定，不能据首字排除“不锈钢”“不粘涂层”等方案。
+    if base.startswith("不") and len(base) > 1 and base[1:] in attr and base not in attr:
+        return False
+    if re.match(r"^(?:no|without)\s+", token, re.I):
+        return False
+    # “无”可能是方案名的一部分。保护有明确构造、工艺、感官含义的词和独立方案。
+    if not base.startswith("无") or base.startswith(("无线", "无刷", "无级", "无纺", "无香", "无绳", "无缝")):
+        return True
+    if base.endswith(("式", "型", "工艺", "方案")) or base.startswith(
+        ("无工具", "无需工具", "无接触", "无损", "无螺丝", "无打孔", "无需打孔")
+    ):
+        return True
+    # 比对“无 + 缺失对象”和属性名，兼容“无内置X”“无X功能”“无X设计”等写法。
+    subject = re.sub(r"^无(?:内置|外置|独立|附加)?", "", base)
+    if subject.endswith("功能"):
+        return False
+    if subject and subject in attr:
+        return False
+    stem = re.sub(r"(?:设计|装置|配置|模块|系统|结构)$", "", subject)
+    if any(stem[i:i + 2] in attr for i in range(len(stem) - 1)):
+        return False
+    # 短组件名与方式列的核心词可能只重合一个字，如“无滤芯 / 过滤方式”。
+    if len(stem) == 2 and attr.endswith(("方式", "配置", "类型", "介质", "材质")) and stem[0] in attr[:-2]:
+        return False
+    return True
+
+
+def _has_positive(k, cell):
+    return any(_positive(k, t) for t in _tokens(k, cell))
 
 
 def _has_token(k, cell_val, token):
-    if k.startswith("是否") or "、" not in cell_val:
-        return cell_val == token
     return token in _tokens(k, cell_val)
+
+
+def _brand_key(p):
+    brand = str(p.get("brand") or "").strip().casefold()
+    return "" if is_unknown(brand) or brand in {"无品牌", "未明确品牌", "unknown"} else brand
+
+
+def _brands(group):
+    return {key for p in group if (key := _brand_key(p))}
 
 
 def _num_span(value):
@@ -67,29 +126,28 @@ def _num_span(value):
 
 
 def _distribution(group, k):
-    values = [p["attrs"][k] for p in group]
-    known_rows = sum(_valid(k, v) for v in values)
-    token_counts = Counter()
-    for v in values:
-        for tok in _tokens(k, v):
-            token_counts[tok] += 1
-    hits = values.count("是") if k.startswith("是否") else sum(v not in EXCLUDED for v in values)
-    # 优先选非排除项作为主配置，避免多值拆完后被排除项占榜首
-    if k.startswith("是否") and hits:
-        top = "是"
-    else:
-        positive = [(tok, cnt) for tok, cnt in token_counts.most_common() if tok not in EXCLUDED]
-        top = positive[0][0] if positive else (token_counts.most_common(1)[0][0] if token_counts else "")
-    return dict(n=len(values), hits=hits, rate=_rate(hits, len(values)), known=known_rows,
-                top=top, value_rate=_rate(token_counts[top], len(values)) if top else None,
-                values=dict(token_counts.most_common()))
+    options = [_tokens(k, p["attrs"][k]) for p in group]
+    token_counts = Counter(t for row in options for t in row)
+    n = len(group)
+    known = sum(bool(row) for row in options)
+    hits = sum(any(_positive(k, t) for t in row) for row in options)
+    values = dict(token_counts.most_common())
+    top = next((t for t in values if _positive(k, t)), "")
+    matched = [p for p, row in zip(group, options) if top in row] if top else []
+    return dict(n=n, hits=hits, rate=_rate(hits, n), known=known, known_rate=_rate(known, n),
+                top=top, value_rate=_rate(token_counts[top], n) if top else None,
+                top_brands=len(_brands(matched)),
+                top_families=len({p["family"] for p in matched if p.get("family")}),
+                values=values)
 
 
 def _weighted(group, k, v, field):
     buckets = defaultdict(list)
     for p in group:
-        if p.get(field):
-            buckets[p[field]].append(_has_token(k, p["attrs"][k], v))
+        key = _brand_key(p) if field == "brand" else p.get(field)
+        if key:
+            cell = p["attrs"][k]
+            buckets[key].append(_has_positive(k, cell) if v is None else _has_token(k, cell, v))
     return mean(mean(xs) for xs in buckets.values()) if buckets else None
 
 
@@ -99,17 +157,20 @@ def _attr_kind(k, sample):
         return "描述属性"
     if k.startswith("是否"):
         return "能力有无"
-    pos = [tok for p in sample for tok in _tokens(k, p["attrs"][k]) if tok not in EXCLUDED]
+    tokens = [tok for p in sample for tok in _tokens(k, p["attrs"][k])]
+    if tokens and all(t.casefold() in _BINARY for t in tokens):
+        return "能力有无"
+    pos = [tok for tok in tokens if _positive(k, tok)]
     if not pos:
         return "方案选型"
     num_cnt = sum(_num_span(tok) is not None for tok in pos)
     return "规格档位" if num_cnt / len(pos) >= 0.7 else "方案选型"
 
 
-def _spec_summary(dist):
+def _spec_summary(dist, k):
     """格式化规格档位型或分流方案型的 Top2 分布与数值区间摘要。"""
     n = dist["n"] or 1
-    pos = [(tok, cnt) for tok, cnt in dist["values"].items() if tok not in EXCLUDED]
+    pos = [(tok, cnt) for tok, cnt in dist["values"].items() if _positive(k, tok)]
     if not pos:
         return ""
     top_str = " / ".join(f"{tok}({round(cnt * 100 / n)}%)" for tok, cnt in pos[:2])
@@ -126,63 +187,39 @@ def _spec_summary(dist):
     return top_str
 
 
-def _weighted_positive(group, k, field):
-    buckets = defaultdict(list)
-    for p in group:
-        if p.get(field):
-            v = p["attrs"][k]
-            hit = (v == "是") if k.startswith("是否") else (v not in EXCLUDED)
-            buckets[p[field]].append(hit)
-    return mean(mean(xs) for xs in buckets.values()) if buckets else None
-
-
 def _config(old, k, dist, end, attr_kind=None):
     kind = attr_kind or _attr_kind(k, old)
     value = dist["top"]
     if not old:
         return {"attr_kind": kind, "decision": "缺老品基线", "summary_text": ""}
-    if kind == "描述属性" or dist["hits"] == 0 or value in EXCLUDED | {"否"}:
+    if kind == "描述属性" or not dist["hits"] or not value:
         return {"attr_kind": kind, "decision": "描述或缺少正例", "summary_text": ""}
 
-    # 1. 规格档位型（容量/餐数/份数/碗数等）：不按单点值判必备，单独归类为「主流规格带」
+    # 模块覆盖与单方案覆盖分开。规格档位和多方案模块按任一正向值统计。
+    pos_matched = [p for p in old if _has_positive(k, p["attrs"][k])]
+    pos_brands = _brands(pos_matched)
+    pos_families = {p["family"] for p in pos_matched if p.get("family")}
+    pos_brand_rate = _weighted(old, k, None, "brand")
+    pos_family_rate = _weighted(old, k, None, "family")
+    recent = [p for p in old if p.get("last_month") == end]
+    pos_recent_rate = _rate(sum(_has_positive(k, p["attrs"][k]) for p in recent), len(recent))
     if kind == "规格档位":
-        spec_txt = _spec_summary(dist)
-        pos_matched = [p for p in old if p["attrs"][k] not in EXCLUDED]
-        brands = {p["brand"] for p in pos_matched if p["brand"]}
-        families = {p["family"] for p in pos_matched if p.get("family")}
-        recent = [p for p in old if p.get("last_month") == end]
-        recent_rate = _rate(sum(p["attrs"][k] not in EXCLUDED for p in recent), len(recent))
         decision = "主流规格带" if (dist["rate"] or 0) >= .6 else tier(dist["rate"])
-        return dict(attr_kind=kind, decision=decision, summary_text=spec_txt,
-                    brands=len(brands), families=len(families),
-                    brand_rate=_weighted_positive(old, k, "brand"),
-                    family_rate=_weighted_positive(old, k, "family"),
-                    recent_rate=recent_rate,
+        return dict(attr_kind=kind, decision=decision, summary_text=_spec_summary(dist, k),
+                    brands=len(pos_brands), families=len(pos_families),
+                    brand_rate=pos_brand_rate, family_rate=pos_family_rate,
+                    recent_rate=pos_recent_rate,
                     examples="、".join(p["asin"] for p in pos_matched[:3]))
 
-    # 2. 能力有无型（是否*）与 3. 方案选型型（离散枚举/多值）：先看模块覆盖率(old_rate)，再看单方案收敛度(value_rate)
     matched = [p for p in old if _has_token(k, p["attrs"][k], value)]
-    pos_matched = [p for p in old if (p["attrs"][k] == "是" if k.startswith("是否") else p["attrs"][k] not in EXCLUDED)]
-    brands = {p["brand"] for p in matched if p["brand"]}
-    families = {p["family"] for p in matched if p.get("family")}
-    pos_brands = {p["brand"] for p in pos_matched if p["brand"]}
-    pos_families = {p["family"] for p in pos_matched if p.get("family")}
-
     brand_rate = _weighted(old, k, value, "brand")
     family_rate = _weighted(old, k, value, "family")
-    pos_brand_rate = _weighted_positive(old, k, "brand")
-    pos_family_rate = _weighted_positive(old, k, "family")
-    recent = [p for p in old if p.get("last_month") == end]
     recent_rate = _rate(sum(_has_token(k, p["attrs"][k], value) for p in recent), len(recent))
-    pos_recent_rate = _rate(
-        sum((p["attrs"][k] == "是" if k.startswith("是否") else p["attrs"][k] not in EXCLUDED) for p in recent),
-        len(recent),
-    )
 
     mod_rate = dist["rate"] or 0.0
     val_rate = dist["value_rate"] or 0.0
     locked_ok_large = (
-        val_rate >= .8 and len(old) >= 20 and len(brands) >= 3 and len(families) >= 5
+        val_rate >= .8 and len(old) >= 20 and dist["top_brands"] >= 3 and dist["top_families"] >= 5
         and dist["known"] >= .8 * len(old)
         and min(brand_rate or 0, family_rate or 0, recent_rate or 0) >= .6
     )
@@ -205,22 +242,22 @@ def _config(old, k, dist, end, attr_kind=None):
         summary_text = f"{value}({round(val_rate * 100)}%)"
     elif module_ok_large and kind == "方案选型":
         decision = "必备·多方案可选"
-        summary_text = _spec_summary(dist)
+        summary_text = _spec_summary(dist, k)
     elif locked_ok_small:
         decision = "小样本必备·锁定方案"
         summary_text = f"{value}({round(val_rate * 100)}%)"
     elif module_ok_small and kind == "方案选型":
         decision = "小样本必备·多方案可选"
-        summary_text = _spec_summary(dist)
+        summary_text = _spec_summary(dist, k)
     else:
         # 方案选型看模块覆盖率落入 基础候选(60-79%) / 可选(20-59%) / 差异(<20%)
         decision = tier(mod_rate)
-        summary_text = _spec_summary(dist) if kind == "方案选型" else f"{value}({round(val_rate * 100)}%)"
+        summary_text = _spec_summary(dist, k) if kind == "方案选型" else f"{value}({round(val_rate * 100)}%)"
 
     use_pos = decision in ("必备·多方案可选", "小样本必备·多方案可选")
     return dict(attr_kind=kind, decision=decision, summary_text=summary_text,
-                brands=len(pos_brands if use_pos else brands),
-                families=len(pos_families if use_pos else families),
+                brands=len(pos_brands) if use_pos else dist["top_brands"],
+                families=len(pos_families) if use_pos else dist["top_families"],
                 brand_rate=pos_brand_rate if use_pos else brand_rate,
                 family_rate=pos_family_rate if use_pos else family_rate,
                 recent_rate=pos_recent_rate if use_pos else recent_rate,
@@ -242,7 +279,7 @@ def _combos(subtype, old, candidates):
                 output.append(dict(subtype=subtype, dimensions=size,
                                    config=" + ".join(k + "=" + v for _, _, k, v in combination),
                                    count=len(members), n=len(old), rate=len(members) / len(old),
-                                   brands=len({p["brand"] for p in members if p["brand"]}),
+                                   brands=len(_brands(members)),
                                    example=members[0]["asin"]))
     return sorted(output, key=lambda r: (-r["dimensions"], -r["count"]))
 
@@ -262,14 +299,15 @@ def _match(p, old):
 
 
 def _difference(k, value, known, old_n):
-    if not _valid(k, value) or k in DESCRIPTORS or value in EXCLUDED | {"否"}:
+    if not _valid(k, value) or k in DESCRIPTORS or not _positive(k, value):
         return None
     if not known:
         return "老品均未标明该属性"
     # 连续数值/范围规格(如 3L/8餐/1-12份)：落入老品同单位已有区间内的普通档位不列为创新机会。
     span = _num_span(value)
     if span is not None:
-        same_unit = [s for item in known if (s := _num_span(item)) is not None and s[2] == span[2]]
+        same_unit = [s for item in known if _positive(k, item)
+                     and (s := _num_span(item)) is not None and s[2] == span[2]]
         if same_unit:
             old_lo = min(s[0] for s in same_unit)
             old_hi = max(s[1] for s in same_unit)
@@ -280,7 +318,7 @@ def _difference(k, value, known, old_n):
     denom = old_n if old_n else sum(known.values())
     if value in known:
         return "已有少数方案" if known[value] / denom < .2 else None
-    if k.startswith("是否"):
+    if k.startswith("是否") or value.casefold() in _AFFIRMATIVE:
         return "新增能力候选"
     if span is not None:
         return "规格差异"
@@ -288,21 +326,20 @@ def _difference(k, value, known, old_n):
 
 
 def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dist):
-    def rate(ps):
-        return _rate(sum(_has_token(k, p["attrs"][k], value) for p in ps), len(ps))
-
     matches = [p for p in group if _has_token(k, p["attrs"][k], value)]
     families = {p.get("family", p["asin"]) for p in matches}
-    brands = {p["brand"] for p in matches if p["brand"]}
+    brands = _brands(matches)
     comparisons = []
     for p in matches:
         peers = matched[p["asin"]]
         comparisons.append(dict(asin=p["asin"], price=p["price"], source_row=p["source_row"],
                                 peers=[dict(asin=q["asin"], price=q["price"], same_band=same,
                                             value=q["attrs"][k]) for q, same in peers]))
-    observed = rate(group)
-    base = rate(old)
-    other = rate(controls)
+    new_count = sum(_has_token(k, p["attrs"][k], value) for p in new)
+    control_hits = sum(_has_token(k, p["attrs"][k], value) for p in controls)
+    observed = _rate(len(matches), len(group))
+    base = _rate(dist["values"].get(value, 0), len(old))
+    other = _rate(control_hits, len(controls))
     known_controls = sum(_valid(k, p["attrs"][k]) for p in controls)
     confirmed_matches = [p for p in matches if p.get("status") == CONFIRMED]
     status = CONFIRMED if confirmed_matches else PENDING
@@ -327,9 +364,12 @@ def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dis
     return dict(subtype=subtype, dim=dim, attr=k, value=value, kind=kind, level=level, status=status,
                 needs_peer_verify=needs_peer_verify,
                 old_count=dist["values"].get(value, 0), old_known=dist["known"], old_n=len(old), old_rate=base,
-                new_rate=rate(new), group_n=len(group), hits=len(matches), group_rate=observed,
+                new_count=new_count, new_rate=_rate(new_count, len(new)), new_n=len(new),
+                new_known=sum(_valid(k, p["attrs"][k]) for p in new),
+                group_n=len(group), group_known=sum(_valid(k, p["attrs"][k]) for p in group),
+                hits=len(matches), group_rate=observed, control_known=known_controls,
                 confirmed_hits=len(confirmed_matches),
-                control_hits=sum(_has_token(k, p["attrs"][k], value) for p in controls),
+                control_hits=control_hits,
                 control_n=len(controls), control_rate=other,
                 vs_old=observed - base if base is not None else None,
                 vs_control=observed - other if other is not None else None,
@@ -337,10 +377,68 @@ def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dis
                 asins="、".join(x["asin"] for x in matches), task=TASKS[dim])
 
 
+METRICS_VERSION = 2
+
+
+def _sample_counts(sample):
+    ages = Counter(p["age"] for p in sample)
+    statuses = Counter(p.get("status") for p in sample if p["age"] == "新品")
+    return dict(total=len(sample), old=ages["老品"], new=ages["新品"],
+                unknown=len(sample) - ages["老品"] - ages["新品"],
+                confirmed=statuses[CONFIRMED], pending=statuses[PENDING],
+                controls=statuses["未成长对照"], early=statuses[EARLY],
+                missing_last=statuses["末月未观察到"])
+
+
+def update_signals(data, products):
+    """核验前后统一聚合。商品与家族在各自范围内取并集，不能加总各维度的去重数。"""
+    active = [d for d in data["deltas"] if d["level"] != PSEUDO_LEVEL]
+    by_dim, by_sub, by_cell = defaultdict(list), defaultdict(list), defaultdict(list)
+    for d in active:
+        by_dim[d["dim"]].append(d)
+        by_sub[d["subtype"]].append(d)
+        by_cell[d["subtype"], d["dim"]].append(d)
+
+    def metrics(rows):
+        # examples 是每个命中新品的完整明细。同商品不同属性的证据都保留。
+        asins = {e["asin"] for d in rows for e in d["examples"]}
+        families = {products[a].get("family") or a for a in asins}
+        return dict(signal_count=len(rows), signal_asins=len(asins), signal_families=len(families))
+
+    data["summary"].update(metrics(active), dimensions={dim: len(by_dim[dim]) for dim in DIMENSIONS})
+    for row in data["counts"]:
+        row.update(metrics(by_sub[row["subtype"]]))
+    for row in data["matrix"]:
+        rows = by_cell[row["subtype"], row["dim"]]
+        row.update(metrics(rows))
+        lines = []
+        for level, field, label in (("优先关注", "priority", "优先"),
+                                    ("单品试水", "trial", "单品"), ("待核", "pending", "待核")):
+            items = sorted(f"{x['attr']}={x['value']}" for x in rows if x["level"] == level)
+            row[field] = len(items)
+            if items:
+                lines.append(f"{label}({len(items)})：" + "、".join(items))
+        row.update(confirmed=row["priority"] + row["trial"], observations="\n".join(lines))
+
+    overview = []
+    for dim in DIMENSIONS:
+        rows = by_dim[dim]
+        levels = Counter(row["level"] for row in rows)
+        overview.append(dict(dim=dim, total=len(rows), priority=levels["优先关注"], trial=levels["单品试水"],
+                             pending=levels["待核"], unclear=sum(bool(row.get("needs_peer_verify")) for row in rows),
+                             missing=sum(row.get("kind") == "新细分观察" for row in rows),
+                             examples="\n".join(f'{x["subtype"]} · {x["attr"]}={x["value"]} · {x["asins"]}'
+                                                for x in rows[:3]), task=TASKS[dim], **metrics(rows)))
+    data["overview"] = overview
+
+
 def analyze(products, dims, variants, end):
     groups = defaultdict(list)
     for v in variants:
-        products[v["asin"]]["status"] = v["status"]
+        p = products[v["asin"]]
+        p["status"] = v["status"]
+        if not p.get("family") and v.get("family"):
+            p["family"] = v["family"]
     # 真实月表、标准化导出与重放工作区的排序可以不同。固定样本顺序以稳定同票取值与例证。
     for p in sorted(products.values(), key=lambda p: p["asin"]):
         if p["subtype"]:
@@ -350,13 +448,11 @@ def analyze(products, dims, variants, end):
         old = [p for p in sample if p["age"] == "老品"]
         new = [p for p in sample if p["age"] == "新品"]
         controls = [p for p in new if p["status"] == "未成长对照"]
-        counts.append(dict(subtype=sub, old=len(old), new=len(new), unknown=len(sample)-len(old)-len(new),
-                           brands=len({p["brand"] for p in old if p["brand"]}),
-                           confirmed=sum(p["status"] == CONFIRMED for p in new),
-                           pending=sum(p["status"] == PENDING for p in new),
-                           controls=len(controls), state="缺老品基线" if not old else "仅老品" if not new else "有新老品"))
+        state = ("有新老品" if old else "缺老品基线") if new else ("仅老品" if old else "分龄未知")
+        counts.append(dict(subtype=sub, brands=len(_brands(old)), state=state, **_sample_counts(sample)))
         candidates = defaultdict(list)
-        matched = {p["asin"]: _match(p, old) for p in new if p["status"] in (CONFIRMED, PENDING)}
+        growth_group = [p for p in new if p["status"] in (CONFIRMED, PENDING)]
+        matched = {p["asin"]: _match(p, old) for p in growth_group}
         for k, dim in dims.items():
             left, right = _distribution(old, k), _distribution(new, k)
             kind = _attr_kind(k, old or sample)
@@ -364,7 +460,6 @@ def analyze(products, dims, variants, end):
             baseline.append(dict(subtype=sub, attr=k, dim=dim, old=left, new=right, **review))
             if review["decision"] in ("基础候选", "必备·锁定方案", "小样本必备·锁定方案"):
                 candidates[dim].append((left["value_rate"] or 0.0, dim, k, left["top"]))
-            growth_group = [p for p in new if p["status"] in (CONFIRMED, PENDING)]
             tokens = sorted({tok for p in growth_group for tok in _tokens(k, p["attrs"][k])})
             for value in tokens:
                 diff_kind = _difference(k, value, left["values"], len(old))
@@ -379,7 +474,6 @@ def analyze(products, dims, variants, end):
         combos.extend(_combos(sub, old, candidates))
         for dim in DIMENSIONS:
             items = [x for x in baseline if x["subtype"] == sub and x["dim"] == dim]
-            diff = [x for x in deltas if x["subtype"] == sub and x["dim"] == dim]
 
             def locked_str():
                 big = [f"{b['attr']}={b['old']['top']}" for b in items if b["decision"] == "必备·锁定方案"]
@@ -412,35 +506,14 @@ def analyze(products, dims, variants, end):
                     for b in items if b["decision"] == "主流规格带"
                 )
 
-            pri_obs = sorted({f"{x['attr']}={x['value']}" for x in diff if x["level"] == "优先关注"})
-            tri_obs = sorted({f"{x['attr']}={x['value']}" for x in diff if x["level"] == "单品试水"})
-            pen_obs = sorted({f"{x['attr']}={x['value']}" for x in diff if x["level"] == "待核"})
-            obs_lines = []
-            if pri_obs:
-                obs_lines.append(f"优先({len(pri_obs)})：" + "、".join(pri_obs))
-            if tri_obs:
-                obs_lines.append(f"单品({len(tri_obs)})：" + "、".join(tri_obs))
-            if pen_obs:
-                obs_lines.append(f"待核({len(pen_obs)})：" + "、".join(pen_obs))
-
             matrix.append(dict(subtype=sub, dim=dim, old=len(old), new=len(new),
-                               required=locked_str(),
-                               required_multi=multi_str(),
-                               common=common_str(),
-                               specs=spec_str(),
-                               priority=len(pri_obs),
-                               trial=len(tri_obs),
-                               confirmed=len(pri_obs) + len(tri_obs),
-                               pending=len(pen_obs),
-                               observations="\n".join(obs_lines)))
-    overview = []
-    for dim in DIMENSIONS:
-        items = [row for row in deltas if row["dim"] == dim]
-        levels = Counter(row["level"] for row in items)
-        comparable = [row for row in items if row["level"] in {"优先关注", "单品试水", "待核"}]
-        overview.append(dict(dim=dim, total=len(items), priority=levels["优先关注"], trial=levels["单品试水"],
-                             pending=levels["待核"], unclear=sum(bool(row.get("needs_peer_verify")) for row in items),
-                             missing=sum(row.get("kind") == "新细分观察" for row in items),
-                             examples="\n".join(f'{x["subtype"]} · {x["attr"]}={x["value"]} · {x["asins"]}'
-                                                for x in comparable[:3]), task=TASKS[dim]))
-    return dict(counts=counts, baseline=baseline, combos=combos, deltas=deltas, matrix=matrix, overview=overview)
+                               required=locked_str(), required_multi=multi_str(),
+                               common=common_str(), specs=spec_str()))
+
+    summary = dict(metrics_version=METRICS_VERSION, variants=len(products), subtypes=len(counts),
+                   untyped=sum(not p["subtype"] for p in products.values()),
+                   **_sample_counts(products.values()))
+    result = dict(summary=summary, counts=counts, baseline=baseline, combos=combos,
+                  deltas=deltas, matrix=matrix)
+    update_signals(result, products)
+    return result

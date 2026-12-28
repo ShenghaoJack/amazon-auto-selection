@@ -3658,6 +3658,37 @@ def _render_html(report: dict, out_html: Path) -> None:
 
 # --------------------------------------------------------------------------- ④ 主流程
 
+def _innovation_section(data: dict) -> dict:
+    """沿用步骤 19 的统计口径；仅有旧矩阵时保留原列，不推算去重款数。"""
+    if data.get("products"):
+        from tools.product_innovation import refresh_metrics
+        data = refresh_metrics(data)
+
+    tables = []
+    source = "19_新老品四维分析/innovation.json"
+    fields = dict(subtype="产品细分类型", dim="维度", old="老品", new="新品", required="建议必备",
+                  common="基础候选", confirmed="成长差异条数", pending="待核差异条数", observations="观察到的差异")
+    if (data.get("summary") or {}).get("signal_asins") is not None:
+        from tools.product_innovation.report import sample_rows
+        signals = dict(signal_asins="关联新品（去重款数）", signal_families="关联家族（去重）",
+                       signal_count="有效属性差异（条）")
+        samples = dict(subtype="产品细分类型", total="总样本", old="老品", new="新品", unknown="年龄未知",
+                       confirmed="成长证据充分", pending="成长待核", controls="未成长对照",
+                       early="早期观察", missing_last="末月未观察到", **signals)
+        tables.append(table("m-innovation-samples", "细分样本与关联新品", list(samples.values()),
+                            [[row.get(k) for k in samples] for row in sample_rows(data)],
+                            source_label="步骤19", source_ref=source + " · counts / summary"))
+        fields.update(required_multi="必备多方案", **signals)
+
+    tables.append(table("m-innovation-matrix", "按产品细分类型比较成熟配置与新品差异",
+                        list(fields.values()), [[item.get(k) for k in fields] for item in data["matrix"]],
+                        source_label="步骤19", source_ref=source + " · matrix"))
+    return section("m-innovation", "新老品四维分析", tables, notes=[
+        "按扩搜月表末月月底分龄。差异按属性取值计数，同一新品可涉及多条差异，跨维度的关联新品数不能相加。"
+        "待核项及缺少老品对照的取值仅供观察。"
+    ])
+
+
 def build(cat: str, data_root: str = "data", product: str | None = None,
           voc: str | None = None, keyword: str | None = None, progress=None) -> tuple[dict, dict]:
     """装配 4 模块报告。**调用前必须自行过门槛**(本函数假定三份输入都在)。
@@ -3689,14 +3720,7 @@ def build(cat: str, data_root: str = "data", product: str | None = None,
     innovation = Path(cat_dir) / "19_新老品四维分析" / "innovation.json"
     if innovation.is_file():
         data = json.loads(innovation.read_text(encoding="utf-8-sig"))
-        keys = ("subtype", "dim", "old", "new", "required", "common", "confirmed", "pending", "observations")
-        rows = [[item.get(k) for k in keys] for item in data["matrix"]]
-        market_sheet["sections"].append(section("m-innovation", "新老品四维分析", [
-            table("m-innovation-matrix", "按产品细分类型比较成熟配置与新品差异",
-                  ["产品细分类型", "维度", "老品", "新品", "建议必备", "基础候选", "成长证据充分的差异数",
-                   "成长待核的差异数", "观察到的差异"], rows, source_label="步骤19",
-                  source_ref="19_新老品四维分析/innovation.json · matrix")
-        ], notes=["按扩搜月表末月月底分龄。差异计数为属性取值数，待核项及缺少老品对照的取值仅供观察。"]))
+        market_sheet["sections"].append(_innovation_section(data))
     step("解析步骤20 VOC报告", 72)
     voc_data = read_voc_workbook(voc)
     if not voc_data.get("available", True):

@@ -1,20 +1,19 @@
 """品牌维度下不同细分产品类型的属性统计、产品阶梯变化与老品→新品四维演进分析。"""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-import re
+from collections import defaultdict
 from statistics import mean
 
 from .analysis import (
     DESCRIPTORS,
-    EXCLUDED,
+    _brand_key,
     _attr_kind,
+    _has_positive,
+    _positive,
     _distribution,
     _has_token,
     _num_span,
     _spec_summary,
-    _tokens,
-    _valid,
 )
 from .growth import CONFIRMED, PENDING
 from .sources import DIMENSIONS
@@ -43,35 +42,27 @@ def _fmt_price(v):
     return f"${v:.0f}"
 
 
-_ZERO_RE = re.compile(r"^0+(?:\.0+)?(?:\s*(?:个|台|颗|只|片|格|餐|次|组|条|件|ml|l|w|v|mah|db|cm|mm|kg|g))?$", re.I)
-
-
-def _positive_top(dist, k):
-    """返回分布中的主有效取值及覆盖率，排除无/未明确/否/零值。"""
-    top = str(dist.get("top") or "").strip()
-    if not top or top in EXCLUDED or _ZERO_RE.match(top) or (k.startswith("是否") and top == "否"):
-        return "", 0.0
-    if k.startswith("是否"):
-        return "是", float(dist.get("rate") or 0.0)
-    return top, float(dist.get("value_rate") or 0.0)
+def _positive_top(dist):
+    # top 已由分布统计限定为有实际配置的值。
+    return dist["top"], float(dist.get("value_rate") or 0.0)
 
 
 def _cell_display(k, dist, attr_kind):
     hits = dist["hits"]
     n = dist["n"]
-    if not n or not hits:
+    if not n or not dist["known"]:
         return "—"
+    if not hits:
+        return f"未配备（已知 {dist['known']}/{n}）"
     rate_pct = round(hits * 100 / n)
     if k.startswith("是否"):
         return f"是 ({rate_pct}%)"
     if attr_kind == "规格档位":
-        spec = _spec_summary(dist)
+        spec = _spec_summary(dist, k)
         return spec or f"{dist['top']} ({rate_pct}%)"
     values = dist.get("values") or {}
-    pos = [(tok, cnt) for tok, cnt in values.items() if tok not in EXCLUDED and not _ZERO_RE.match(tok)]
-    if not pos:
-        return "—"
-    neg = [(tok, cnt) for tok, cnt in values.items() if tok in EXCLUDED and not _ZERO_RE.match(tok)]
+    pos = [(tok, cnt) for tok, cnt in values.items() if _positive(k, tok)]
+    neg = [(tok, cnt) for tok, cnt in values.items() if not _positive(k, tok)]
     parts = [f"{tok}({round(cnt * 100 / n)}%)" for tok, cnt in pos]
     parts.extend(f"{tok}({round(cnt * 100 / n)}%)" for tok, cnt in neg)
     unknown_n = n - int(dist.get("known") or 0)
@@ -94,12 +85,12 @@ def _dim_config_summary(items, dims):
         if k.startswith("是否"):
             txt = f"{k}=是({round(rate * 100)}%)"
         elif kind == "规格档位":
-            spec = _spec_summary(dist)
+            spec = _spec_summary(dist, k)
             if not spec:
                 continue
             txt = f"{k}: {spec}"
         else:
-            top, v_rate = _positive_top(dist, k)
+            top, v_rate = _positive_top(dist)
             if not top:
                 continue
             txt = f"{k}={top}({round(v_rate * 100)}%)"
@@ -121,12 +112,14 @@ def _compare_ladder_step(brand, prev_sub, prev_items, cur_sub, cur_items, dims):
         d_cur = _distribution(cur_items, k)
         r_prev = d_prev["rate"] or 0.0
         r_cur = d_cur["rate"] or 0.0
+        if not d_prev["known"] or not d_cur["known"]:
+            continue
         if d_prev["hits"] == 0 and d_cur["hits"] == 0:
             continue
 
         kind = _attr_kind(k, prev_items + cur_items)
-        top_prev, vr_prev = _positive_top(d_prev, k)
-        top_cur, vr_cur = _positive_top(d_cur, k)
+        top_prev, vr_prev = _positive_top(d_prev)
+        top_cur, vr_cur = _positive_top(d_cur)
 
         change_type = None
         from_val = _cell_display(k, d_prev, kind)
@@ -142,7 +135,7 @@ def _compare_ladder_step(brand, prev_sub, prev_items, cur_sub, cur_items, dims):
             if kind == "规格档位":
                 if top_prev and top_cur and top_prev != top_cur:
                     change_type = "规格变化"
-            elif not k.startswith("是否") and top_prev and top_cur and top_prev != top_cur:
+            elif kind != "能力有无" and top_prev and top_cur and top_prev != top_cur:
                 # 确认主方案确实发生切换（非并列噪音）
                 cur_prev_share = d_cur["values"].get(top_prev, 0) / (d_cur["n"] or 1)
                 if vr_cur >= 0.4 and vr_cur - cur_prev_share >= 0.2:
@@ -217,26 +210,25 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
         d_new = _distribution(new_items, k)
         r_old = d_old["rate"] or 0.0
         r_new = d_new["rate"] or 0.0
+        if not d_old["known"] or not d_new["known"]:
+            continue
         if d_old["hits"] == 0 and d_new["hits"] == 0:
             continue
 
         kind = _attr_kind(k, old_items + new_items)
-        top_old, vr_old = _positive_top(d_old, k)
-        top_new, vr_new = _positive_top(d_new, k)
+        top_old, vr_old = _positive_top(d_old)
+        top_new, vr_new = _positive_top(d_new)
 
         change_type = None
         focus_val = top_new
-        note = ""
 
         # 1. 新品新增（老品未出现有效正例，新品出现）
         if d_old["hits"] == 0 and d_new["hits"] > 0 and r_new >= 0.2:
             change_type = "新品新增"
-            if d_old["known"] == 0:
-                note = "老品均未标明该属性"
         # 2. 规格档位拓展（新品超出老品同单位区间上限或下限，遵循 0 起点不误判）
         elif kind == "规格档位" and d_old["hits"] > 0 and d_new["hits"] > 0:
-            old_spans = [s for tok in d_old["values"] if tok not in EXCLUDED and (s := _num_span(tok)) is not None]
-            new_tokens = [tok for tok in d_new["values"] if tok not in EXCLUDED]
+            old_spans = [s for tok in d_old["values"] if _positive(k, tok) and (s := _num_span(tok)) is not None]
+            new_tokens = [tok for tok in d_new["values"] if _positive(k, tok)]
             expanded = []
             for tok in new_tokens:
                 sp = _num_span(tok)
@@ -253,7 +245,7 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
                 change_type = "规格拓展"
                 focus_val = "、".join(expanded[:2])
         # 3. 方案切换（主方案变更且新方案占比较老品提升明显）
-        if not change_type and not k.startswith("是否") and kind != "规格档位":
+        if not change_type and kind == "方案选型":
             if top_old and top_new and top_old != top_new:
                 old_share_of_new_top = d_old["values"].get(top_new, 0) / (d_old["n"] or 1)
                 if vr_new >= 0.35 and vr_new - old_share_of_new_top >= 0.25:
@@ -278,7 +270,7 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
         elif focus_val and "、" not in focus_val:
             matched_new = [p for p in new_items if _has_token(k, p["attrs"][k], focus_val)]
         else:
-            matched_new = [p for p in new_items if p["attrs"][k] not in EXCLUDED and p["attrs"][k] != "否"]
+            matched_new = [p for p in new_items if _has_positive(k, p["attrs"][k])]
         if not matched_new:
             matched_new = new_items
 
@@ -286,8 +278,6 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
         old_disp = _cell_display(k, d_old, kind)
         new_disp = _cell_display(k, d_new, kind)
         summary = f"{k}：{old_disp} → {new_disp}"
-        if note:
-            summary += f"（{note}）"
 
         evolutions.append(
             dict(
@@ -309,7 +299,7 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
                 new_listed_range=new_listed_range,
                 new_asins="、".join(p["asin"] for p in matched_new[:4]),
                 confirmed_asins="、".join(confirmed_asins[:4]),
-                note=note,
+                note="",
                 summary=summary,
             )
         )
@@ -335,11 +325,13 @@ def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> d
     status_by_asin = {v["asin"]: v.get("status", "") for v in (variants or [])}
 
     by_brand = defaultdict(lambda: defaultdict(list))
+    brand_names = {}
     for p in sorted(products.values(), key=lambda x: x["asin"]):
-        brand = (p.get("brand") or "").strip()
+        key = _brand_key(p)
         subtype = (p.get("subtype") or "").strip()
-        if not brand or not subtype:
+        if not key or not subtype:
             continue
+        brand = brand_names.setdefault(key, p["brand"].strip())
         item = dict(p)
         if not item.get("status") and p["asin"] in status_by_asin:
             item["status"] = status_by_asin[p["asin"]]
@@ -443,7 +435,7 @@ def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> d
                 dist = _distribution(items, k)
                 if dist["hits"] > 0:
                     any_hit = True
-                top, _ = _positive_top(dist, k)
+                top, _ = _positive_top(dist)
                 r = dist["rate"] or 0.0
                 if top:
                     tops.add(top)
@@ -453,7 +445,7 @@ def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> d
                         subtype=sub,
                         top=top,
                         rate=round(r, 4),
-                        hits=dist["hits"],
+                        hits=dist["hits"], known=dist["known"],
                         n=dist["n"],
                         display=_cell_display(k, dist, kind),
                     )
@@ -489,6 +481,7 @@ def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> d
                 total=len(all_items),
                 old=old_n,
                 new=new_n,
+                unknown=len(all_items) - old_n - new_n,
                 families=len({p.get("family") or p["asin"] for p in all_items}),
                 subtypes_count=len(brand_ladders),
                 multi_subtype=len(brand_ladders) >= 2,

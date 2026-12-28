@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from openpyxl import Workbook
+from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -216,18 +217,25 @@ def _subtype_order(data) -> list[str]:
     return order
 
 
+def _sample_label(row: dict) -> str:
+    parts = [f"老{row.get('old', 0)}", f"新{row.get('new', 0)}"]
+    if row.get("unknown"):
+        parts.append(f"年龄未知{row['unknown']}")
+    return " / ".join(parts)
+
+
 def _export_architecture(book: Workbook, data: dict, sub_order: list[str]):
     """Sheet 2: 四维架构与机会（对标参考表「产品类型功能分层汇总」格式）。"""
     sheet = _setup_sheet(book, "四维架构与机会", freeze="D2", tab_color="2E7D32")
     headers = [
         "产品细分类型",
-        "样本(老/新)",
+        "分龄样本",
         "维度",
         "必备·锁定方案(≥80%)",
         "必备·多方案可选(≥80%)",
         "基础候选(60–79%)",
         "主流规格带",
-        "新品机会(成长/待核)",
+        "关联新品与属性差异",
         "待验证的具体方案",
     ]
     sheet.append(headers)
@@ -239,7 +247,8 @@ def _export_architecture(book: Workbook, data: dict, sub_order: list[str]):
         key=lambda m: (sub_rank.get(m.get("subtype", ""), 999), DIM_RANK.get(m.get("dim", ""), 9)),
     )
 
-    col_widths = [24, 13, 8, 34, 30, 34, 30, 16, 36]
+    counts = {c["subtype"]: c for c in data.get("counts", [])}
+    col_widths = [24, 16, 8, 34, 30, 34, 30, 24, 36]
     col_fills = {
         4: FILL_GREEN,
         5: FILL_CYAN,
@@ -250,10 +259,13 @@ def _export_architecture(book: Workbook, data: dict, sub_order: list[str]):
 
     for r_idx, m in enumerate(rows, 2):
         opp_c, opp_p = int(m.get("confirmed") or 0), int(m.get("pending") or 0)
-        opp_txt = f"成长{opp_c} / 待核{opp_p}" if (opp_c or opp_p) else "—"
+        opp_txt = f"成长{opp_c}条 / 待核{opp_p}条" if (opp_c or opp_p) else "—"
+        if m.get("signal_asins") is not None:
+            counts_txt = f"{m['signal_asins']}款 · {m.get('signal_families', '—')}家族 · {m.get('signal_count', '—')}条"
+            opp_txt = f"{counts_txt}\n{opp_txt}" if (opp_c or opp_p) else counts_txt
         vals = [
             m.get("subtype") or "—",
-            f"老{m.get('old', 0)} / 新{m.get('new', 0)}",
+            _sample_label(counts.get(m.get("subtype"), m)),
             m.get("dim") or "—",
             m.get("required") or "—",
             m.get("required_multi") or "—",
@@ -293,7 +305,7 @@ def _export_architecture(book: Workbook, data: dict, sub_order: list[str]):
 
 
 def _export_deltas(book: Workbook, data: dict, sub_order: list[str]):
-    """Sheet 3: 四维差异（12 列精简业务表，语义色块突出创新机会）。"""
+    """Sheet 3: 四维差异。占比保留数值格式，缺失情况附在对应单元格。"""
     sub_rank = {s: i for i, s in enumerate(sub_order)}
     rows = sorted(
         data.get("deltas", []),
@@ -312,14 +324,14 @@ def _export_deltas(book: Workbook, data: dict, sub_order: list[str]):
         level="机会等级",
         kind="变化类型",
         old_rate="老品普及率",
-        group_rate="成长新品占比",
+        group_rate="成长与待核组占比",
         control_rate="未成长新品占比",
         asins="代表变体ASIN",
         ai_verify="AI核验",
         ai_evidence="核验依据",
         task="建议验证方向",
     )
-    _tab_standard(
+    sheet = _tab_standard(
         book,
         "四维差异",
         rows,
@@ -332,10 +344,29 @@ def _export_deltas(book: Workbook, data: dict, sub_order: list[str]):
         center_cols={"dim", "level", "kind", "ai_verify"},
         width_overrides={
             "subtype": 22, "dim": 8, "attr": 18, "value": 20, "level": 16, "kind": 14,
-            "old_rate": 12, "group_rate": 14, "control_rate": 15,
+            "old_rate": 12, "group_rate": 18, "control_rate": 15,
             "asins": 26, "ai_verify": 18, "ai_evidence": 34, "task": 30,
         },
     )
+    for row_idx, delta in enumerate(rows, 2):
+        for group in ("old", "group", "control"):
+            known = delta.get(f"{group}_known")
+            total = delta.get(f"{group}_n")
+            if known is None or not total or known == total:
+                continue
+            cell = sheet.cell(row_idx, list(fields).index(f"{group}_rate") + 1)
+            if not known:
+                cell.value = "—"
+                cell.font = FONT_MUTED
+            cell.comment = Comment(f"该属性已知 {known}/{total} 款，未知 {total - known} 款。", "步骤19")
+
+
+def _known_rate(dist: dict):
+    if "known_rate" in dist:
+        return dist["known_rate"]
+    if dist.get("n") and dist.get("known") is not None:
+        return dist["known"] / dist["n"]
+    return None
 
 
 def _export_coverage_pivot(book: Workbook, data: dict, sub_order: list[str]):
@@ -363,24 +394,31 @@ def _export_coverage_pivot(book: Workbook, data: dict, sub_order: list[str]):
     )
 
     # 双行表头：第 1 行为分组头（细分类型 + 老/新样本量），第 2 行为指标子列头
-    row1 = ["属性基础信息（按四大维度分组）", "", "", "", ""]
+    row1 = ["正向命中数 / 全组样本数（无已知值显示 —，右侧详列已知率与主方案）", "", "", "", ""]
     row2 = ["序号", "维度", "属性名", "属性类型", "全量老品覆盖"]
     for s in sub_order:
         c = counts_by_sub.get(s, {})
-        label = f"{s} (老{c.get('old', 0)}/新{c.get('new', 0)})"
-        row1.extend([label, "", ""])
+        row1.extend([_safe_val(f"{s} ({_sample_label(c)})"), "", ""])
         row2.extend(["老品覆盖", "新品覆盖", "研发分层"])
+    # 追加说明块，保留原透视表中每个细分及研发分层的列号。
+    detail_start = len(row1) + 1
+    detail_fields = ["老品已知率", "新品已知率", "老品主方案", "主方案品牌数", "主方案家族数"]
+    detail_widths = [13, 13, 24, 15, 15]
+    for s in sub_order:
+        row1.extend([_safe_val(s)] + [""] * (len(detail_fields) - 1))
+        row2.extend(detail_fields)
 
     sheet.append(row1)
     sheet.append(row2)
-    _style_header_row(sheet, 1, fill=FILL_HEADER, height=26)
+    _style_header_row(sheet, 1, fill=FILL_HEADER, height=36)
     _style_header_row(sheet, 2, fill=FILL_HEADER, height=24)
 
     # 合并分组表头并交替浅色底，区分相邻细分类型
     sheet.merge_cells("A1:E1")
-    for idx, s in enumerate(sub_order):
-        start_col = 6 + idx * 3
-        end_col = start_col + 2
+    groups = [(6 + idx * 3, 3) for idx in range(len(sub_order))]
+    groups.extend((detail_start + idx * len(detail_fields), len(detail_fields)) for idx in range(len(sub_order)))
+    for idx, (start_col, width) in enumerate(groups):
+        end_col = start_col + width - 1
         sheet.merge_cells(start_row=1, start_column=start_col, end_row=1, end_column=end_col)
         g_fill = FILL_HEADER_BLUE if idx % 2 == 0 else FILL_HEADER_PINK
         for col in range(start_col, end_col + 1):
@@ -401,31 +439,50 @@ def _export_coverage_pivot(book: Workbook, data: dict, sub_order: list[str]):
         # 计算全量老品覆盖率（跨细分汇总 hits / n）
         tot_hits = 0
         tot_n = 0
+        has_known = False
         for s in sub_order:
             rec = lookup.get((a, s))
             if rec and rec.get("old", {}).get("n"):
                 tot_hits += int(rec["old"].get("hits") or 0)
                 tot_n += int(rec["old"].get("n") or 0)
-        all_old_rate = (tot_hits / tot_n) if tot_n else None
+                has_known |= rec["old"].get("known") != 0
+        all_old_rate = (tot_hits / tot_n) if tot_n and has_known else None
 
-        row_vals: list = [seq, dim, a, kind, all_old_rate]
+        row_vals: list = [seq, dim, _safe_val(a), kind, all_old_rate]
+        details = []
         sub_cells_meta: list[tuple[float | None, float | None, str, PatternFill | None]] = []
         for s in sub_order:
             rec = lookup.get((a, s))
             if not rec:
                 row_vals.extend([None, None, "—"])
                 sub_cells_meta.append((None, None, "—", FILL_GRAY))
+                details.extend([None] * len(detail_fields))
             else:
-                o_rate = rec.get("old", {}).get("rate")
-                n_rate = rec.get("new", {}).get("rate")
+                old, new = rec.get("old", {}), rec.get("new", {})
+                o_rate = old.get("rate") if old.get("known") != 0 else None
+                n_rate = new.get("rate") if new.get("known") != 0 else None
+                top = old.get("top")
+                details.extend([_known_rate(old), _known_rate(new), _safe_val(top),
+                                old.get("top_brands") if top else None, old.get("top_families") if top else None])
                 dec = rec.get("decision", "")
                 short_dec, fill = DECISION_SHORT.get(dec, (dec or "—", None))
                 row_vals.extend([o_rate, n_rate, short_dec])
                 sub_cells_meta.append((o_rate, n_rate, short_dec, fill))
 
         r_idx = seq + 2
-        sheet.append(row_vals)
-        sheet.row_dimensions[r_idx].height = 22
+        sheet.append(row_vals + details)
+        sheet.row_dimensions[r_idx].height = _estimate_height(details, detail_widths * len(sub_order))
+        for idx, value in enumerate(details):
+            cell = sheet.cell(r_idx, detail_start + idx)
+            offset = idx % len(detail_fields)
+            cell.border = BORDER_GROUP_LEFT if offset == 0 else BORDER_CELL
+            cell.alignment = Alignment(vertical="center", horizontal="center", wrap_text=True)
+            cell.font = FONT_BODY
+            if value is None or value == "":
+                cell.value = "—"
+                cell.font = FONT_MUTED
+            elif offset < 2:
+                cell.number_format = "0.0%"
 
         # 左侧 5 列样式
         for c_idx in range(1, 6):
@@ -481,6 +538,9 @@ def _export_coverage_pivot(book: Workbook, data: dict, sub_order: list[str]):
         sheet.column_dimensions[get_column_letter(base_c)].width = 10
         sheet.column_dimensions[get_column_letter(base_c + 1)].width = 10
         sheet.column_dimensions[get_column_letter(base_c + 2)].width = 15
+        for offset, width in enumerate(detail_widths):
+            col = detail_start + idx * len(detail_fields) + offset
+            sheet.column_dimensions[get_column_letter(col)].width = width
 
     if sheet.max_row >= 2 and sheet.max_column >= 1:
         sheet.auto_filter.ref = f"A2:{get_column_letter(sheet.max_column)}{sheet.max_row}"
@@ -523,7 +583,7 @@ def _export_brand_ladders(book: Workbook, data: dict):
                 brand=r.get("brand") or "—",
                 tier=f"T{r.get('tier_rank', 1)}",
                 subtype=r.get("subtype") or "—",
-                sample=f"{r.get('total', 0)} (老{r.get('old', 0)}/新{r.get('new', 0)})",
+                sample=f"{r.get('total', 0)} ({_sample_label(r)})",
                 price_band=_fmt_price_band(r.get("price_min"), r.get("price_max"), r.get("price_avg")),
                 sales_total=r.get("sales_total"),
                 sales_share=r.get("sales_share"),
@@ -543,7 +603,7 @@ def _export_brand_ladders(book: Workbook, data: dict):
             brand="品牌",
             tier="阶梯",
             subtype="产品细分类型",
-            sample="样本(老/新)",
+            sample="总样本与分龄",
             price_band="价格带(均价)",
             sales_total="12月销量",
             sales_share="品牌销量占比",
@@ -563,7 +623,7 @@ def _export_brand_ladders(book: Workbook, data: dict):
             "brand": 16,
             "tier": 7,
             "subtype": 22,
-            "sample": 15,
+            "sample": 20,
             "price_band": 18,
             "sales_total": 11,
             "sales_share": 12,
@@ -651,16 +711,29 @@ def _export_brand_evolution(book: Workbook, data: dict):
     )
 
 
+def sample_rows(data: dict) -> list[dict]:
+    """全类目含未细分样本。去重数直接沿用分析端，不能将各维度的关联款数相加。"""
+    rows = list(data.get("counts") or [])
+    summary = data.get("summary") or {}
+    if summary.get("signal_asins") is not None:
+        rows.append(dict(summary, subtype="全类目合计", total=summary.get("variants"),
+                         state=f"含未细分 {summary['untyped']} 款" if summary.get("untyped") else "全部样本"))
+    return rows
+
+
 def export(data, path):
+    from . import refresh_metrics
+
+    data = refresh_metrics(data)
     book = Workbook()
     book.remove(book.active)
     sub_order = _subtype_order(data)
 
     # 1. 细分概览
-    _tab_standard(
+    overview = _tab_standard(
         book,
         "细分概览",
-        data.get("counts", []),
+        sample_rows(data),
         dict(
             subtype="产品细分类型",
             old="老品",
@@ -675,6 +748,12 @@ def export(data, path):
             controls="未成长对照",
             unknown="年龄未知",
             state="样本情况",
+            total="总样本",
+            early="早期观察",
+            missing_last="末月未观察到",
+            signal_asins="关联新品（去重款数）",
+            signal_families="关联家族（去重）",
+            signal_count="有效属性差异（条）",
         ),
         freeze="B2",
         header_fill=FILL_HEADER,
@@ -684,6 +763,11 @@ def export(data, path):
         width_overrides={"subtype": 24, "state": 18, "listed_avg_date": 14,
                          "listed_avg_days": 14, "rating_avg": 10, "rating_count": 12},
     )
+    if overview.max_row > 1 + len(data.get("counts", [])):
+        # 合计行留在筛选范围外，避免排序后混入各细分。
+        overview.auto_filter.ref = f"A1:{get_column_letter(overview.max_column)}{overview.max_row - 1}"
+        for cell in overview[overview.max_row]:
+            cell.fill = FILL_HEADER_BLUE
 
     # 2. 四维架构与机会（对标 产品类型功能分层汇总）
     _export_architecture(book, data, sub_order)

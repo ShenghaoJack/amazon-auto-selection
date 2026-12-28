@@ -1,38 +1,69 @@
 """新老品四维分析。可由步骤 19 调用或独立复算已交付的标准化月表。"""
-from collections import Counter
 from datetime import date
 from pathlib import Path
 
 from core.mcp import _marketplace
 from tools.brand_monthly_split.config import write_json_atomic
-from .analysis import analyze
+from .analysis import analyze, update_signals
 from .brand_ladder import analyze_brands
 from .growth import CONFIRMED, EARLY, PENDING, evaluate
 from .sources import DIMENSIONS, attach_bsr, read_source
 from .verify import PSEUDO_LEVEL, verify_pending_deltas
 
 
-def _refresh_matrix_after_verify(data: dict) -> None:
-    """AI 定向核验剔除伪创新后，同步刷新四维架构矩阵中的机会数与待验证方案。"""
-    active = [d for d in data.get("deltas", []) if d.get("level") != PSEUDO_LEVEL]
-    for row in data.get("matrix", []):
-        sub, dim = row.get("subtype"), row.get("dim")
-        diff = [d for d in active if d.get("subtype") == sub and d.get("dim") == dim]
-        pri_obs = sorted({f"{x['attr']}={x['value']}" for x in diff if x.get("level") == "优先关注"})
-        tri_obs = sorted({f"{x['attr']}={x['value']}" for x in diff if x.get("level") == "单品试水"})
-        pen_obs = sorted({f"{x['attr']}={x['value']}" for x in diff if x.get("level") == "待核"})
-        obs_lines = []
-        if pri_obs:
-            obs_lines.append(f"优先({len(pri_obs)})：" + "、".join(pri_obs))
-        if tri_obs:
-            obs_lines.append(f"单品({len(tri_obs)})：" + "、".join(tri_obs))
-        if pen_obs:
-            obs_lines.append(f"待核({len(pen_obs)})：" + "、".join(pen_obs))
-        row["priority"] = len(pri_obs)
-        row["trial"] = len(tri_obs)
-        row["confirmed"] = len(pri_obs) + len(tri_obs)
-        row["pending"] = len(pen_obs)
-        row["observations"] = "\n".join(obs_lines)
+def refresh_metrics(data: dict) -> dict:
+    """旧版完整快照只在内存复算。沿用当时的商品、成长状态和核验结论，不读取后续交付。"""
+    summary = data.get("summary") or {}
+    if summary.get("metrics_version") is not None:
+        return data
+    source = data.get("products") or []
+    rows = list(source.values()) if isinstance(source, dict) else source
+    dims = {b["attr"]: b["dim"] for b in data.get("baseline") or []
+            if b.get("attr") and b.get("dim") in DIMENSIONS}
+    variants = data.get("variants") or []
+    end = str(summary.get("as_of") or "")[:7]
+    # 早期只有汇总或裁剪过的报告，无法可靠推断各方案覆盖率或去重数。
+    monthly = data.get("monthly") or []
+    if (not rows or not dims or not end or len(rows) != summary.get("variants", len(rows))
+            or len(dims) != summary.get("attrs", len(dims))
+            or len(monthly) != summary.get("rows", len(monthly))
+            or (data.get("brand_analysis") and not monthly)):
+        return data
+    if any(not isinstance(v, dict) or v.get("status") not in
+           {CONFIRMED, PENDING, EARLY, "未成长对照", "末月未观察到"} for v in variants):
+        return data
+    if any(not isinstance(p, dict) or not p.get("asin") or "age" not in p or "subtype" not in p
+           or not isinstance(p.get("attrs"), dict) or not dims.keys() <= p["attrs"].keys()
+           for p in rows):
+        return data
+    products = {p["asin"]: dict(p) for p in rows}
+    new_ids = {a for a, p in products.items() if p["age"] == "新品"}
+    if (len(products) != len(rows) or len(variants) != len(new_ids)
+            or {v.get("asin") for v in variants} != new_ids):
+        return data
+    for p in products.values():
+        p.setdefault("brand", "")
+        p.setdefault("source_row", None)
+        p.setdefault("price", None)
+
+    fresh = analyze(products, dims, variants, end)
+    # 只恢复同一差异的 AI 证据，已剔除项仍参与留痕但不计为有效线索。
+    def delta_key(row):
+        return tuple(row.get(k) for k in ("subtype", "dim", "attr", "value"))
+
+    prior = {delta_key(row): row for row in data.get("deltas") or []}
+    for row in fresh["deltas"]:
+        prev = prior.get(delta_key(row), {})
+        row.update({k: prev[k] for k in ("ai_verify", "ai_evidence", "ai_stats") if k in prev})
+        if prev.get("level") == PSEUDO_LEVEL:
+            row["level"] = PSEUDO_LEVEL
+    update_signals(fresh, products)
+    old_counts = {r["subtype"]: r for r in data.get("counts") or []}
+    fresh["counts"] = [{**old_counts.get(c["subtype"], {}), **c} for c in fresh["counts"]]
+    fresh["summary"] = {**summary, **fresh["summary"], "metrics_replayed": True}
+    if monthly:
+        fresh["brand_analysis"] = analyze_brands(products, dims, monthly, variants)
+    return {**data, **fresh}
 
 
 def _enrich_counts_market_metrics(counts: list[dict], products: dict, facts: list[dict]) -> None:
@@ -106,21 +137,14 @@ def run_analysis(source, output, *, market, cache=None, provider=None, llm=None,
     brand_analysis = analyze_brands(products, dims, facts, variants)
     verify_stats = verify_pending_deltas(source, data["deltas"], llm=llm, cache_path=vcache, log=log)
     if verify_stats.get("pseudo"):
-        _refresh_matrix_after_verify(data)
-    ages = Counter(p["age"] for p in products.values())
-    statuses = Counter(v["status"] for v in variants)
-    summary = dict(market=site, as_of=end.isoformat(), source=source.name,
-                   variants=len(products), rows=len(facts), subtypes=len(data["counts"]),
-                   old=ages["老品"], new=ages["新品"], unknown=ages["未知"],
-                   untyped=sum(not p["subtype"] for p in products.values()),
+        update_signals(data, products)
+    summary = data["summary"]
+    summary.update(market=site, as_of=end.isoformat(), source=source.name, rows=len(facts),
                    attrs=len(dims), bsr_rows=sum(f["bsr"] is not None for f in facts),
                    families=len(families), evaluated=sum(x["label"] != EARLY for x in families),
                    stable=sum(x["label"] == "稳定成长" for x in families),
-                   confirmed=statuses[CONFIRMED], pending=statuses[PENDING],
-                   dimensions={d: sum(x["dim"] == d and x.get("level") != PSEUDO_LEVEL for x in data["deltas"]) for d in DIMENSIONS},
-                   ai_verify=verify_stats,
-                   warnings=warnings)
-    data.update(summary=summary, families=families, cohorts=cohorts, variants=variants, events=events,
+                   ai_verify=verify_stats, warnings=warnings)
+    data.update(families=families, cohorts=cohorts, variants=variants, events=events,
                 products=list(products.values()), monthly=facts, brand_analysis=brand_analysis)
     voc = [dict(asin=v["asin"], family=v["family"], subtype=v["subtype"], status=v["status"],
                 reasons=v["reasons"], features=[dict(dim=d["dim"], attr=d["attr"], value=d["value"],

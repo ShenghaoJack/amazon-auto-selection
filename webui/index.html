@@ -1095,6 +1095,8 @@
 .s19-tbl{width:100%;border-collapse:collapse;font-size:13px;line-height:1.55}
 .s19-tbl th{position:sticky;top:0;background:#0e1628;color:var(--txt-2);font-weight:600;text-align:left;padding:9px 11px;border-bottom:1px solid var(--line-2);white-space:nowrap;z-index:2}
 .s19-tbl td{padding:9px 11px;border-bottom:1px solid var(--line);vertical-align:top;color:var(--txt)}
+#s19PaneCov td:nth-child(2){min-width:9em}
+#s19PaneCov td .s18-help{white-space:nowrap}
 .s19-tbl tr:hover td{background:rgba(122,162,255,.06)}
 .s19-badge{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
 .s19-asin-link{color:#7cc4ff;text-decoration:none;border-bottom:1px dashed rgba(124,196,255,.45);font-family:var(--mono)}
@@ -1229,6 +1231,8 @@
 </style>
 <link rel="stylesheet" href="/step18-panel.css?v=20261228-s18-ui2">
 <script src="/step18-panel.js?v=20261228-s18-ui2"></script>
+<link rel="stylesheet" href="/step19-summary.css?v=1">
+<script src="/step19-summary.js?v=1" defer></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -1974,7 +1978,8 @@
       <div id="s19Empty" class="empty" hidden></div>
       <div id="s19Content" hidden>
         <div id="s19Warnings" class="s19-warn-box" hidden></div>
-        <div id="s19GlobalBar" class="s19-sub-bar s19-global-bar" role="tablist" aria-label="全局总览与品牌阶梯"></div>
+        <div id="s19GlobalBar" class="s19-sub-bar s19-global-bar" role="tablist" aria-label="全局视图"></div>
+        <button hidden type="button" class="btn-sm btn-ghost" id="s19SummaryBack">返回 AI 创新总结</button>
         <div id="s19SubBar" class="s19-sub-bar" role="tablist" aria-label="按产品细分类型切换"></div>
         <div id="s19Kpis" class="s19-kpis"></div>
         <div id="s19SubView">
@@ -1989,6 +1994,7 @@
         </div>
         <div id="s19OverviewAll" hidden></div>
         <div id="s19BrandView" hidden></div>
+        <div id="s19SummaryView" hidden></div>
       </div>
     </div>
   </section>
@@ -2941,6 +2947,7 @@ function closeWorkbenchPanel(force=false) {
   if(panel){panel.style.display="none";$("workbenchParking").appendChild(panel);}
   __openWorkbenchPanel="";
   s19OverrideCat="";
+  window.Step19Summary?.pause();
   $("workbenchOverlay").style.display="none";
   const wrap=document.querySelector(".wrap"), header=document.querySelector("body > header");
   if(wrap) wrap.inert=false;
@@ -5655,6 +5662,11 @@ function renderAttrMergeReview() {
       + (merges.length > 60 || dels.length > 60 || definitions.length > 60 ? `<div class="tiny" style="color:var(--dim);margin-top:6px">各类仅显示前 60 条，完整清单见 16_产品属性标注/属性合并与删除审查.json</div>` : "");
   }
 
+  renderAttrContractAlerts(host);
+  renderAttrHighPriceCandidates(host);
+}
+
+function renderAttrContractAlerts(host) {
   // ★ 2026-12-21 P1: 展示 hint_schema 验收摘要（零覆盖数值/区间待核/阻断）、跨属性约束建议与维度分组建议
   let alertBox = $("attrContractAlerts");
   if (!alertBox) {
@@ -5704,7 +5716,9 @@ function renderAttrMergeReview() {
       + `</ul></div>`);
   }
   alertBox.innerHTML = `<summary style="cursor:pointer;font-weight:600;color:#6ee7b7">结构化契约与异常提醒：${esc(parts.join(" · "))}</summary>${html.join("")}`;
+}
 
+function renderAttrHighPriceCandidates(host) {
   // ★ 2026-12-22: 高价差异化补漏候选区（仅展示高价段有原文证据或有损归并候选，支持一键加入属性集）
   let hpBox = $("attrHighPriceCands");
   if (!hpBox) {
@@ -5714,7 +5728,11 @@ function renderAttrMergeReview() {
     host.appendChild(hpBox);
   }
   const hpList = (attrData && attrData.high_price_candidates) || [];
-  if (!hpList.length) { hpBox.hidden = true; return; }
+  if (!hpList.length) {
+    hpBox.hidden = true;
+    hpBox.replaceChildren();
+    return;
+  }
   hpBox.hidden = false;
   const hpEvCount = hpList.filter(c => Array.isArray(c.evidence) && c.evidence.length > 0).length;
   const hpClueCount = hpList.length - hpEvCount;
@@ -5937,6 +5955,7 @@ async function loadAttrSpec(force) {
   } catch (e) {
     if (sequence !== __attrLoadSequence || file !== selFile) return;
     attrData = null;
+    renderAttrMergeReview();
     const rows = $("attrRows");
     if (rows) rows.innerHTML = `<tr><td colspan="5" class="empty">加载失败: ${esc((e && e.message) || e)}</td></tr>`;
     const hint = $("attrStatusHint");
@@ -6854,6 +6873,7 @@ function watchAttrRefresh(d) {
 /* Step18 live panel is isolated in step18-panel.js. */
 /* ============ 步骤19 新老品四维分析面板 (2026-12-13, 按产品细分类型独立视图) ============ */
 let s19Data = null, s19SelectedSub = "", s19ActiveTab = "arch", s19CovDim = "", s19CovDec = "", s19DeltaDim = "", s19DeltaLvl = "", s19FreqDim = "", s19VarStatus = "", s19OverrideCat = "";
+let s19LoadSerial = 0, s19SourceFile = "", s19SummaryReturn = null;
 let s19SelectedBrand = "", s19BrandTab = "ladder", s19BrandDim = "", s19BrandEvoSub = "", s19BrandOnlyVaries = true;
 const S19_DIMS = ["功能", "结构", "材料", "技术"];
 const S19_DEC_ORDER = {"必备·锁定方案":0,"必备·多方案可选":1,"小样本必备·锁定方案":2,"小样本必备·多方案可选":3,"基础候选":4,"主流规格带":5,"可选":6,"差异":7,"描述或缺少正例":8,"缺老品基线":9};
@@ -6893,6 +6913,32 @@ function s19Pct(v) {
 function s19Num(v, d=1) {
   return (v === null || v === undefined || Number.isNaN(Number(v))) ? "—" : Number(v).toFixed(d);
 }
+// 数量取自同一批分析结果。旧文件缺少去重统计时，不以差异行数代替商品数。
+function s19AgeCounts(row) {
+  const {old, new: fresh} = row;
+  const unknown = row.unknown;
+  return {
+    total: row.total ?? row.variants ?? "—",
+    text: `老${old ?? "—"} / 新${fresh ?? "—"}` + (unknown === 0 ? "" : ` / 年龄未知${unknown ?? "—"}`),
+  };
+}
+function s19GrowthCard(row) {
+  return {
+    k:"新品成长复核",
+    v:`充分 ${row.confirmed ?? "—"} · 待核 ${row.pending ?? "—"}`,
+    s:`未成长对照 ${row.controls ?? "—"} · 早期观察 ${row.early ?? "—"} · 末月未见 ${row.missing_last ?? "—"}`,
+  };
+}
+function s19SignalText(row) {
+  return `${row.signal_asins ?? "—"} 款 · ${row.signal_count ?? "—"} 条差异`;
+}
+function s19SignalCard(row, title) {
+  return {
+    k:title,
+    v:s19SignalText(row),
+    s:`涉及 ${row.signal_families ?? "—"} 个家族，按新品 ASIN 去重，跨维度不累加`,
+  };
+}
 function s19Badge(txt) {
   const s = String(txt || "");
   let cls = "s19-b-dim";
@@ -6908,11 +6954,27 @@ function openStep19ForCat(encCat, encFile) {
   openWorkbenchPanel("secStep19");
 }
 function selectStep19Subtype(sub) {
+  s19SummaryReturn = null;
   s19SelectedSub = sub;
   renderStep19();
 }
+function s19OpenSummaryEvidence(sub, dim, item) {
+  s19SummaryReturn = [s19ActiveTab, s19DeltaDim, s19DeltaLvl, s19CovDim, s19CovDec];
+  s19SelectedSub = sub;
+  s19ActiveTab = item ? "arch" : "cov";
+  s19DeltaDim = dim; s19DeltaLvl = item?.level || ""; s19CovDim = dim; s19CovDec = "";
+  renderStep19();
+  const rows = document.querySelectorAll("#s19PaneArch tr[data-summary-attr]");
+  const target = item && Array.from(rows).find(r => r.dataset.summaryAttr === item.attr && r.dataset.summaryValue === item.value);
+  if (target) { target.classList.add("s19-summary-focus"); target.tabIndex = -1; target.focus({preventScroll:true}); }
+  (target || $(item ? "s19PaneArch" : "s19PaneCov")).scrollIntoView({block:"nearest"});
+}
 async function loadStep19(force) {
   const empty = $("s19Empty"), box = $("s19Content"), meta = $("s19Meta");
+  const request = ++s19LoadSerial;
+  const sourceFile = s19OverrideCat ? "" : selFile || "config.yaml";
+  window.Step19Summary?.reset();
+  s19SummaryReturn = null;
   empty.hidden = false; empty.textContent = "加载步骤19 新老品四维分析数据…"; box.hidden = true;
   const qs = s19OverrideCat
     ? `cat=${encodeURIComponent(s19OverrideCat)}`
@@ -6920,22 +6982,25 @@ async function loadStep19(force) {
   try {
     const res = await fetch(`/api/step19-innovation?${qs}`);
     const data = await res.json();
+    if (request !== s19LoadSerial) return;
     if (!data.ok || !data.ready) {
       empty.textContent = data.message || data.error || "尚未生成步骤19结果。";
       meta.textContent = ""; s19Data = null;
       return;
     }
     s19Data = data;
+    s19SourceFile = sourceFile;
     empty.hidden = true; box.hidden = false;
     const sm = data.summary || {};
     meta.textContent = `${data.cat} · 基准日 ${sm.as_of || ""} · 更新于 ${data.mtime || ""}`;
     const subs = (data.counts || []).map(c => c.subtype);
     // 默认聚焦第一个产品细分类型，不把所有细分混在一起看
-    if (!subs.includes(s19SelectedSub) && s19SelectedSub !== "__ALL__" && s19SelectedSub !== "__BRANDS__") {
+    if (!subs.includes(s19SelectedSub) && !["__ALL__", "__BRANDS__", "__SUMMARY__"].includes(s19SelectedSub)) {
       s19SelectedSub = subs[0] || "__ALL__";
     }
     renderStep19();
   } catch (err) {
+    if (request !== s19LoadSerial) return;
     empty.textContent = "加载失败：" + (err.message || err);
   }
 }
@@ -6946,6 +7011,11 @@ function renderStep19() {
   // 按 ASIN 聚合同类「月份早于上架日」告警，避免单个 ASIN 刷屏占满首屏
   const earlyByAsin = {};
   const otherWarns = [];
+  if (sm.metrics_replayed) {
+    otherWarns.push("面板已按新版口径复算历史数据。原 Excel 未更新，重新运行步骤19后可同步导出。");
+  } else if (!(sm.metrics_version >= 2)) {
+    otherWarns.push("旧版结果缺少复算所需的明细，覆盖率与必备判断可能不准确。请重新运行步骤19以校正统计。");
+  }
   rawWarns.forEach(w => {
     const m = String(w || "").match(/^(\d{4}-\d{2})\s+([A-Z0-9]{10})\s+月份早于上架日/);
     if (m) {
@@ -6975,23 +7045,22 @@ function renderStep19() {
 
   // 顶部独立「全局视图」模块（全部细分总览 + 品牌产品阶梯）与「产品细分类型」切换栏
   const counts = s19Data.counts || [];
-  const allActiveDeltas = (s19Data.deltas || []).filter(d => d.level !== "伪创新(老品已具备)");
   const brandCnt = ((s19Data.brand_analysis || {}).brands || []).length;
   const gBar = $("s19GlobalBar");
   if (gBar) {
     gBar.innerHTML = `<span class="s19-sub-label">全局视图：</span>`
       + `<button type="button" class="s19-sub-pill all-pill${s19SelectedSub === "__ALL__" ? " active" : ""}" data-s19-sub="__ALL__">全部细分总览 (${counts.length})</button>`
-      + `<button type="button" class="s19-sub-pill brand-pill${s19SelectedSub === "__BRANDS__" ? " active" : ""}" data-s19-sub="__BRANDS__">品牌产品阶梯 (${brandCnt})</button>`;
+      + `<button type="button" class="s19-sub-pill brand-pill${s19SelectedSub === "__BRANDS__" ? " active" : ""}" data-s19-sub="__BRANDS__">品牌产品阶梯 (${brandCnt})</button>`
+      + `<button type="button" class="s19-sub-pill s19-summary-pill${s19SelectedSub === "__SUMMARY__" ? " active" : ""}" data-s19-sub="__SUMMARY__">AI 创新总结</button>`;
     gBar.querySelectorAll("[data-s19-sub]").forEach(btn => {
       btn.onclick = () => selectStep19Subtype(btn.dataset.s19Sub);
     });
   }
   $("s19SubBar").innerHTML = `<span class="s19-sub-label">产品细分类型：</span>` + counts.map(c => {
     const active = s19SelectedSub === c.subtype ? " active" : "";
-    const oppCnt = allActiveDeltas.filter(d => d.subtype === c.subtype).length;
-    const tag = oppCnt > 0 ? ` · 机${oppCnt}` : "";
+    const tag = c.signal_count > 0 ? ` · ${s19SignalText(c)}` : "";
     return `<button type="button" class="s19-sub-pill${active}" data-s19-sub="${s19Esc(c.subtype)}">
-      <span>${s19Esc(c.subtype)}</span><span class="cnt">老${c.old}/新${c.new}${tag}</span>
+      <span>${s19Esc(c.subtype)}</span><span class="cnt">${s19Esc(s19AgeCounts(c).text + tag)}</span>
     </button>`;
   }).join("");
   $("s19SubBar").querySelectorAll("[data-s19-sub]").forEach(btn => {
@@ -7000,9 +7069,24 @@ function renderStep19() {
 
   const isAll = s19SelectedSub === "__ALL__";
   const isBrands = s19SelectedSub === "__BRANDS__";
-  $("s19SubView").hidden = isAll || isBrands;
+  const isSummary = s19SelectedSub === "__SUMMARY__";
+  $("s19SummaryView").hidden = !isSummary;
+  $("s19SummaryBack").hidden = !s19SummaryReturn;
+  $("s19SummaryBack").onclick = () => {
+    if (s19SummaryReturn) [s19ActiveTab, s19DeltaDim, s19DeltaLvl, s19CovDim, s19CovDec] = s19SummaryReturn;
+    selectStep19Subtype("__SUMMARY__");
+  };
+  $("s19SubView").hidden = isAll || isBrands || isSummary;
   $("s19OverviewAll").hidden = !isAll;
   $("s19BrandView").hidden = !isBrands;
+  $("s19SubBar").hidden = isSummary;
+  $("s19Kpis").hidden = isSummary;
+  if (isSummary) {
+    if (window.Step19Summary) window.Step19Summary.open(s19Data, s19SourceFile);
+    else $("s19SummaryView").textContent = "总结界面未加载，请刷新页面。";
+    return;
+  }
+  window.Step19Summary?.pause();
 
   if (isBrands) {
     renderStep19Brands();
@@ -7010,33 +7094,29 @@ function renderStep19() {
   }
 
   if (isAll) {
-    const dims = sm.dimensions || {};
-    const dimTotal = Object.values(dims).reduce((a, b) => a + Number(b || 0), 0);
     $("s19Kpis").innerHTML = [
-      {k:"类目唯一变体", v:`${sm.variants ?? 0}`, s:`老品 ${sm.old ?? 0} · 新品 ${sm.new ?? 0} · 月记录 ${sm.rows ?? 0}`},
-      {k:"产品细分类型", v:`${sm.subtypes ?? 0}`, s:`四维属性 ${sm.attrs ?? 0} 列 · BSR匹配 ${sm.bsr_rows ?? 0}`},
-      {k:"成长证据充分", v:`${sm.confirmed ?? 0}`, s:`成长待核 ${sm.pending ?? 0} · 参评家族 ${sm.evaluated ?? 0}`},
-      {k:"全类目四维机会项", v:`${dimTotal}`, s:`功能${dims["功能"]||0} · 结构${dims["结构"]||0} · 材料${dims["材料"]||0} · 技术${dims["技术"]||0}`},
+      {k:"类目唯一变体", v:sm.variants ?? "—", s:`${s19AgeCounts(sm).text} · 月记录 ${sm.rows ?? "—"}`},
+      {k:"产品细分类型", v:sm.subtypes ?? counts.length, s:`属性 ${sm.attrs ?? "—"} 列 · 未分型 ${sm.untyped ?? "—"} 款 · BSR 匹配 ${sm.bsr_rows ?? "—"} 条 · 参评家族 ${sm.evaluated ?? "—"}`},
+      s19GrowthCard(sm),
+      s19SignalCard(sm, "全类目四维差异"),
     ].map(x => `<div class="s19-kpi"><div class="k">${s19Esc(x.k)}</div><div class="v">${s19Esc(x.v)}</div><div class="s">${s19Esc(x.s)}</div></div>`).join("");
     renderStep19OverviewAll();
     return;
   }
 
   // 当前细分类型专属 KPI（排除伪创新，与顶部按钮、4张维度卡片完全同口径）
-  const cur = counts.find(c => c.subtype === s19SelectedSub) || {old:0,new:0,brands:0,confirmed:0,pending:0,controls:0,state:""};
+  const cur = counts.find(c => c.subtype === s19SelectedSub) || {};
+  const ages = s19AgeCounts(cur);
   const subBase = (s19Data.baseline || []).filter(b => b.subtype === s19SelectedSub);
-  const subDeltas = allActiveDeltas.filter(d => d.subtype === s19SelectedSub);
-  const isReq = d => d && d.includes("必备");
   const reqLockedCnt = subBase.filter(b => b.decision === "必备·锁定方案" || b.decision === "小样本必备·锁定方案").length;
   const reqMultiCnt = subBase.filter(b => b.decision === "必备·多方案可选" || b.decision === "小样本必备·多方案可选").length;
   const comCnt = subBase.filter(b => b.decision === "基础候选").length;
   const specCnt = subBase.filter(b => b.decision === "主流规格带").length;
-  const dimMap = Object.fromEntries(S19_DIMS.map(d => [d, subDeltas.filter(x => x.dim === d).length]));
   $("s19Kpis").innerHTML = [
-    {k:`${s19SelectedSub} · 样本`, v:`${cur.old + cur.new}`, s:`老品 ${cur.old}（${cur.brands} 品牌） · 新品 ${cur.new} · ${cur.state}`},
-    {k:"新品成长复核", v:`${cur.confirmed} / ${cur.pending}`, s:`证据充分 ${cur.confirmed} · 成长待核 ${cur.pending} · 未成长对照 ${cur.controls}`},
-    {k:"老品四维架构", v:`${reqLockedCnt + reqMultiCnt} / ${comCnt}`, s:`锁定必备 ${reqLockedCnt} · 多方案必配 ${reqMultiCnt} · 候选 ${comCnt} · 规格带 ${specCnt}`},
-    {k:"本细分四维机会项", v:`${subDeltas.length}`, s:`功能${dimMap["功能"]} · 结构${dimMap["结构"]} · 材料${dimMap["材料"]} · 技术${dimMap["技术"]}`},
+    {k:`${s19SelectedSub} · 样本`, v:ages.total, s:`${ages.text} · 老品品牌 ${cur.brands ?? "—"}`},
+    s19GrowthCard(cur),
+    {k:"老品四维架构", v:`必备 ${reqLockedCnt + reqMultiCnt} · 候选 ${comCnt}`, s:`锁定必备 ${reqLockedCnt} · 多方案必配 ${reqMultiCnt} · 规格带 ${specCnt}`},
+    s19SignalCard(cur, "本细分四维差异"),
   ].map(x => `<div class="s19-kpi"><div class="k">${s19Esc(x.k)}</div><div class="v">${s19Esc(x.v)}</div><div class="s">${s19Esc(x.s)}</div></div>`).join("");
 
   document.querySelectorAll("[data-s19-tab]").forEach(btn => {
@@ -7052,7 +7132,6 @@ function renderStep19() {
 }
 function renderStep19OverviewAll() {
   const counts = s19Data.counts || [];
-  const deltas = s19Data.deltas || [];
   const baseline = s19Data.baseline || [];
   const matrix = s19Data.matrix || [];
   const fmtBand = (lo, hi, avg) => {
@@ -7062,18 +7141,18 @@ function renderStep19OverviewAll() {
   };
   const overviewHtml = `<div class="s19-sec-title"><span>全部产品细分类型总览（点击任意细分类型进入独立视图）</span></div>
     <div class="s19-tbl-wrap"><table class="s19-tbl"><thead><tr>
-      <th>产品细分类型</th><th>样本(老/新 · 品牌)</th><th>价格带(均价)</th><th>上架时间(均值)</th><th>评分(均值)</th><th>12个月总销量(占比)</th><th>12个月总销额(占比)</th><th>新品销量占比</th><th>新品销额占比</th>
-      <th>必备/候选</th><th>成长(充分/待核)</th><th>四维机会项</th><th>样本情况</th><th>操作</th>
+      <th>产品细分类型</th><th>样本 / 老品品牌</th><th>价格带(均价)</th><th>上架时间(均值)</th><th>评分(均值)</th><th>12个月总销量(占比)</th><th>12个月总销额(占比)</th><th>新品销量占比</th><th>新品销额占比</th>
+      <th>必备/候选</th><th>新品成长复核</th><th>关联新品 / 属性差异</th><th>样本情况</th><th>操作</th>
     </tr></thead><tbody>` + counts.map(c => {
       const sb = baseline.filter(b => b.subtype === c.subtype);
       const reqN = sb.filter(b => (b.decision || "").includes("必备")).length;
       const comN = sb.filter(b => b.decision === "基础候选").length;
-      const dN = deltas.filter(d => d.subtype === c.subtype && d.level !== "伪创新(老品已具备)").length;
+      const ages = s19AgeCounts(c), growth = s19GrowthCard(c);
       const salesTxt = c.sales_total != null ? `${Math.round(c.sales_total).toLocaleString()} (${s19Pct(c.sales_share)})` : "—";
       const revTxt = c.revenue_total != null ? `$${Math.round(c.revenue_total).toLocaleString()} (${s19Pct(c.revenue_share)})` : "—";
       return `<tr>
         <td><strong>${s19Esc(c.subtype)}</strong></td>
-        <td style="white-space:nowrap">老${c.old} / 新${c.new} · ${c.brands}牌</td>
+        <td style="white-space:nowrap">${s19Esc(ages.text)}<br>共 ${s19Esc(ages.total)} 款 · 老品品牌 ${s19Esc(c.brands ?? "—")}</td>
         <td style="white-space:nowrap;font-size:12px">${s19Esc(fmtBand(c.price_min, c.price_max, c.price_avg))}</td>
         <td style="white-space:nowrap;font-size:12px">${c.listed_avg_date ? `${String(c.listed_avg_date).slice(0,7)}（均${c.listed_avg_days != null ? c.listed_avg_days : "—"}天）` : "—"}</td>
         <td style="font-family:var(--mono)">${c.rating_avg != null ? Number(c.rating_avg).toFixed(2) : "—"}</td>
@@ -7082,14 +7161,16 @@ function renderStep19OverviewAll() {
         <td style="font-family:var(--mono)">${c.new_sales_share != null ? s19Pct(c.new_sales_share) : "—"}</td>
         <td style="font-family:var(--mono)">${c.new_revenue_share != null ? s19Pct(c.new_revenue_share) : "—"}</td>
         <td>${reqN} / ${comN}</td>
-        <td>${c.confirmed} / ${c.pending}</td>
-        <td>${dN}</td><td>${s19Badge(c.state)}</td>
+        <td style="white-space:nowrap">${s19Esc(growth.v)}<br><small>${s19Esc(growth.s)}</small></td>
+        <td style="white-space:nowrap">${s19Esc(s19SignalText(c))}</td><td>${s19Badge(c.state)}</td>
         <td><button type="button" class="btn-sm btn-ghost" data-jump-sub="${s19Esc(c.subtype)}">进入该细分 →</button></td>
       </tr>`;
     }).join("") + `</tbody></table></div>`;
+  const dimCounts = (s19Data.overview || []).map(r => s19Badge(`${r.dim}　${s19SignalText(r)}`)).join("");
   const allMatHtml = matrix.length ? `<div class="s19-sec-title"><span>全部细分 · 四维架构矩阵</span></div>
+    <div class="s19-dim-stats">${dimCounts}</div>
     <div class="s19-tbl-wrap"><table class="s19-tbl"><thead><tr>
-      <th>产品细分类型</th><th>维度</th><th>老品</th><th>新品</th><th>必备·锁定方案</th><th>必备·多方案可选</th><th>基础候选(60–79%)</th><th>主流规格带</th><th>优先/单品/待核</th><th>待验证的具体方案</th>
+      <th>产品细分类型</th><th>维度</th><th>老品</th><th>新品</th><th>必备·锁定方案</th><th>必备·多方案可选</th><th>基础候选</th><th>主流规格带</th><th>关联新品 / 属性差异</th><th>优先/单品/待核（条）</th><th>待验证的具体方案</th>
     </tr></thead><tbody>` + matrix.map(r => {
       const pri = r.priority ?? r.confirmed ?? 0;
       const tri = r.trial ?? 0;
@@ -7102,6 +7183,7 @@ function renderStep19OverviewAll() {
       <td>${s19Esc(r.required_multi || "—")}</td>
       <td>${s19Esc(r.common || "—")}</td>
       <td>${s19Esc(r.specs || "—")}</td>
+      <td style="white-space:nowrap">${s19Esc(s19SignalText(r))}</td>
       <td style="white-space:nowrap">${pri} / ${tri} / ${pen}</td>
       <td style="white-space:pre-line">${s19Esc(r.observations || "—")}</td>
     </tr>`;
@@ -7114,6 +7196,8 @@ function renderStep19OverviewAll() {
 function renderStep19Arch(sub) {
   const mat = (s19Data.matrix || []).filter(r => r.subtype === sub);
   const subDeltas = (s19Data.deltas || []).filter(d => d.subtype === sub);
+  const excluded = "伪创新(老品已具备)";
+  const active = subDeltas.filter(d => d.level !== excluded);
   // 按当前细分类型实时生成 4 张宽版四维架构与机会卡（2×2 布局 + 标签化分项，隐藏空行）
   const splitChips = (str, cls="") => {
     if (!str) return "";
@@ -7128,7 +7212,7 @@ function renderStep19Arch(sub) {
   };
   const cards = `<div class="s19-dim-grid">` + S19_DIMS.map(dim => {
     const m = mat.find(r => r.dim === dim) || {};
-    const ds = subDeltas.filter(d => d.dim === dim && d.level !== "伪创新(老品已具备)");
+    const ds = active.filter(d => d.dim === dim);
     const pri = ds.filter(d => d.level === "优先关注" || d.level === "优先验证").length;
     const tri = ds.filter(d => d.level === "单品试水" || d.level === "单品实验").length;
     const pen = ds.length - pri - tri;
@@ -7141,10 +7225,10 @@ function renderStep19Arch(sub) {
     if (m.required_multi) rows.push(`<div class="s19-dim-row"><span class="s19-row-lbl s19-lbl-multi">必配多方案</span>${splitChips(m.required_multi)}</div>`);
     if (m.common) rows.push(`<div class="s19-dim-row"><span class="s19-row-lbl s19-lbl-com">基础候选</span>${splitChips(m.common)}</div>`);
     if (m.specs) rows.push(`<div class="s19-dim-row"><span class="s19-row-lbl s19-lbl-spec">主流规格带</span>${splitChips(m.specs)}</div>`);
-    if (oppHtml) rows.push(`<div class="s19-dim-row"><span class="s19-row-lbl s19-lbl-opp">新品机会</span><div class="s19-chips">${oppHtml}</div></div>`);
-    const bodyHtml = rows.length ? `<div class="s19-dim-rows">${rows.join("")}</div>` : `<div class="s19-dim-empty">该维度暂无显著老品基线或新品机会</div>`;
+    if (oppHtml) rows.push(`<div class="s19-dim-row"><span class="s19-row-lbl s19-lbl-opp">新品差异</span><div class="s19-chips">${oppHtml}</div></div>`);
+    const bodyHtml = rows.length ? `<div class="s19-dim-rows">${rows.join("")}</div>` : `<div class="s19-dim-empty">该维度暂无显著老品基线或新品差异</div>`;
     return `<div class="s19-dim-card">
-      <h4><span>${dim}</span><span class="s19-badge ${ds.length ? "s19-b-acc" : "s19-b-dim"}">${ds.length} 项机会</span></h4>
+      <h4><span>${dim}</span><span class="s19-badge ${ds.length ? "s19-b-acc" : "s19-b-dim"}">${s19Esc(s19SignalText(m))}</span></h4>
       <div class="s19-dim-stats">
         ${s19Badge("优先 " + pri)}
         ${s19Badge("单品 " + tri)}
@@ -7156,45 +7240,52 @@ function renderStep19Arch(sub) {
   }).join("") + `</div>`;
 
   const lvls = [...new Set(subDeltas.map(d => d.level))];
-  const deltas = subDeltas.filter(d => (!s19DeltaDim || d.dim === s19DeltaDim) && (!s19DeltaLvl || d.level === s19DeltaLvl));
-  const deltaHtml = `<div class="s19-sec-title"><span>${s19Esc(sub)} · 四维差异与创新机会明细（${deltas.length} / ${subDeltas.length}）</span></div>
+  if (!lvls.includes(s19DeltaLvl)) s19DeltaLvl = "";
+  const audit = s19DeltaLvl === excluded;
+  const pool = audit ? subDeltas.filter(d => d.level === excluded) : active;
+  const deltas = pool.filter(d => (!s19DeltaDim || d.dim === s19DeltaDim) && (!s19DeltaLvl || d.level === s19DeltaLvl));
+  const rate = (pct, hits, n, known) => {
+    if (!n) return "—";
+    const ratio = known === 0 ? "—" : `${s19Pct(pct)}（${hits ?? "—"}/${n}）`;
+    return s19Esc(ratio) + `<div class="s18-help">已知 ${s19Esc(known ?? "—")}/${s19Esc(n)}</div>`;
+  };
+  const deltaHtml = `<div class="s19-sec-title"><span>${s19Esc(sub)} · ${audit ? "已排除差异" : "四维差异明细"}（${deltas.length} / ${pool.length} 条）</span></div>
     <div class="s19-filters">
       <select id="s19DeltaDimSel"><option value="">全部维度</option>${S19_DIMS.map(d => `<option value="${d}"${s19DeltaDim===d?" selected":""}>${d}</option>`).join("")}</select>
-      <select id="s19DeltaLvlSel"><option value="">全部机会等级</option>${lvls.map(l => `<option value="${s19Esc(l)}"${s19DeltaLvl===l?" selected":""}>${s19Esc(l)}</option>`).join("")}</select>
+      <select id="s19DeltaLvlSel"><option value="">全部有效差异</option>${lvls.map(l => `<option value="${s19Esc(l)}"${s19DeltaLvl===l?" selected":""}>${s19Esc(l)}</option>`).join("")}</select>
     </div>
     <div class="s19-tbl-wrap"><table class="s19-tbl"><thead><tr>
       <th>维度</th><th>属性 = 新品方案</th><th>机会等级</th><th>变化类型</th>
       <th title="同细分全部老品中采用该方案的比例">老品普及率</th>
-      <th title="同细分成长新品（证据充分+待核）中采用该方案的比例及涉及品牌数">成长新品占比</th>
+      <th title="同细分全部新品中采用该方案的比例">全部新品占比</th>
+      <th title="同细分成长新品（证据充分+待核）中采用该方案的比例及涉及品牌数">成长组占比（含待核）</th>
       <th title="同细分未成长新品对照组中采用该方案的比例">未成长新品占比</th>
       <th>代表 ASIN</th><th>AI核验</th>
     </tr></thead><tbody>` + (deltas.length ? deltas.map(d => {
-      const ctrlHits = d.control_hits ?? (d.control_n && d.control_rate != null ? Math.round(d.control_rate * d.control_n) : null);
-      const brandTag = d.brands ? ` · ${d.brands}品牌` : "";
-      return `<tr>
+      const brandTag = d.brands ? `<small>命中 ${s19Esc(d.brands)} 品牌</small>` : "";
+      return `<tr data-summary-attr="${s19Esc(d.attr)}" data-summary-value="${s19Esc(d.value)}">
       <td>${s19Badge(d.dim)}</td>
       <td><strong>${s19Esc(d.attr)}</strong> = ${s19Esc(d.value)}</td>
       <td>${s19Badge(d.level)}</td>
       <td>${s19Esc(d.kind)}</td>
-      <td>${s19Pct(d.old_rate)} <span style="color:var(--dim)">(${d.old_count}/${d.old_n})</span></td>
-      <td>${s19Pct(d.group_rate)} <span style="color:var(--dim)">(${d.hits}/${d.group_n}${brandTag})</span></td>
-      <td>${s19Pct(d.control_rate)}${d.control_n ? ` <span style="color:var(--dim)">(${ctrlHits}/${d.control_n})</span>` : ""}</td>
+      <td>${rate(d.old_rate, d.old_count, d.old_n, d.old_known)}</td>
+      <td>${rate(d.new_rate, d.new_count, d.new_n, d.new_known)}</td>
+      <td>${rate(d.group_rate, d.hits, d.group_n, d.group_known)}${brandTag}</td>
+      <td>${rate(d.control_rate, d.control_hits, d.control_n, d.control_known)}</td>
       <td style="font-family:var(--mono);font-size:11px">${s19AsinLinks(d.asins)}</td>
       <td style="font-size:11.5px">${d.ai_verify ? s19Badge(d.ai_verify) + (d.ai_evidence ? `<div style="color:var(--txt-2);margin-top:3px">${s19Esc(d.ai_evidence)}</div>` : "") : "—"}</td>
     </tr>`;
-    }).join("") : `<tr><td colspan="9" style="text-align:center;color:var(--dim);padding:20px">该细分类型当前筛选下无四维差异项</td></tr>`) + `</tbody></table></div>`;
+    }).join("") : `<tr><td colspan="10" style="text-align:center;color:var(--dim);padding:20px">该细分类型当前筛选下无四维差异项</td></tr>`) + `</tbody></table></div>`;
 
   const subBase = (s19Data.baseline || []).filter(b => b.subtype === sub);
-  const NEG_TOPS = new Set(["", "0", "否", "无", "不支持", "不适用", "未明确", "不明确", "未知", "N/A", "None"]);
-  const ZERO_RE = /^0+(?:\.0+)?(?:\s*(?:个|台|颗|只|片|格|餐|次|组|条|件|ml|l|w|v|mah|db|cm|mm|kg|g))?$/i;
   const freqPool = subBase.map(b => {
     const o = b.old || {};
     const top = String(o.top || "").trim();
-    if (!o.n || b.decision === "描述或缺少正例" || NEG_TOPS.has(top) || ZERO_RE.test(top)) return null;
-    const count = b.attr_kind === "能力有无" ? (o.hits || 0) : ((o.values && o.values[top]) || o.hits || 0);
-    const rate = o.value_rate != null ? o.value_rate : (count / o.n);
+    if (!o.n || !top || b.decision === "描述或缺少正例") return null;
+    const count = o.values?.[top];
+    const rate = o.value_rate;
     if (!count || !rate || rate <= 0) return null;
-    return { dim: b.dim, attr: b.attr, top, count, n: o.n, rate, brands: b.brands ?? "—", example: String(b.examples || "").split("、")[0] || "—" };
+    return { dim: b.dim, attr: b.attr, top, count, n: o.n, rate, brands: o.top_brands ?? "—" };
   }).filter(Boolean);
   const freqRows = s19FreqDim
     ? freqPool.filter(r => r.dim === s19FreqDim).sort((a, b) => b.rate - a.rate || b.count - a.count)
@@ -7204,7 +7295,7 @@ function renderStep19Arch(sub) {
       <select id="s19FreqDimSel"><option value="">全部四大维度（各 Top 6）</option>${S19_DIMS.map(d => `<option value="${d}"${s19FreqDim===d?" selected":""}>${d}</option>`).join("")}</select>
     </div>
     <div class="s19-tbl-wrap" style="max-height:340px"><table class="s19-tbl"><thead><tr>
-      <th>维度</th><th>高频属性 = 主流方案</th><th>命中 / 老品数</th><th>覆盖率</th><th>品牌数</th>
+      <th>维度</th><th>高频属性 = 主流方案</th><th>命中 / 老品数</th><th>方案普及率</th><th>采用该方案的品牌数</th>
     </tr></thead><tbody>` + (freqRows.length ? freqRows.map(r => `<tr>
       <td>${s19Badge(r.dim)}</td>
       <td><strong>${s19Esc(r.attr)}</strong> = ${s19Esc(r.top)}</td>
@@ -7226,30 +7317,43 @@ function renderStep19Cov(sub) {
     .filter(b => (!s19CovDim || b.dim === s19CovDim) && (!s19CovDec || b.decision === s19CovDec))
     .sort((a, b) => (S19_DEC_ORDER[a.decision] ?? 9) - (S19_DEC_ORDER[b.decision] ?? 9) || ((b.old?.rate ?? -1) - (a.old?.rate ?? -1)));
   const bar = (val, cls="") => val == null ? "—" : `<div class="s19-bar-cell"><div>${s19Pct(val)}</div><div class="s19-bar ${cls}"><i style="width:${Math.min(100, Math.max(0, val*100)).toFixed(1)}%"></i></div></div>`;
+  const coverage = (dist, cls="") => {
+    if (!dist.n) return "—";
+    const known = dist.known == null ? "—" : `${dist.known}/${dist.n}（${s19Pct(dist.known_rate ?? dist.known / dist.n)}）`;
+    const rate = dist.known === 0 ? "—" : bar(dist.rate, cls);
+    return `${rate}<div class="s18-help">已知 ${s19Esc(known)}</div>`;
+  };
+  const distribution = dist => {
+    const items = Object.entries(dist.values || {}).sort((a, b) => b[1] - a[1])
+      .map(([value, count]) => s19Esc(`${value}(${count})`));
+    const first = items.slice(0, 5).join("、") || "—";
+    if (items.length <= 5) return first;
+    return first + `<details><summary>其余 ${items.length - 5} 项</summary>${items.slice(5).join("、")}</details>`;
+  };
   $("s19PaneCov").innerHTML = `<div class="s19-filters">
       <select id="s19CovDimSel"><option value="">全部维度</option>${S19_DIMS.map(d => `<option value="${d}"${s19CovDim===d?" selected":""}>${d}</option>`).join("")}</select>
       <select id="s19CovDecSel"><option value="">全部研发判断</option>${decs.map(d => `<option value="${d}"${s19CovDec===d?" selected":""}>${d}</option>`).join("")}</select>
-      <span class="s18-help">${s19Esc(sub)} · 共 ${rows.length} / ${subBase.length} 个属性（按必备→候选→规格带→可选排序）</span>
+      <span class="s18-help">${s19Esc(sub)} · ${rows.length} / ${subBase.length} 个属性。覆盖率按具备该属性的商品数除以组内全部商品数计算。明确为否计入已知，无已知值显示 —。</span>
     </div>
     <div class="s19-tbl-wrap"><table class="s19-tbl"><thead><tr>
       <th>维度</th><th>属性</th><th>属性类型</th><th>老品覆盖率</th><th>新品覆盖率</th>
-      <th>主流方案 / 规格摘要</th><th>主配置普及率</th><th>研发判断</th><th>品牌/家族</th><th>老品已知值分布</th><th>新品已知值分布</th>
+      <th>老品主流方案 / 规格摘要</th><th>主配置普及率</th><th>研发判断</th><th>老品品牌 / 家族</th><th>老品已知值分布</th><th>新品已知值分布</th>
     </tr></thead><tbody>` + rows.map(b => {
       const o = b.old || {}, n = b.new || {};
-      const distStr = Object.entries(o.values || {}).slice(0, 5).map(([k, v]) => `${k}(${v})`).join("、");
-      const newDistStr = Object.entries(n.values || {}).slice(0, 5).map(([k, v]) => `${k}(${v})`).join("、");
+      const moduleScope = b.attr_kind === "规格档位" || b.decision?.includes("多方案");
+      const moduleCounts = moduleScope && b.brands != null ? `<div class="s18-help">全部方案 ${s19Esc(b.brands)} / ${s19Esc(b.families ?? "—")}</div>` : "";
       return `<tr>
         <td>${s19Badge(b.dim)}</td>
         <td><strong>${s19Esc(b.attr)}</strong></td>
         <td>${s19Badge(b.attr_kind || "方案选型")}</td>
-        <td>${bar(o.rate)}</td>
-        <td>${bar(n.rate, "new")}</td>
+        <td>${coverage(o)}</td>
+        <td>${coverage(n, "new")}</td>
         <td>${s19Esc(b.summary_text || o.top || "—")}</td>
-        <td>${bar(o.value_rate)}</td>
+        <td>${o.top ? bar(o.value_rate) : "—"}</td>
         <td>${s19Badge(b.decision)}</td>
-        <td>${b.brands ?? "—"} / ${b.families ?? "—"}</td>
-        <td style="font-size:11.5px;color:var(--txt-2)">${s19Esc(distStr || "—")}</td>
-        <td style="font-size:11.5px;color:var(--txt-2)">${s19Esc(newDistStr || "—")}</td>
+        <td style="white-space:nowrap">${o.top ? s19Esc(`主配置 ${o.top_brands ?? "—"} / ${o.top_families ?? "—"}`) : "—"}${moduleCounts}</td>
+        <td style="font-size:11.5px;color:var(--txt-2)">${distribution(o)}</td>
+        <td style="font-size:11.5px;color:var(--txt-2)">${distribution(n)}</td>
       </tr>`;
     }).join("") + `</tbody></table></div>`;
   $("s19CovDimSel").onchange = e => { s19CovDim = e.target.value; renderStep19Cov(sub); };
@@ -7314,7 +7418,7 @@ function renderStep19Brands() {
     + brands.map(b => {
       const act = s19SelectedBrand === b.brand ? " active" : "";
       return `<button type="button" class="s19-sub-pill${act}" data-s19-brand="${s19Esc(b.brand)}">`
-        + `<span>${s19Esc(b.brand)}</span><span class="cnt">${b.subtypes_count}细分 · 老${b.old}/新${b.new}</span></button>`;
+        + `<span>${s19Esc(b.brand)}</span><span class="cnt">${b.subtypes_count}细分 · ${s19Esc(s19AgeCounts(b).text)}</span></button>`;
     }).join("")
     + `<button type="button" class="s19-sub-pill all-pill${s19SelectedBrand === "__ALL_BRANDS__" ? " active" : ""}" data-s19-brand="__ALL_BRANDS__">全部品牌总览 (${brands.length})</button>`
     + `</div>`;
@@ -7340,14 +7444,14 @@ function renderStep19Brands() {
 
     box.innerHTML = brandBar + `<div class="s19-sec-title"><span>全部品牌产品阶梯与四维变化总览（点击品牌进入详细阶梯分析）</span></div>
       <div class="s19-tbl-wrap"><table class="s19-tbl"><thead><tr>
-        <th>品牌</th><th>细分阶梯数</th><th>样本(老/新)</th><th>成长新品(充分/待核)</th><th>价格带</th><th>12个月总销量(份额)</th>
+        <th>品牌</th><th>细分阶梯数</th><th>样本与年龄分布</th><th>成长新品(充分/待核)</th><th>价格带</th><th>12个月总销量(份额)</th>
         <th>产品价格阶梯路径（低→高）</th><th>四维变化(跨细分/老→新)</th><th>操作</th>
       </tr></thead><tbody>` + brands.map(b => {
         const share = b.sales_share != null ? b.sales_share : (totalSales > 0 ? Number(b.sales_total || 0) / totalSales : 0);
         return `<tr>
           <td><strong>${s19Esc(b.brand)}</strong></td>
           <td>${b.subtypes_count}</td>
-          <td style="white-space:nowrap">${b.total}（老${b.old}/新${b.new}）</td>
+          <td style="white-space:nowrap">${b.total}（${s19Esc(s19AgeCounts(b).text)}）</td>
           <td style="white-space:nowrap">${b.confirmed ?? 0} / ${b.pending ?? 0}</td>
           <td style="white-space:nowrap">${s19Esc(fmtBand(b.price_min, b.price_max, b.price_avg))}</td>
           <td style="font-family:var(--mono);white-space:nowrap">${Math.round(b.sales_total || 0).toLocaleString()} <span style="color:var(--dim)">(${s19Pct(share)})</span></td>
@@ -7373,7 +7477,7 @@ function renderStep19Brands() {
   const dc = curB.dim_changes || {};
 
   $("s19Kpis").innerHTML = [
-    {k:`${curB.brand} · 品牌样本`, v:`${curB.total}`, s:`老品 ${curB.old} · 新品 ${curB.new} · ${curB.families} 个产品家族`},
+    {k:`${curB.brand} · 品牌样本`, v:`${curB.total}`, s:`${s19AgeCounts(curB).text} · ${curB.families} 个产品家族`},
     {k:"产品细分阶梯与价格带", v:`${curB.subtypes_count} 阶梯`, s:fmtBand(curB.price_min, curB.price_max, curB.price_avg)},
     {k:"12个月总销量与新品成长", v:`${Math.round(curB.sales_total || 0).toLocaleString()}`, s:`成长证据充分 ${curB.confirmed} · 成长待核 ${curB.pending}`},
     {k:"四维属性变化汇总", v:`${curB.step_up_count + curB.evolution_count}`, s:`功能${dc["功能"]||0} · 结构${dc["结构"]||0} · 材料${dc["材料"]||0} · 技术${dc["技术"]||0}（跨细分${curB.step_up_count}/老→新${curB.evolution_count}）`},
@@ -7429,7 +7533,7 @@ function renderStep19Brands() {
             <span class="s19-tier-tag">T${r.tier_rank} · ${fmtPrice(r.price_avg)}</span>
           </div>
           <div class="s19-ladder-meta">
-            <span>样本 ${r.total} (老${r.old}/新${r.new})</span>
+            <span>样本 ${r.total}（${s19Esc(s19AgeCounts(r).text)}）</span>
             ${growTag}
             <span>价格 ${s19Esc(fmtBand(r.price_min, r.price_max, r.price_avg))}</span>
             <span>销量 ${Math.round(r.sales_total || 0).toLocaleString()} (${s19Pct(r.sales_share)})</span>

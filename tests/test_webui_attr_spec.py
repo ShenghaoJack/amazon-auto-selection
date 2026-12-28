@@ -210,6 +210,37 @@ def test_save_after_confirm_resets_to_pending(server, ws_tmp):
     assert json.loads(_spec_path(ws_tmp).read_text(encoding="utf-8"))["status"] == "pending_confirm"
 
 
+def test_high_price_candidates_clear_and_repopulate_without_contract_summary():
+    """最后一项隐藏后彻底清空，下一类目缺少验收摘要也应独立刷新候选区。"""
+    playwright = pytest.importorskip("playwright.sync_api")
+    html = (ROOT / "webui" / "index.html").read_text(encoding="utf-8")
+    render = html[html.index("function renderAttrMergeReview("):html.index("function updateAttrStatus(")]
+    with playwright.sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).is_file():
+            pytest.skip("Local Chromium is required")
+        browser = pw.chromium.launch(executable_path=pw.chromium.executable_path)
+        page = browser.new_page()
+        page.set_content('<section id="secAttr"><div class="card-body"></div></section>')
+        page.add_script_tag(content="""
+            const $ = id => document.getElementById(id), esc = String, toast = () => {};
+            let attrData;
+        """ + render)
+        refresh = "data => { attrData = data; renderAttrMergeReview(); }"
+        page.evaluate(refresh, {"acceptance_report": {}, "high_price_candidates": [{"name": "保温时长"}]})
+        box = page.locator("#attrHighPriceCands")
+        box.locator("summary").click()
+        box.get_by_text("本次隐藏", exact=True).click()
+        assert box.is_hidden() and box.inner_html() == ""
+        assert page.evaluate("attrData.high_price_candidates") == []
+
+        page.evaluate(refresh, {"high_price_candidates": [{"name": "滤芯寿命"}]})
+        assert box.is_visible() and "滤芯寿命" in box.text_content()
+        assert "保温时长" not in box.text_content()
+        page.evaluate(refresh, {})
+        assert box.is_hidden() and box.inner_html() == ""
+        browser.close()
+
+
 def test_attr_spec_normalizes_old_hp_status_and_save_blocks_alias_or_invalid_schema(server, ws_tmp, monkeypatch):
     """回归：旧高价候选 JSON 的无原文错误标签在读取时自动纠正；保存时阻断别名重复与非法 schema 且保留原版本。"""
     root = _mk(ws_tmp)

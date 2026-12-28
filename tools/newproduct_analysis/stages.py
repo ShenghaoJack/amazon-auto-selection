@@ -100,9 +100,11 @@ def merge_family_chains(facts: Iterable[Record], cfg: AnalysisConfig,
                         facts_all: Iterable[Record] | None = None) -> list[Record]:
     """以变体ASIN 为连接键做并查集，输出家族表（一行 = 一个家族）。"""
     facts = list(facts)
-    var_parents: dict[str, set[str]] = defaultdict(set)
+    first_seen: dict[str, dict[str, str]] = defaultdict(dict)
     for f in facts:
-        var_parents[f["asin"]].add(f["parent"])
+        by_parent = first_seen[f["asin"]]
+        parent, month = f["parent"], f["month"]
+        by_parent[parent] = min(month, by_parent.get(parent, month))
 
     parents = sorted({f["parent"] for f in facts})
     idx = {p: n for n, p in enumerate(parents)}
@@ -127,8 +129,10 @@ def merge_family_chains(facts: Iterable[Record], cfg: AnalysisConfig,
     merged_pairs: list[tuple[str, str, str]] = []
     blocked_pairs: list[tuple[str, str, str]] = []
     # 只有"父体 A 退场、父体 B 接手同一变体"（活动月份不重叠）才算同一条链接的延续
-    for asin, ps in var_parents.items():
-        ps = sorted([p for p in ps if p in idx], key=lambda x: min(active.get(x) or {"9999-99"}))
+    for asin, seen in first_seen.items():
+        # 父体同月开始活跃时，按该变体实际进入各父体的月份排序。
+        # 仍并列时以父 ASIN 兜底，避免相邻合并随集合遍历顺序漂移。
+        ps = sorted(seen, key=lambda p: (min(active.get(p) or {"9999-99"}), seen[p], p))
         for k in range(1, len(ps)):
             a, b = ps[k - 1], ps[k]
             if coexists(a, b):

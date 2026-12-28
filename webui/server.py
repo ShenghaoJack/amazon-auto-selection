@@ -28,6 +28,7 @@ import webbrowser
 import yaml
 from collections import deque
 from functools import lru_cache
+from hashlib import sha256
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -757,6 +758,7 @@ OP_ACTIONS = {
     "/api/reset-step": "重置步骤",
     "/api/archive": "归档快照",
     "/api/integrated-report/build": "生成整合报告",
+    "/api/step19-summary/generate": "生成步骤19创新总结",
     "/api/keyword-lists/save": "保存关键词清单",
     "/api/keyword-lists/stop": "暂停/恢复关键词抓取",
     "/api/keyword-lists/confirm": "确认关键词并续跑",
@@ -3706,8 +3708,12 @@ class Handler(BaseHTTPRequestHandler):
                 "cat": cat,
                 "message": "该类目尚未生成步骤19「新老品四维分析」结果（需先完成步骤14.6扩搜月表与步骤18标准化后运行步骤19）。",
             }
+        from tools.product_innovation import refresh_metrics
+
         json_path = s19_dir / "innovation.json"
-        data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+        raw = json_path.read_bytes()
+        source_id = sha256(raw).hexdigest()
+        data = refresh_metrics(json.loads(raw.decode("utf-8-sig")))
         st = json_path.stat()
         std_path = integrated_download_path(cat, droot, "brand_standardized")
         split_path = integrated_download_path(cat, droot, "brand_split")
@@ -3825,6 +3831,7 @@ class Handler(BaseHTTPRequestHandler):
             "cat": cat,
             "data_root": droot,
             "dir": str(s19_dir),
+            "source_id": source_id,
             "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
             "has_xlsx": (s19_dir / "新老品四维分析.xlsx").is_file(),
             "has_brand_standardized": bool(std_path and std_path.is_file()),
@@ -3844,6 +3851,42 @@ class Handler(BaseHTTPRequestHandler):
         if str(q.get("include_monthly", ["0"])[0]) in ("1", "true", "yes"):
             out["monthly"] = data.get("monthly") or []
         return out
+
+    def _api_step19_summary(self, params, *, generate=False):
+        from core.config import Config, apply_env_overrides
+        from webui.step19_summary import SummarySession
+
+        cat = safe_cat_name(params.get("cat"))
+        (self._require_run if generate else self._require_cat)(cat)
+        # 跟随实际打开的运行配置；类目中心直接打开时，使用该类目的配置。
+        file = params.get("file")
+        if file is not None and not isinstance(file, str):
+            raise ValueError("非法的配置文件参数。")
+        if file:
+            path = safe_config_path(file)
+            if path.parent != RUN_DIR.resolve() and not any(
+                p.resolve() == path for p, _ in self._config_files_cached()
+            ):
+                raise ValueError("请选择运行台已有的类目配置。")
+            values = load_yaml_file(path)
+            if str(values.get("CAT") or "").strip() != cat:
+                raise ValueError("所选配置与面板类目不同，请刷新面板。")
+            droot = str(values.get("DATA_ROOT") or "data")
+        else:
+            droot = _cat_data_root(cat)
+            config_path = cat_root_dir(cat, droot) / "config.yaml"
+            values = load_yaml_file(config_path if config_path.is_file() else PROJECT_ROOT / "config.yaml")
+        root = cat_root_dir(cat, droot)
+        directory = _resolve_step19_dir(cat, droot)
+        if not directory or not (directory / "innovation.json").is_file():
+            raise ValueError("该类目尚未生成步骤 19 四维分析结果。")
+        config = Config(apply_env_overrides({**values, "CAT": cat}))
+        session = SummarySession(directory / "innovation.json", cat, config, root, params.get("source_id"))
+        if generate:
+            return session.start(params.get("revision"), params.get("previous"))
+        result = session.view(with_evidence=params.get("poll") != "1")
+        result["can_generate"] = self._can_run_cat(cat)
+        return result
 
     def _api_integrated(self, q) -> dict:
         """GET /api/integrated-report?cat=… → 三份输入是否齐备 + 成品状态(按钮据此显示)。"""
@@ -4311,6 +4354,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_step15_settings(q))
             elif path == "/api/step19-innovation":
                 self._json(self._api_step19_innovation(q))
+            elif path == "/api/step19-summary":
+                self._json(self._api_step19_summary({k: v[0] for k, v in q.items()}))
             elif path == "/api/keyword-lists":
                 cfg = self._status_cfg(q.get("file", [None])[0])
                 raw_preview = q.get("preview_core", [None])[0]
@@ -4342,7 +4387,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_attr_spec(q))
             elif path == "/api/attr-spec/dsh-chat":
                 self._json(self._api_attr_spec_dsh_chat_get(q))
-            elif path == "/step18-panel.js" or path == "/step18-panel.css":
+            elif path in ("/step18-panel.js", "/step18-panel.css", "/step19-summary.js", "/step19-summary.css"):
                 asset = WEBUI_DIR / path.lstrip("/")
                 self._send(200, asset.read_bytes(), "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
             elif path == "/api/std-workspace":
@@ -4471,6 +4516,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_archive(self._read_body()))
             elif path == "/api/integrated-report/build":
                 self._json(self._api_integrated_build(self._read_body()))
+            elif path == "/api/step19-summary/generate":
+                self._json(self._api_step19_summary(self._read_body(), generate=True))
             elif path == "/api/keyword-lists/save":
                 body = self._read_body()
                 cfg = self._status_cfg(str(body.get("config_file") or "config.yaml"))
