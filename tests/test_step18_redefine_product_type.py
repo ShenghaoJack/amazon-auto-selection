@@ -459,3 +459,88 @@ def test_failed_or_incomplete_classification_is_retried(tmp_path, failure):
     retry = _classify(ws, llm)
     assert retry["status"] == "done" and not retry["result"]["warnings"]
     assert len(llm.prompts) == 4
+
+
+def test_define_product_types_auto_condenses_when_exceeding_limit():
+    """初始归纳超过15个细分类型时，应自动触发二次收敛合并并控制在上限内。"""
+    state = _make_sample_state()
+
+    class _VerboseLLM:
+        def __init__(self):
+            self.prompts = []
+
+        def chat_json(self, prompt, **_kwargs):
+            self.prompts.append(prompt)
+            if len(self.prompts) == 1:
+                return {
+                    "key_attributes": ["供电方式", "操作方式"],
+                    "rationale": "初始拆分过细",
+                    "types": [
+                        {"priority": i, "name": f"细分款{i}", "parent_type": "食物处理器", "criteria": f"条件{i}"}
+                        for i in range(1, 17)
+                    ],
+                }
+            return {
+                "rationale": "按供电方式收敛为3类",
+                "types": [
+                    {"priority": 1, "name": "插电食物处理器", "parent_type": "食物处理器", "criteria": "供电方式=插电式"},
+                    {"priority": 2, "name": "无线充电食物处理器", "parent_type": "食物处理器", "criteria": "供电方式=USB充电"},
+                    {"priority": 3, "name": "手动食物处理器", "parent_type": "食物处理器", "criteria": "供电方式=手动"},
+                ],
+            }
+
+    llm = _VerboseLLM()
+    taxonomy = define_product_types_from_attrs(llm, state)
+    assert len(llm.prompts) == 2
+    assert "收敛合并到 15 个以内" in llm.prompts[1]
+    assert len(taxonomy["types"]) == 3
+    assert taxonomy["rationale"] == "按供电方式收敛为3类"
+
+
+def test_redefine_product_type_prunes_zero_sample_subtypes(tmp_path):
+    """逐行分类后应自动剔除 0 样本细分类型、重排 priority，且全未明确时不清空分类清单。"""
+    from tools.attr_stability.step18_model import prune_zero_sample_subtypes
+
+    ws = _build_workspace_fixture(tmp_path)
+    llm = _TypeModel()
+    llm.types = [
+        {"priority": 1, "name": "手动切碎器", "parent_type": "切碎器", "criteria": "供电方式=手动"},
+        {"priority": 2, "name": "无人命中的配件", "parent_type": "配件", "criteria": "主体为独立配件"},
+        {"priority": 3, "name": "插电切碎器", "parent_type": "切碎器", "criteria": "供电方式=插电式"},
+    ]
+    # _TypeModel 只会把行 3 分给 types[0]，其余行分给 types[1]；改为只命中 types[0] 与 types[2]
+    orig_chat = llm.chat_json
+
+    def _chat(prompt, **kwargs):
+        if "重新定义一套" in prompt:
+            return orig_chat(prompt, **kwargs)
+        return {
+            "items": [
+                {"row_id": "1", "value": "插电切碎器", "basis": "供电方式=插电式"},
+                {"row_id": "2", "value": "插电切碎器", "basis": "供电方式=插电式"},
+                {"row_id": "3", "value": "手动切碎器", "basis": "供电方式=手动"},
+                {"row_id": "4", "value": "插电切碎器", "basis": "供电方式=插电式"},
+            ]
+        }
+
+    llm.chat_json = _chat
+    res = _classify(ws, llm)
+    assert res["status"] == "done"
+    tax_types = res["result"]["taxonomy"]["types"]
+    assert [(t["priority"], t["name"], t["count"]) for t in tax_types] == [
+        (1, "手动切碎器", 1),
+        (2, "插电切碎器", 3),
+    ]
+    # 缓存复用也返回裁剪后的 2 类
+    res2 = _classify(ws, llm)
+    assert res2["status"] == "done" and res2["result"]["classification_reused"] is True
+    assert [t["name"] for t in res2["result"]["taxonomy"]["types"]] == ["手动切碎器", "插电切碎器"]
+
+    # 边界：全部行均未明确时，不返回空 types
+    all_unknown = prune_zero_sample_subtypes(
+        {"types": llm.types, "has_hierarchy": True},
+        {"1": ("未明确", "无证据")},
+    )
+    assert len(all_unknown["types"]) == 3
+
+

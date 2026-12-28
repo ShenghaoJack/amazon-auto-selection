@@ -795,6 +795,7 @@ def start_redefine_product_type(workspace, request, config_values, *, client_fac
     from tools.attr_stability.step18_model import (
         build_product_type_correction_report,
         define_product_types_from_attrs,
+        prune_zero_sample_subtypes,
         reclassify_product_types,
     )
     from tools.attr_stability.step18_workspace import unknown
@@ -877,6 +878,7 @@ def start_redefine_product_type(workspace, request, config_values, *, client_fac
             saved = _read_classification(cache_path, fingerprint, rows)
             if saved:
                 taxonomy, classified = saved
+                taxonomy = prune_zero_sample_subtypes(taxonomy, classified)
                 warnings = []
                 progress("分类依据未变，沿用上次完整结果并重新核对差异")
             else:
@@ -885,6 +887,7 @@ def start_redefine_product_type(workspace, request, config_values, *, client_fac
                     llm, current, key_attributes=key_attributes or None, guidance=guidance, progress=progress,
                 )
                 classified, warnings = reclassify_product_types(llm, current, taxonomy, progress=progress)
+                taxonomy = prune_zero_sample_subtypes(taxonomy, classified)
                 if not warnings and len(classified) == len(rows) and all(t["criteria"] for t in taxonomy["types"]):
                     classification_cache = (cache_path, {
                         "key": fingerprint, "taxonomy": taxonomy, "classified": classified,
