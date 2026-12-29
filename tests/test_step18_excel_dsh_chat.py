@@ -194,7 +194,29 @@ def test_quick_mapping_skips_uncertain_measurements_and_preserves_ranges():
     ]
     assert _deterministic_format_map(
         {"name": "容量", "rule": "numeric", "unit": "L"}, [{"value": v} for v in raw]
-    ) == {"1000~2500ml": "1-2.5L", "1 L": "1L"}
+    ) == {"1000~2500ml": "1-2.5L", "1 L": "1L", "约2.5 L": "2.5L", "≤2L": "2L"}
+    assert _deterministic_format_map(
+        {"name": "单次制冰时长", "rule": "numeric", "unit": "分钟"},
+        [{"value": v} for v in (
+            "约40分钟", "约5分钟", "约10至15分钟", "less than 15 minutes",
+            "少于15分钟", "最长15分钟", "90分钟（3个2.5英寸冰球）", "8-11分钟",
+        )],
+    ) == {
+        "约40分钟": "40分钟",
+        "约5分钟": "5分钟",
+        "约10至15分钟": "10-15分钟",
+        "less than 15 minutes": "15分钟",
+        "少于15分钟": "15分钟",
+        "最长15分钟": "15分钟",
+        "90分钟（3个2.5英寸冰球）": "90分钟",
+    }
+    from tools.attr_stability.synonym_layer import canonical_name, mine_rules
+    assert mine_rules({"A": {"别名": ["B"]}}) == {}
+    assert canonical_name("单次制冰时长", {"synonyms": {}, "rules": {"制": "方式"}}) == "单次制冰时长"
+    assert canonical_name("日产冰量", {"synonyms": {}, "rules": {"产": "方式"}}) == "日产冰量"
+    from steps.step16_attribute_annotation import _merge_synonym_duplicates
+    kept = _merge_synonym_duplicates([{"name": "是否饮水功能", "hint": "是否支持饮水机出水功能", "runs": 3}], layer=None)
+    assert kept[0]["name"] == "是否饮水功能"
     assert _deterministic_format_map(
         {"name": "容量", "rule": "numeric", "unit": "L", "params": {"zero_issue": True}},
         [{"value": v} for v in ("0 L", "0~1 L", "2 L")],
@@ -1376,5 +1398,60 @@ def test_step18_rejudge_retries_transient_network_errors_and_preserves_other_chu
     assert chunk_calls["n"] == 4
     assert len(edits) == 1 and edits[0]["attribute"] == "属性01" and edits[0]["value"] == "已核对"
     assert any("调用失败" in w.get("reason", "") for w in warnings)
+
+
+def test_step17_vision_prompt_hints_and_step18_advise_batch_coverage():
+    """验证步骤17视觉提示词注入完整hint，以及步骤18先给建议的分批拆分与唯一值覆盖统计。"""
+    from tools.attr_stability.gapfill import build_vision_prompt
+    import webui.step18_dsh_chat as mod
+
+    vp = build_vision_prompt(
+        {"xl_row": 2, "标题": "Countertop Ice Maker"},
+        ["取冰方式"],
+        n_images=5,
+        hints_by_attr={"取冰方式": "形态：多选；翻盖取冰→顶部开盖取冰；冰铲/冰篮→需手动取冰"},
+        values_by_attr={"取冰方式": ["顶部开盖取冰", "冰篮取冰", "需手动取冰"]},
+    )
+    assert "完整填写说明与判定边界" in vp
+    assert "翻盖取冰→顶部开盖取冰" in vp
+
+    attrs = [{"name": f"属性{i:02d}"} for i in range(1, 24)]
+    uvals = {a["name"]: [{"value": f"v{j}", "count": 1} for j in range(1, 6)] for a in attrs}
+    batches = mod._partition_advise_attr_batches(attrs, uvals, max_attrs=10, max_unique=180)
+    assert [len(b) for b in batches] == [10, 10, 3]
+
+    sugs = [{"attribute": "属性01", "text": "归并", "value_maps": {"v1": "v2", "v3": "v2"}}]
+    mod._attach_suggestion_coverage(sugs, uvals)
+    cov = sugs[0]["coverage"]
+    # v1, v3 in froms; v2 in target -> 3 covered; v4, v5 uncovered
+    assert cov["covered"] == 3 and cov["total"] == 5 and cov["uncovered_count"] == 2
+    assert set(cov["uncovered_sample"]) == {"v4", "v5"}
+
+
+def test_step18_rename_attribute_preserves_order_values_and_supports_rollback(tmp_path: Path):
+    """步骤18重命名属性：保持列顺序、保留所有行取值与定义、拦截重名，且支持回滚恢复。"""
+    ws = _make_workspace(tmp_path)
+    base = ws.open()
+    orig_order = [a["name"] for a in base["attributes"]]
+    orig_vals = [r["attributes"]["材质"]["value"] for r in base["rows"]]
+
+    # 重名拦截
+    with pytest.raises(ValueError, match="已存在"):
+        ws.rename_attribute("材质", "水箱容量", base["version"])
+
+    # 正常重命名
+    renamed = ws.rename_attribute("材质", "主体材质", base["version"])
+    assert [a["name"] for a in renamed["attributes"]] == ["主体材质" if x == "材质" else x for x in orig_order]
+    assert [r["attributes"]["主体材质"]["value"] for r in renamed["rows"]] == orig_vals
+    assert all("材质" not in r["attributes"] for r in renamed["rows"])
+    assert any(d.get("name") == "主体材质" for d in renamed["definitions"]["attributes"])
+
+    # 回滚/撤销恢复原属性名（验证 attribute patch 可逆）
+    undo_prop = ws.restore_proposal(renamed["version"], selective=True, expected=renamed["version"])
+    rolled = ws.apply(undo_prop["id"], renamed["version"])
+    assert [a["name"] for a in rolled["attributes"]] == orig_order
+    assert [r["attributes"]["材质"]["value"] for r in rolled["rows"]] == orig_vals
+
+
 
 

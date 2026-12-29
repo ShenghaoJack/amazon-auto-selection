@@ -83,7 +83,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     return res;
   };
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  const kinds = {import:"导入原始标注",merge:"同义归并",reannotate:"按要求重判",std_plan:"按标准值方案表标准化",redefine_product_type:"全属性归纳产品类型",audit:"二审「否」依据",delete_row:"删除商品行",delete_rows_value:"按属性值删除商品",delete_attribute:"删除属性列",undo:"仅撤销某次操作",rollback:"恢复历史版本",dsh_chat:"DeepSeek CLI对话标准化",manual_edit:"表格手改单元格"};
+  const kinds = {import:"导入原始标注",merge:"同义归并",reannotate:"按要求重判",std_plan:"按标准值方案表标准化",redefine_product_type:"全属性归纳产品类型",audit:"二审「否」依据",delete_row:"删除商品行",delete_rows_value:"按属性值删除商品",delete_attribute:"删除属性列",rename_attribute:"重命名属性",undo:"仅撤销某次操作",rollback:"恢复历史版本",dsh_chat:"DeepSeek CLI对话标准化",manual_edit:"表格手改单元格"};
   function timingText(t) {
     if(!t || typeof t!=="object")return "";
     const fmt=ms=>`${(Number(ms)/1000).toFixed(2)}秒`;
@@ -699,6 +699,7 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     q("#s18ValRejudge").disabled = blocked || !selected;
     q("#s18ValDeleteRows").disabled = blocked || !selected;
     q("#s18AttrDeleteCol").disabled = blocked;
+    if (q("#s18AttrRenameCol")) q("#s18AttrRenameCol").disabled = blocked;
     q("#s18ValClearSel").disabled = !selected || active;
   }
 
@@ -1293,11 +1294,20 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
             <div class="s18-help" style="margin:2px 0 0;color:#fbbf24">${esc(rejudgeDesc)}</div>
           </div>`
         : "";
+      const cov = s.coverage && typeof s.coverage === "object" ? s.coverage : null;
+      const covHtml = cov && cov.total > 0
+        ? (cov.uncovered_count === 0
+          ? `<div class="s18-help" style="margin:2px 0 0;color:#6ee7b7">唯一值覆盖 ${cov.covered}/${cov.total}（已全覆盖）</div>`
+          : `<div class="s18-help" style="margin:2px 0 0;color:#fbbf24" title="${esc((cov.uncovered_sample || []).join(" / "))}">唯一值覆盖 ${cov.covered}/${cov.total}（余 ${cov.uncovered_count} 项未映射）</div>`)
+        : "";
+      const staleHtml = rejudgeOnlyAdopted
+        ? `<div class="s18-help" style="margin:2px 0 0;color:#fbbf24">复核后建议可能已过期，可点「先给建议」刷新</div>`
+        : "";
       return `<tr class="${mapsLocked ? "is-adopted is-locked" : ((adopted || rejudgeChecked) ? "is-adopted" : "")}" data-s18-sug-row="${key}" data-s18-sug-persisted="${mapsLocked ? "1" : "0"}">
         <td>${mapsLocked
           ? `<label class="s18-sug-check is-locked" title="该建议已采纳并应用，不可再次勾选"><input type="checkbox" checked disabled>${adoptedLabel}</label>`
           : `<label class="s18-sug-check" title="勾选后应用本行取值映射与逐行修正（不自动触发多模态重判）"><input type="checkbox" data-s18-sug-adopt="${key}" ${adopted ? "checked" : ""}>${adopted ? "已勾映射" : "采纳映射"}</label>`}</td>
-        <td><div class="s18-sug-attr">${esc(s.attribute)} <span class="s18-sug-status ${persistedAdopted ? "adopted" : "pending"}">${persistedAdopted ? adoptedLabel : "未采纳"}</span></div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行${ed.rejudge_requests.length ? " · 可复核" : ""}</div></td>
+        <td><div class="s18-sug-attr">${esc(s.attribute)} <span class="s18-sug-status ${persistedAdopted ? "adopted" : "pending"}">${persistedAdopted ? adoptedLabel : "未采纳"}</span></div><div class="s18-help" style="margin:2px 0 0">${ed.maps.length} 项取值 · ${ed.cell_edits.length} 项逐行${ed.rejudge_requests.length ? " · 可复核" : ""}</div>${covHtml}${staleHtml}</td>
         <td><textarea class="s18-sug-text" data-s18-sug-text="${key}" rows="6" placeholder="该属性的诊断/规则/边界/人工确认点" ${mapsLocked ? "readonly" : ""}>${esc(ed.text)}</textarea></td>
         <td>
           ${mapRows}
@@ -1768,6 +1778,23 @@ const S18_DEFAULT_SUGGEST_PROMPT = "请先对当前步骤18标准化结果做一
     q("#s18GridSearch")?.addEventListener("input", e => { gridSearch = e.target.value; gridPage = 0; renderExcelGrid(); });
     q("#s18GridOnlyChanged")?.addEventListener("change", e => { gridOnlyChanged = !!e.target.checked; gridPage = 0; renderExcelGrid(); });
     q("#s18AttrSugClose")?.addEventListener("click", () => selectAttribute(""));
+    q("#s18AttrRenameCol")?.addEventListener("click", async () => {
+      if (!activeSugAttr) return;
+      const targetAttr = activeSugAttr;
+      const rawNext = prompt(`修改属性名称（仅修改列名，不影响该列已标注的取值，可在下方「操作记录与回滚」中撤销）：`, targetAttr);
+      if (rawNext === null) return;
+      const nextName = String(rawNext || "").trim();
+      if (!nextName || nextName === targetAttr) return;
+      try {
+        await post("rename-attribute", { attribute: targetAttr, new_name: nextName });
+        options.toast?.(`已将属性「${targetAttr}」重命名为「${nextName}」`, "ok");
+        await load();
+        await loadGrid(file, generation);
+        selectAttribute(nextName);
+      } catch (e) {
+        notice(`重命名属性失败：${e.message}`, true);
+      }
+    });
     q("#s18AttrDeleteCol")?.addEventListener("click", async () => {
       if (!activeSugAttr) return;
       const targetAttr = activeSugAttr;

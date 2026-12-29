@@ -5964,6 +5964,9 @@ class Handler(BaseHTTPRequestHandler):
         if action == "delete-attribute":
             workspace.delete_attribute(body.get("attribute"), expected)
             return {**workspace.summary(), "ready": True}
+        if action == "rename-attribute":
+            workspace.rename_attribute(body.get("attribute"), body.get("new_name"), expected)
+            return {**workspace.summary(), "ready": True}
         if action == "value-rows-info":
             current = workspace.open()
             workspace._fresh(current, expected)

@@ -363,26 +363,22 @@ def _merge_synonym_duplicates(attrs: list, layer: dict | None = None) -> list:
     out: list = []
     for key, items in groups.items():
         if len(items) == 1:
-            # ★ 2026-10-21: 单体也用同义键当规范名 —— 否则"本次只抽到一个变体"就保留原名,
-            #   跨运行仍会出现 是否支持自动模式 / 是否带自动模式 这种差异(实测)。
-            one = dict(items[0])
-            one["name"] = key
-            out.append(one)
+            # 2026-12-29: 同义键仅用于分组判重，不再用剥离词缀后的 key 覆写原始完整属性名
+            # （避免把「是否饮水功能」砍成读不通的「是否饮水」）。
+            out.append(dict(items[0]))
             continue
-        best = max(items, key=lambda a: (int(a.get("runs") or 0), len(str(a.get("hint") or ""))))
+        best = max(items, key=lambda a: (int(a.get("runs") or 0), len(str(a.get("hint") or "")), len(str(a.get("name") or ""))))
         merged = dict(best)
-        # ★ 2026-10-21 关键改动: **规范名 = 同义键**(而不是保留原始变体)。
-        #   为什么: 跨运行的"同义不同名"(电源方式/供电方式、支持X/带X)各次运行里只出现一个变体,
-        #   `_merge_synonym_duplicates` 的"两个变体都在才合并"永远触发不了 → 名字每次跑都变。
-        #   直接用确定性的同义键当名字, 无论抽到哪个变体, 输出都一致。
-        merged["name"] = key
+        # 保留票数最高的原始完整属性名，其余同组名记入 aliases
         _hints = [str(a.get("hint") or "") for a in items]
         merged["hint"] = _tv_union_hints(max(_hints, key=len) if _hints else "", _hints)
         merged["runs"] = max(int(a.get("runs") or 0) for a in items)
-        # 别名汇总(供全局词库沉淀): 组内所有原始名 + 各自已有的别名
         _als: set = set()
         for a in items:
-            _als.update(str(x) for x in (a.get("aliases") or []) if str(x).strip())
+            nm = str(a.get("name") or "").strip()
+            if nm and nm != merged["name"]:
+                _als.add(nm)
+            _als.update(str(x) for x in (a.get("aliases") or []) if str(x).strip() and str(x).strip() != merged["name"])
         if _als:
             merged["aliases"] = sorted(_als)
         # 新/老传播: 只要有一个"老"(is_new=False), 合并结果就是"老"(避免把老维度误标成新增)
@@ -2614,11 +2610,8 @@ class Step16AttributeAnnotation(BaseStep):
             canon = mapping.get(nm)
             if canon and canon != nm:
                 a["name"] = canon
-        try:
-            _syn_layer = _syn_load_layer(ctx.paths.cat_root)
-        except Exception:  # noqa: BLE001
-            _syn_layer = None
-        attrs = _merge_synonym_duplicates(attrs, layer=_syn_layer)
+        # 2026-12-29 用户口径：关闭跨类目全局同义词自动改名，仅做本类目内同义归并。
+        attrs = _merge_synonym_duplicates(attrs, layer=None)
         _fix_bare_names(attrs, log=lambda m: self.log(ctx, m))
         attrs = step16_attributes(attrs)
         # 2026-12-22: 保留 innovative 标记，不再静默剥离；供面板标识高价/新技术候选
@@ -3147,17 +3140,9 @@ class Step16AttributeAnnotation(BaseStep):
         #   补 LLM 全局归并没合掉的那部分。放在 _merge_prev_spec 之后, 新旧同义名会一起被折叠。
         # ★ 2026-10-21: 先过**全局同义词层**(词库命中的别名→已确认规范名; 规则库→自动挖的替换)。
         #   这是跨运行稳定的主机制 —— 确认过一次的名字从此固定; 同义键只是新概念的兜底。
-        _syn_layer = None
-        try:
-            _syn_layer = _syn_load_layer(ctx.paths.cat_root)
-            _n_syn = len((_syn_layer or {}).get("synonyms") or {})
-            _n_rule = len((_syn_layer or {}).get("rules") or {})
-            if _n_syn or _n_rule:
-                self.log(ctx, "全局同义词层: 词库 %d 条 · 规则 %d 条" % (_n_syn, _n_rule))
-        except Exception as exc:  # noqa: BLE001
-            self.log(ctx, "⚠ 加载全局同义词层失败(忽略): %s" % exc)
+        # 2026-12-29 用户口径：关闭跨类目全局同义词自动改名，仅做本类目内同义归并。
         before_syn = len(attrs)
-        attrs = _merge_synonym_duplicates(attrs, layer=_syn_layer)
+        attrs = _merge_synonym_duplicates(attrs, layer=None)
         if len(attrs) != before_syn:
             self.log(ctx, "确定性同义归一化: %d → %d 个属性" % (before_syn, len(attrs)))
         # ★ 硬规定(2026-10-20 用户口径 A): 功能性属性(是否X 等) `runs>=2` 豁免, 其余 `runs>2`。

@@ -2795,12 +2795,27 @@ class Step17AttrAnnotation(BaseStep):
                 _vnotes = load_attr_notes(_r_dir, _r_id) or {}
         except Exception:  # noqa: BLE001
             _vnotes = {}
-        if _vvalues:
-            self.log(ctx, "视觉补充: 已注入 %d 个属性的受控值到提示词"
-                     % len(_vvalues))
+        _vhints: dict[str, str] = {}
+        try:
+            from tools.attr_stability.feature_groups import annotation_hint
+            for _a in (self._spec_attributes or []):
+                if not isinstance(_a, dict):
+                    continue
+                _nm = str(_a.get("name") or "").strip()
+                _ht = annotation_hint(_a)
+                if _nm and _ht:
+                    _vhints[_nm] = _ht
+        except Exception:  # noqa: BLE001
+            _vhints = {}
+        if _vvalues or _vhints:
+            self.log(ctx, "视觉补充: 已注入 %d 个属性受控值 · %d 个完整填写说明"
+                     % (len(_vvalues), len(_vhints)))
 
-        # 用户选择低细节视觉补充；细节级别参与断点指纹，避免混用不同口径的结果。
-        detail = "low"
+        # 视觉细节级别可配置（VISION_DETAIL: low/high/auto，默认 low 控成本）；参与断点指纹避免串口径。
+        raw_detail = str(ctx.config.get("VISION_DETAIL", "low") or "low").strip().lower()
+        detail = raw_detail if raw_detail in ("low", "high", "auto") else "low"
+        # 单行待补属性过多时按每组 10 个分片追问，避免一次问 20-35 个属性导致视觉注意力稀释漏看细节。
+        _VISION_ATTR_CHUNK_SIZE = 10
         # ---- 断点续跑: 读回已完成的 gap 结果, 只跑剩余行 ----
         out_dir = ctx.resolve_artifact(OUT_DIR)
         ckpt_path = os.path.join(out_dir, "视觉补充.checkpoint.json")
@@ -2810,11 +2825,19 @@ class Step17AttrAnnotation(BaseStep):
             row = row_by.get(item["xl_row"])
             if row is not None:
                 urls = self._row_image_urls(row, img_col)
-                vision_prompts[str(item["xl_row"])] = build_vision_prompt(
-                    row, item["待补属性"], n_images=len(urls),
-                    notes=_vnotes, values_by_attr=_vvalues)
+                gap_list = list(item["待补属性"])
+                chunks = [gap_list[i:i + _VISION_ATTR_CHUNK_SIZE]
+                          for i in range(0, len(gap_list), _VISION_ATTR_CHUNK_SIZE)]
+                vision_prompts[str(item["xl_row"])] = "\n---CHUNK---\n".join(
+                    build_vision_prompt(
+                        row, ch, n_images=len(urls),
+                        notes=_vnotes, hints_by_attr=_vhints, values_by_attr=_vvalues,
+                    )
+                    for ch in chunks
+                )
         vision_context = {**self._annotation_cache_context(ctx), "detail": detail,
-                          "notes": _vnotes, "values": _vvalues}
+                          "chunk_size": _VISION_ATTR_CHUNK_SIZE,
+                          "notes": _vnotes, "hints": _vhints, "values": _vvalues}
         ckpt_key = self._vision_input_key(
             plan, img_col, rows=rows, context={**vision_context, "prompts": vision_prompts})
         row_keys = {
@@ -2867,26 +2890,39 @@ class Step17AttrAnnotation(BaseStep):
             if not urls:
                 skipped.add(it["xl_row"])     # 无图 → 视觉补不了, 重试无意义
                 return None
-            prompt = build_vision_prompt(row, it["待补属性"], n_images=len(urls),
-                                         notes=_vnotes, values_by_attr=_vvalues)
-            try:
-                # ★ 2026-10-29: 某些行的某张图会让接口整单 400（实测 27 行）。
-                #   遇到 400 就**逐级减少图片**重试，能救回来一部分。
-                out = self._vision_fewer_images(
-                    ctx, prompt, urls, temperature=0.2, max_tokens=4000,
-                    detail=detail, max_images=None)
-            except Exception as exc:  # noqa: BLE001 — 单行失败隔离, 不炸整步
-                self.log(ctx, "视觉补充失败(行 %s): %s" % (it["xl_row"], exc))
-                return None
+            gap_list = list(it["待补属性"])
+            chunks = [gap_list[i:i + _VISION_ATTR_CHUNK_SIZE]
+                      for i in range(0, len(gap_list), _VISION_ATTR_CHUNK_SIZE)]
+            merged_vals: dict = {}
+            merged_srcs: dict = {}
+            for ch in chunks:
+                prompt = build_vision_prompt(
+                    row, ch, n_images=len(urls),
+                    notes=_vnotes, hints_by_attr=_vhints, values_by_attr=_vvalues,
+                )
+                try:
+                    # ★ 2026-10-29: 某些行的某张图会让接口整单 400（实测 27 行）。
+                    #   遇到 400 就**逐级减少图片**重试，能救回来一部分。
+                    out = self._vision_fewer_images(
+                        ctx, prompt, urls, temperature=0.2, max_tokens=4000,
+                        detail=detail, max_images=None)
+                except Exception as exc:  # noqa: BLE001 — 单片失败隔离, 不炸整行/整步
+                    self.log(ctx, "视觉补充失败(行 %s, 分片 %s等%d项): %s"
+                             % (it["xl_row"], ch[0], len(ch), exc))
+                    continue
+                vals, srcs = parse_vision_answer(out, ch)
+                if not vals or not any(v is not None and str(v).strip() for v in vals.values()):
+                    shape = list(out)[:10] if isinstance(out, dict) else type(out).__name__
+                    self.log(ctx, "视觉补充 行 %s: 分片返回内容缺失或无法解析；待补=%s 响应顶层=%s"
+                             % (it["xl_row"], ch[:5], shape))
+                    continue
+                merged_vals.update(vals)
+                merged_srcs.update(srcs)
             # 剥壳并按属性白名单过滤。内容丢失、空对象或空值不能证明图片无可补内容；
             # 它们应进入失败重试。明确返回「未明确」则是有效判断，不应重复请求。
-            vals, srcs = parse_vision_answer(out, it["待补属性"])
-            if not vals or not any(v is not None and str(v).strip() for v in vals.values()):
-                shape = list(out)[:10] if isinstance(out, dict) else type(out).__name__
-                self.log(ctx, "视觉补充 行 %s: 返回内容缺失或无法解析，待重试；待补=%s 响应顶层=%s"
-                         % (it["xl_row"], it["待补属性"][:5], shape))
+            if not merged_vals or not any(v is not None and str(v).strip() for v in merged_vals.values()):
                 return None
-            return {"xl_row": it["xl_row"], "追问": vals, "来源": srcs}
+            return {"xl_row": it["xl_row"], "追问": merged_vals, "来源": merged_srcs}
 
         def _save_ckpt() -> None:
             try:

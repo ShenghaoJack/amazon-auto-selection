@@ -993,6 +993,66 @@ class Workspace:
             state["confirmed"] = False
             return self._publish(state, op, current["version"])
 
+    def rename_attribute(self, old_name, new_name, expected):
+        """重命名属性列（保持原列位置、定义与全部行取值不变，并生成可回滚版本）。"""
+        if not isinstance(old_name, str) or not old_name.strip():
+            raise ValueError("原属性名称无效")
+        if not isinstance(new_name, str) or not new_name.strip():
+            raise ValueError("新属性名称不能为空")
+        old_name = old_name.strip()
+        new_name = new_name.strip()
+        if any(ch in new_name for ch in ("\r", "\n", "\t")):
+            raise ValueError("新属性名称不能包含换行或制表符")
+        if len(new_name) > 60:
+            raise ValueError("新属性名称过长（最多 60 字）")
+        if old_name == new_name:
+            raise ValueError("新属性名称与原名称相同")
+        with spec_lock(self.store):
+            current = self._current()
+            self._fresh(current, expected)
+            existing = {a["name"] for a in current["attributes"]}
+            if old_name not in existing:
+                raise ValueError("属性不存在或已被删除")
+            if new_name in existing:
+                raise ValueError("属性「%s」已存在，请换一个名称" % new_name)
+            state = copy.deepcopy(current)
+            for a in state["attributes"]:
+                if a.get("name") == old_name:
+                    a["name"] = new_name
+                    break
+            for d in state.get("definitions", {}).get("attributes", []):
+                if d.get("name") == old_name:
+                    d["name"] = new_name
+                    params = d.get("params")
+                    if isinstance(params, dict):
+                        if params.get("name") == old_name:
+                            params["name"] = new_name
+                        subcols = params.get("subcols")
+                        if isinstance(subcols, list):
+                            params["subcols"] = [
+                                (new_name + sc[len(old_name):]) if isinstance(sc, str) and sc.startswith(old_name) else sc
+                                for sc in subcols
+                            ]
+                    break
+            for row in state["rows"]:
+                attrs_map = row.get("attributes") or {}
+                if old_name in attrs_map:
+                    rebuilt = {}
+                    for k, v in attrs_map.items():
+                        rebuilt[new_name if k == old_name else k] = v
+                    row["attributes"] = rebuilt
+            excluded = set(state.get("excluded_attributes") or [])
+            excluded.discard(new_name)
+            state["excluded_attributes"] = sorted(excluded)
+            op = {
+                "kind": "rename_attribute",
+                "requirement": "重命名属性：%s → %s" % (old_name, new_name),
+                "selection": {"attributes": [old_name, new_name]},
+                "patches": self.diff(current, state),
+            }
+            state["confirmed"] = False
+            return self._publish(state, op, current["version"])
+
     @staticmethod
     def _apply_row_patch(state, patch):
         rows = state["rows"]

@@ -435,11 +435,25 @@ def _values_block(values_by_attr: Mapping[str, Sequence[str]] | None,
     return lines
 
 
+def _hints_block(hints_by_attr: Optional[Mapping[str, str]], gap_attrs: Sequence[str]) -> list[str]:
+    if not hints_by_attr:
+        return []
+    rows = []
+    for a in gap_attrs:
+        h = str(hints_by_attr.get(a) or '').strip()
+        if h:
+            rows.append('- `%s`：%s' % (a, h))
+    if not rows:
+        return []
+    return ['## 每个属性的**完整填写说明与判定边界**（必须严格遵循）', ''] + rows + ['']
+
+
 def build_vision_prompt(
     row: Mapping[str, Any],
     gap_attrs: Sequence[str],
     *,
     notes: Optional[Mapping[str, Mapping[str, str]]] = None,
+    hints_by_attr: Optional[Mapping[str, str]] = None,
     values_by_attr: Optional[Mapping[str, Sequence[str]]] = None,
     base_prompt: str = GAP_FILL_CORE,
     n_images: int = 0,
@@ -460,6 +474,7 @@ def build_vision_prompt(
            '=' * 60, GAP_FILL_RULES.strip(), '=' * 60, '',
            VISION_EXTRA.strip(), '']
     out += _notes_block(notes or {}, gap_attrs)
+    out += _hints_block(hints_by_attr, gap_attrs)
     out += _values_block(values_by_attr, gap_attrs)
     if n_images:
         out += ['## 随附图片', '',

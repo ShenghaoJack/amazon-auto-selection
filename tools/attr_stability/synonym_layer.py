@@ -70,21 +70,13 @@ def _alias_index(synonyms: dict) -> dict:
 
 
 def canonical_name(name: str, layer: dict | None) -> str:
-    """把名字归一到已确认的规范名。
-
-    优先级: ① 词库精确命中(别名→规范名) ② 规则库按长度降序套用 ③ 原样返回。
-    """
+    """把名字归一到已确认的规范名（仅精确整名匹配；已禁用子串替换以防拆字误伤）。"""
     s = str(name or "").strip()
     if not s or not layer:
         return s
     hit = _alias_index(layer.get("synonyms")).get(s)
     if hit:
         return hit
-    rules = layer.get("rules") or {}
-    for src in sorted(rules, key=len, reverse=True):
-        dst = rules.get(src)
-        if isinstance(src, str) and isinstance(dst, str) and src and src in s:
-            return s.replace(src, dst)
     return s
 
 
@@ -109,19 +101,8 @@ def _acceptable_rule(src: str, dst: str) -> bool:
 
 
 def mine_rules(synonyms: dict, min_support: int = MIN_SUPPORT) -> dict:
-    """从词库的(规范名, 别名)对里挖通用替换规则。返回并按支持度过滤。"""
-    counts: dict[tuple, int] = {}
-    for canonical, info in (synonyms or {}).items():
-        if not isinstance(info, dict):
-            continue
-        for al in (info.get("别名") or []):
-            al = str(al).strip()
-            if not al or al == canonical:
-                continue
-            for src, dst in _diff_pairs(str(canonical), al):
-                if _acceptable_rule(src, dst):
-                    counts[(src, dst)] = counts.get((src, dst), 0) + 1
-    return {src: dst for (src, dst), n in counts.items() if n >= min_support}
+    """已禁用自动子串规则挖掘（避免单字/短词跨类目替换破坏属性名）。"""
+    return {}
 
 
 def record_spec(cat_root, cat: str, attributes: list, *, now: str = "") -> dict:

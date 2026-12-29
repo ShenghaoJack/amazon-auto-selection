@@ -365,19 +365,26 @@ def _deterministic_format_map(attr: dict[str, Any], unique_values: list[dict[str
         is_fresh_time = "保鲜" in name
         for u in unique_values:
             raw = str(u.get("value") or "").strip()
-            # The general converter also accepts approximate values and parenthetical
-            # equivalents. Quick suggestions must not remove those qualifications.
-            if not re.match(r"^[+-]?\d", raw) or re.search(r"[()（）约≈,，、]|\d[\s\u200b]+\d", raw):
+            if not raw:
                 continue
-            # Mixed fractions (1-1/2 in) are not ranges. Compatibility
-            # normalization can also turn a superscript digit into a digit.
+            # 跳过多值列表、千分位逗号、空格拆数字、带分数、上标数字
+            if re.search(r"[,，、]|\d[\s\u200b]+\d", raw):
+                continue
             if re.search(r"\d\s*[/⁄∕／]\s*\d|\d[⁰¹²³⁴⁵⁶⁷⁸⁹]|[¼½¾⅐-⅞]", raw):
                 continue
             if is_fresh_time and _FEED_DURATION_NOISE_RE.search(raw):
                 continue
+            # 末尾带说明性括号（如 90分钟（3个2.5英寸冰球））仅当括号前主体能按目标量纲直接解析时才剥离；
+            # 避免把跨量纲值（如 3英寸（2000ml））误当容量。
+            candidate_raw = raw
+            if re.search(r"[()（）]", raw):
+                lead_only = re.sub(r"\s*[（(][^()（）]*[）)]\s*$", "", raw).strip()
+                if not lead_only or lead_only == raw:
+                    continue
+                candidate_raw = lead_only
             # A tilde can also mark a rough equivalent. Never take the suffix
             # alone when both endpoints cannot be converted as a range.
-            val, st = normalize_numeric(raw.replace("~", "-").replace("～", "-"), params)
+            val, st = normalize_numeric(candidate_raw.replace("~", "-").replace("～", "-"), params)
             if st != "ok" or val == raw or normalize_numeric(val, params) != (val, "ok"):
                 continue
             # Confirm the export rule accepts this number (including zero/range policy).
@@ -1647,6 +1654,91 @@ def _execute_multimodal_rejudge(
     return generated_edits, warnings
 
 
+_ADVISE_BATCH_MAX_ATTRS = 10
+_ADVISE_BATCH_MAX_UNIQUE = 180
+_ADVISE_REQ_RE = re.compile(r"先给.*建议|不要改表|不改表|不生成修改预览|诊断建议|结构化建议|先帮我看看")
+_APPLY_REQ_RE = re.compile(r"mode\s*必须为\s*apply|采纳以下建议|按上面执行|确认应用|执行逐行")
+
+
+def _is_advise_only_request(msg: str) -> bool:
+    s = str(msg or "").strip()
+    if not s or _APPLY_REQ_RE.search(s):
+        return False
+    return bool(_ADVISE_REQ_RE.search(s))
+
+
+def _partition_advise_attr_batches(
+    attrs: list[dict[str, Any]],
+    uvals_by_attr: dict[str, list[dict[str, Any]]],
+    *,
+    max_attrs: int = _ADVISE_BATCH_MAX_ATTRS,
+    max_unique: int = _ADVISE_BATCH_MAX_UNIQUE,
+) -> list[list[dict[str, Any]]]:
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_u = 0
+    for a in attrs:
+        u_cnt = len(uvals_by_attr.get(a["name"]) or [])
+        if cur and (len(cur) >= max_attrs or (cur_u + u_cnt > max_unique)):
+            batches.append(cur)
+            cur = []
+            cur_u = 0
+        cur.append(a)
+        cur_u += u_cnt
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _attach_suggestion_coverage(
+    suggestions: list[dict[str, Any]],
+    uvals_by_attr: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Compute exact unique-value coverage for each advise suggestion."""
+    split_re = re.compile(r"[、，,/／+＋]+")
+    for s in suggestions:
+        attr = s.get("attribute") or ""
+        uvals = uvals_by_attr.get(attr) or []
+        vmaps = s.get("value_maps") if isinstance(s.get("value_maps"), dict) else {}
+        froms = {str(k).strip() for k in vmaps.keys() if str(k).strip()}
+        atoms: set[str] = {"未明确"}
+        for tv in vmaps.values():
+            ts = str(tv or "").strip()
+            if not ts:
+                continue
+            atoms.add(ts)
+            for part in split_re.split(ts):
+                ps = part.strip()
+                if ps:
+                    atoms.add(ps)
+        total = 0
+        covered = 0
+        uncovered: list[str] = []
+        for u in uvals:
+            val = str(u.get("value") or "").strip()
+            if not val or val == "未明确":
+                continue
+            total += 1
+            if not vmaps:
+                uncovered.append(val)
+                continue
+            if val in froms or val in atoms:
+                covered += 1
+                continue
+            parts = [p.strip() for p in split_re.split(val) if p.strip()]
+            if parts and all(p in atoms for p in parts):
+                covered += 1
+            else:
+                uncovered.append(val)
+        s["coverage"] = {
+            "covered": covered,
+            "total": total,
+            "uncovered_count": len(uncovered),
+            "uncovered_sample": uncovered[:12],
+        }
+    return suggestions
+
+
 def _normalize_dsh_suggestions(
     raw: Any,
     valid_attrs: set[str],
@@ -2088,13 +2180,62 @@ def run_dsh_chat_turn(
         evidence_path, evidence_bundle = write_dsh_evidence_snapshot(
             workspace, current, std_plan=std_plan, config_values=config_values,
         )
-        prompt = _build_dsh_prompt(
-            current, msg, selected_attrs=selected_attrs, std_plan=std_plan, is_followup=bool(session_id),
-            evidence_path=evidence_path, evidence_bundle=evidence_bundle,
-        )
         invoke_fn = runner or invoke_dsh
-        cli_res = invoke_fn(prompt, session_id=session_id, cwd=workspace.root, config_values=config_values)
-        parsed = extract_json_object(str(cli_res.get("text") or "").strip())
+        all_attrs = list(current.get("attributes") or [])
+        uvals_for_batch = {a["name"]: _unique_value_counts(current.get("rows") or [], a["name"]) for a in all_attrs}
+        total_uvals = sum(len(v) for v in uvals_for_batch.values())
+        use_batched_advise = (
+            _is_advise_only_request(msg)
+            and (len(all_attrs) > _ADVISE_BATCH_MAX_ATTRS or total_uvals > _ADVISE_BATCH_MAX_UNIQUE)
+        )
+        if use_batched_advise:
+            attr_batches = _partition_advise_attr_batches(all_attrs, uvals_for_batch)
+            merged_sugs: list[dict[str, Any]] = []
+            batch_replies: list[str] = []
+            last_sid = session_id or ""
+            for bi, b_attrs in enumerate(attr_batches, 1):
+                if int(load_dsh_chat_state(workspace).get("generation") or 0) != start_generation:
+                    break
+                b_names = [a["name"] for a in b_attrs]
+                if progress:
+                    preview_names = "、".join(b_names[:3]) + (f"等{len(b_names)}个属性" if len(b_names) > 3 else "")
+                    progress(f"正在分批生成标准化建议：第 {bi}/{len(attr_batches)} 批（{preview_names}）…")
+                batch_state = {**current, "attributes": b_attrs}
+                batch_msg = (
+                    f"{msg}\n\n【本批仅聚焦以下 {len(b_names)} 个属性，必须逐个覆盖其全部唯一值，禁止跳过长尾值】："
+                    + "、".join(b_names)
+                )
+                b_prompt = _build_dsh_prompt(
+                    batch_state, batch_msg, selected_attrs=b_names, std_plan=std_plan, is_followup=False,
+                    evidence_path=evidence_path, evidence_bundle=evidence_bundle,
+                )
+                b_res = invoke_fn(b_prompt, session_id=None, cwd=workspace.root, config_values=config_values)
+                if b_res.get("session_id"):
+                    last_sid = str(b_res.get("session_id"))
+                b_parsed = extract_json_object(str(b_res.get("text") or "").strip())
+                if isinstance(b_parsed, dict):
+                    b_sugs = b_parsed.get("suggestions")
+                    if isinstance(b_sugs, list):
+                        merged_sugs.extend(b_sugs)
+                    rtxt = str(b_parsed.get("reply") or "").strip()
+                    if rtxt:
+                        batch_replies.append(rtxt)
+            cli_res = {"session_id": last_sid, "text": ""}
+            parsed = {
+                "mode": "advise",
+                "reply": (
+                    f"已按 {len(attr_batches)} 批完成全表 {len(all_attrs)} 个属性的标准化诊断建议（共 {len(merged_sugs)} 条属性建议）。"
+                    + (f"\n摘要：{'；'.join(batch_replies[:3])}" if batch_replies else "")
+                ),
+                "suggestions": merged_sugs,
+            }
+        else:
+            prompt = _build_dsh_prompt(
+                current, msg, selected_attrs=selected_attrs, std_plan=std_plan, is_followup=bool(session_id),
+                evidence_path=evidence_path, evidence_bundle=evidence_bundle,
+            )
+            cli_res = invoke_fn(prompt, session_id=session_id, cwd=workspace.root, config_values=config_values)
+            parsed = extract_json_object(str(cli_res.get("text") or "").strip())
     new_session_id = str(cli_res.get("session_id") or session_id or "")
     raw_text = str(cli_res.get("text") or "").strip()
 
@@ -2154,6 +2295,7 @@ def run_dsh_chat_turn(
             # 两阶段第一轮：只输出建议，强制忽略模型误带的修改字段，不生成 proposal。
             uvals_by_attr = {a["name"]: _unique_value_counts(current.get("rows") or [], a["name"]) for a in current.get("attributes") or []}
             suggestions = _normalize_dsh_suggestions(parsed.get("suggestions"), valid_attrs, uvals_by_attr=uvals_by_attr)
+            suggestions = _attach_suggestion_coverage(suggestions, uvals_by_attr)
             compiled = {
                 "reply": str(parsed.get("reply") or raw_text or "当前先给出建议，未修改表格；如需执行请回复确认。").strip(),
                 "proposal": None,

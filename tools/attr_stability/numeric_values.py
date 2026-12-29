@@ -6,8 +6,18 @@ import re
 from typing import Any, Mapping
 
 _NUMBER = r"[-+]?\d+(?:[.,]\d+)?"
-_INTERVAL = re.compile(rf"^({_NUMBER})\s*(.*?)\s*[-~–—至]\s*({_NUMBER})\s*(.*?)$")
-_APPROX_PREFIX = re.compile(r"^(?:约|大约|大概|左右|≈|~)\s*")
+_INTERVAL = re.compile(
+    rf"^({_NUMBER})\s*(.*?)\s*(?:[-~–—至到]|\bto\b)\s*({_NUMBER})\s*(.*?)$",
+    flags=re.IGNORECASE,
+)
+_APPROX_PREFIX = re.compile(
+    r"^(?:约|大约|大概|左右|≈|~|少于|小于|不足|低于|最长|最多|至少|最短|最快|最慢|高达|仅需|仅|不超过|"
+    r"less\s+than|under|up\s+to|within|about|approx\.?|approximately|around|over|at\s+least|as\s+fast\s+as|in\s+just|"
+    r"<=|>=|<|>|≤|≥)\s*",
+    flags=re.IGNORECASE,
+)
+_APPROX_SUFFIX = re.compile(r"\s*(?:左右|以内|以上|以下|或更少|or\s+less|or\s+more)\s*$", flags=re.IGNORECASE)
+_TRAILING_PAREN = re.compile(r"\s*[（(][^()（）]*[）)]\s*$")
 _PAREN_EQUIV = re.compile(r"[（(]\s*(?:约|大约|≈|~)?\s*([^()（）]+?)\s*[）)]\s*$")
 _APPROX_EQUIV = re.compile(r"(?:≈|~)\s*([^\s()（）]+(?:\s*[^\s()（）]+)?)\s*$")
 _WEIGHT_OZ_ALIASES = {"oz", "ounce", "ounces"}
@@ -81,7 +91,7 @@ def normalize_numeric(value: Any, params: Mapping, *, preserve_target_format=Fal
     factors = {str(u).strip().lower(): f for u, f in (params.get("unit_factors") or {}).items()}
 
     def scalar(number_text: str) -> tuple[float | None, bool]:
-        number_text = _APPROX_PREFIX.sub("", number_text.strip())
+        number_text = _APPROX_SUFFIX.sub("", _APPROX_PREFIX.sub("", number_text.strip())).strip()
         # A single decimal comma is decimal punctuation; grouped commas stay thousands.
         number_text = re.sub(r"^([-+]?\d+),(\d{1,2})(?=\s*[^\d]|$)", r"\1.\2", number_text)
         if re.fullmatch(_NUMBER, number_text):
@@ -127,7 +137,7 @@ def normalize_numeric(value: Any, params: Mapping, *, preserve_target_format=Fal
         return convert(number, source_unit, target), False
 
     def _parse_expr(raw_expr: str) -> tuple[str, str] | None:
-        expr = _APPROX_PREFIX.sub("", raw_expr.strip())
+        expr = _APPROX_SUFFIX.sub("", _APPROX_PREFIX.sub("", raw_expr.strip())).strip()
         interval = _INTERVAL.fullmatch(expr)
         if interval:
             lo, lu, hi, hu = interval.groups()
@@ -148,6 +158,12 @@ def normalize_numeric(value: Any, params: Mapping, *, preserve_target_format=Fal
     direct = _parse_expr(text)
     if direct is not None:
         return direct
+    if _TRAILING_PAREN.search(text):
+        stripped = _TRAILING_PAREN.sub("", text).strip()
+        if stripped:
+            lead = _parse_expr(stripped)
+            if lead is not None and lead[1] == "ok":
+                return lead
     for pat in (_PAREN_EQUIV, _APPROX_EQUIV):
         m = pat.search(text)
         if m:
