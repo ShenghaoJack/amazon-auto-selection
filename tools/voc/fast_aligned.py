@@ -1534,6 +1534,7 @@ def run_fast_aligned(
     log=print,
     meter=None,
     llm_factory=None,
+    substep_tracker=None,
 ) -> dict:
     """运行极速全链路对齐 VOC 引擎。stage='need_only' 时仅输出痛点/好评对齐与 Need 汇总。"""
     t0 = time.monotonic()
@@ -1558,40 +1559,58 @@ def run_fast_aligned(
             return LLMClient(config, **({"meter": meter} if meter is not None else {}))
 
     # Step 1: Extract + 10-dim tag (with dedicated long-review lane + auto split-in-half recovery)
+    if substep_tracker is not None:
+        substep_tracker.start("20.3")
     t1 = time.monotonic()
     cache_path = out_path / "extract_batches_cache.jsonl"
-    items, failed_batches, long_reviews_count = _extract_batches(
-        reviews, site, llm_factory, cache_path,
-        batch_size=extract_batch,
-        short_batch_max_chars=short_batch_max_chars,
-        long_review_chars=long_review_chars,
-        long_batch_size=long_extract_batch,
-        long_batch_max_chars=long_batch_max_chars,
-        long_max_chars=long_max_chars,
-        workers=workers,
-        log=log,
-    )
+    try:
+        items, failed_batches, long_reviews_count = _extract_batches(
+            reviews, site, llm_factory, cache_path,
+            batch_size=extract_batch,
+            short_batch_max_chars=short_batch_max_chars,
+            long_review_chars=long_review_chars,
+            long_batch_size=long_extract_batch,
+            long_batch_max_chars=long_batch_max_chars,
+            long_max_chars=long_max_chars,
+            workers=workers,
+            log=log,
+        )
+    except BaseException as exc:
+        if substep_tracker is not None:
+            substep_tracker.fail("20.3", str(exc))
+        raise
+    if substep_tracker is not None:
+        substep_tracker.done("20.3")
     dt_ext = time.monotonic() - t1
 
     # Step 2: Strict per-category synonym consolidation (cached + graceful degradation)
+    if substep_tracker is not None:
+        substep_tracker.start("20.4")
     t2 = time.monotonic()
-    cat_maps, deg_con = _consolidate_strict(items, llm_factory, out_path, workers=workers, log=log)
-    for it in items:
-        it["sub"] = cat_maps.get(it["category"], {}).get(it["raw_sub"], it["raw_sub"])
-    dt_con = time.monotonic() - t2
+    try:
+        cat_maps, deg_con = _consolidate_strict(items, llm_factory, out_path, workers=workers, log=log)
+        for it in items:
+            it["sub"] = cat_maps.get(it["category"], {}).get(it["raw_sub"], it["raw_sub"])
+        dt_con = time.monotonic() - t2
 
-    # Step 3: Dictionary-level independent semantic judge (cached + graceful degradation)
-    t3 = time.monotonic()
-    rejected, audited_pairs, reverted_rows, deg_judge = _judge_mapping_dict(
-        items, llm_factory, out_path, workers=workers, log=log
-    )
-    dt_judge = time.monotonic() - t3
+        # Step 3: Dictionary-level independent semantic judge (cached + graceful degradation)
+        t3 = time.monotonic()
+        rejected, audited_pairs, reverted_rows, deg_judge = _judge_mapping_dict(
+            items, llm_factory, out_path, workers=workers, log=log
+        )
+        dt_judge = time.monotonic() - t3
 
-    # Step 3.5: Unify identical canonical subcategories split across different categories (0-token)
-    unified_sub_cats, unified_sub_rows_moved = _unify_cross_category_subs(items, log=log)
+        # Step 3.5: Unify identical canonical subcategories split across different categories (0-token)
+        unified_sub_cats, unified_sub_rows_moved = _unify_cross_category_subs(items, log=log)
 
-    # Step 3.6: Deduplicate same (review_key, category, canonical_sub, polarity) after consolidation (0-token)
-    items, per_review_deduped = _dedup_per_review_after_unify(items, log=log)
+        # Step 3.6: Deduplicate same (review_key, category, canonical_sub, polarity) after consolidation (0-token)
+        items, per_review_deduped = _dedup_per_review_after_unify(items, log=log)
+    except BaseException as exc:
+        if substep_tracker is not None:
+            substep_tracker.fail("20.4", str(exc))
+        raise
+    if substep_tracker is not None:
+        substep_tracker.done("20.4")
 
     # Build base aggregations
     cat_stats: dict[str, dict[str, Any]] = defaultdict(
@@ -1689,23 +1708,33 @@ def run_fast_aligned(
     unified_xlsx_path = out_path / f"{cat_name}_VOC全量分析与机会方案总表.xlsx"
 
     if voc_stage == "need_only":
-        if enable_chain and not df_detail.empty:
-            chain_rows, deg_chain = _synthesize_needs_only(
-                df_detail, sub_rows, llm_factory, out_path,
-                min_mentions=need_min_mentions, workers=workers, log=log,
-            )
-        dt_chain = time.monotonic() - t4
-        subtype_rows, by_subtype = _build_subtype_views(items, va_meta, chain_rows)
-        if not df_detail.empty:
-            df_detail.insert(3, "细分产品类型", [it.get("subtype", "未匹配细分类型") for it in items])
-        # Write 5-sheet aligned Excel (按细分产品类型汇总 / 10维大类汇总 / 大类x小类_正负对齐 / 高频Need汇总 / 全量提取明细)
-        xlsx_path = out_path / f"{cat_name}_极速痛点好评对齐报告.xlsx"
-        with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
-            pd.DataFrame(subtype_rows).to_excel(writer, sheet_name="按细分产品类型汇总", index=False)
-            pd.DataFrame(cat_rows).to_excel(writer, sheet_name="10维大类汇总", index=False)
-            pd.DataFrame(sub_rows).to_excel(writer, sheet_name="大类x小类_正负对齐", index=False)
-            pd.DataFrame(chain_rows).to_excel(writer, sheet_name="高频Need汇总", index=False)
-            df_detail.to_excel(writer, sheet_name="全量提取明细", index=False)
+        if substep_tracker is not None:
+            substep_tracker.skip("20.5", "精简模式跳过")
+            substep_tracker.skip("20.6", "精简模式跳过")
+            substep_tracker.skip("20.7", "精简模式跳过")
+            substep_tracker.start("20.8")
+        try:
+            if enable_chain and not df_detail.empty:
+                chain_rows, deg_chain = _synthesize_needs_only(
+                    df_detail, sub_rows, llm_factory, out_path,
+                    min_mentions=need_min_mentions, workers=workers, log=log,
+                )
+            dt_chain = time.monotonic() - t4
+            subtype_rows, by_subtype = _build_subtype_views(items, va_meta, chain_rows)
+            if not df_detail.empty:
+                df_detail.insert(3, "细分产品类型", [it.get("subtype", "未匹配细分类型") for it in items])
+            # Write 5-sheet aligned Excel (按细分产品类型汇总 / 10维大类汇总 / 大类x小类_正负对齐 / 高频Need汇总 / 全量提取明细)
+            xlsx_path = out_path / f"{cat_name}_极速痛点好评对齐报告.xlsx"
+            with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+                pd.DataFrame(subtype_rows).to_excel(writer, sheet_name="按细分产品类型汇总", index=False)
+                pd.DataFrame(cat_rows).to_excel(writer, sheet_name="10维大类汇总", index=False)
+                pd.DataFrame(sub_rows).to_excel(writer, sheet_name="大类x小类_正负对齐", index=False)
+                pd.DataFrame(chain_rows).to_excel(writer, sheet_name="高频Need汇总", index=False)
+                df_detail.to_excel(writer, sheet_name="全量提取明细", index=False)
+        except BaseException as exc:
+            if substep_tracker is not None:
+                substep_tracker.fail("20.8", str(exc))
+            raise
     else:
         # Write 3-sheet aligned Excel (backwards-compatible)
         xlsx_path = out_path / f"{cat_name}_极速痛点好评对齐报告.xlsx"
@@ -1715,10 +1744,24 @@ def run_fast_aligned(
             df_detail.to_excel(writer, sheet_name="全量提取明细", index=False)
 
         if enable_chain and not df_detail.empty:
-            chain_rows, sol_check_rows, deg_chain = _run_opportunity_chain(
-                df_detail, sub_rows, df18, feature_cols, llm_factory, out_path,
-                min_mentions=need_min_mentions, workers=workers, log=log,
-            )
+            if substep_tracker is not None:
+                substep_tracker.start("20.5")
+            try:
+                chain_rows, sol_check_rows, deg_chain = _run_opportunity_chain(
+                    df_detail, sub_rows, df18, feature_cols, llm_factory, out_path,
+                    min_mentions=need_min_mentions, workers=workers, log=log,
+                )
+            except BaseException as exc:
+                if substep_tracker is not None:
+                    substep_tracker.fail("20.5", str(exc))
+                raise
+            if substep_tracker is not None:
+                substep_tracker.done("20.5")
+                substep_tracker.start("20.6")
+        else:
+            if substep_tracker is not None:
+                substep_tracker.skip("20.5", "未启用机会方案链")
+                substep_tracker.skip("20.6", "未启用机会方案链")
         dt_chain = time.monotonic() - t4
         subtype_rows, by_subtype = _build_subtype_views(items, va_meta, chain_rows)
 
@@ -1956,6 +1999,8 @@ def run_fast_aligned(
         },
     )
     save_json(str(out_path / "极速对齐摘要.json"), summary)
+    if substep_tracker is not None and voc_stage == "full" and enable_chain and not df_detail.empty:
+        substep_tracker.done("20.6")
 
     log(
         f"[VOC极速] 完成：评论 {len(reviews)} 条 → 方面 {len(items)} 条 | "

@@ -51,23 +51,50 @@ def test_workflow_canvas_substep_outputs_and_layout():
                 const pad = String, selFile = "example.yaml";
                 const api = async url => {
                   const q = new URL(url, "https://test.invalid").searchParams;
-                  if (q.get("step").startsWith("14.")) {
-                    const file = q.get("step") === "14.2" ? "duplicates.csv" : "品牌扩搜-12个月变体销量拆分-20261210-090830.xlsx";
-                    return {files:[{name:"14_品牌扩搜月度拆分/" + file}]};
+                  const step = q.get("step") || "";
+                  if (step.startsWith("14.")) {
+                    const file = step === "14.2" ? "duplicates.csv" : "品牌扩搜-12个月变体销量拆分-20261210-090830.xlsx";
+                    return {source:"live", files:[{name:"14_品牌扩搜月度拆分/" + file}]};
                   }
-                  const names = q.get("step") === "19"
+                  const bySub = {
+                    "19.2": ["innovation.json"],
+                    "19.7": ["innovation.json","新老品四维分析.xlsx","voc_candidates.json"],
+                    "20.2": ["去重审计.csv"],
+                    "20.7": ["分析明细.jsonl"],
+                  };
+                  if (bySub[step]) {
+                    return {source:"archive", snapshot:"demo", parent_step:Number(step.split(".")[0]),
+                      files:bySub[step].map(name => ({name:"archive/"+name}))};
+                  }
+                  const names = step === "19"
                     ? ["innovation.json","新老品四维分析.xlsx","voc_candidates.json"] : ["分析明细.jsonl","去重审计.csv"];
-                  return {snapshot:"demo",files:names.map(name => ({name:"archive/"+name}))};
+                  return {source:"archive", snapshot:"demo", files:names.map(name => ({name:"archive/"+name}))};
                 };
                 """ + canvas + """
-                const nodes = {};
-                const steps = Array.from({length:22}, (_,number) => {
-                  const el = nodes[number] = document.createElement("div");
+                window.__nodes = {};
+                window.__steps = Array.from({length:22}, (_,number) => {
+                  const el = window.__nodes[number] = document.createElement("div");
                   el.className="stp"; el.dataset.step=number;
                   return {number, status:"PENDING"};
                 });
-                workflowCanvas.update({steps,cat:"Example"},nodes);
+                workflowCanvas.update({steps:window.__steps,cat:"Example"},window.__nodes);
             """)
+            # 未运行步骤 19/20 前：19/20 子步骤区块与顶部快捷按钮均真正隐藏，14 分支常驻可见
+            assert page.locator('[data-group="14"]').is_visible()
+            assert page.locator('[data-group="19"]').is_hidden()
+            assert page.locator('[data-group="20"]').is_hidden()
+            assert page.locator("#wfInnovation").is_hidden() and page.locator("#wfInnovation").is_disabled()
+            assert page.locator("#wfVoc").is_hidden() and page.locator("#wfVoc").is_disabled()
+            # 主步骤 19/20 开始运行后：子步骤区块与顶部快捷按钮自动显示
+            page.evaluate("""() => {
+                window.__steps[19].status = "RUNNING";
+                window.__steps[20].status = "DONE";
+                workflowCanvas.update({steps:window.__steps, cat:"Example"}, window.__nodes);
+            }""")
+            assert page.locator('[data-group="19"]').is_visible()
+            assert page.locator('[data-group="20"]').is_visible()
+            assert page.locator("#wfInnovation").is_visible() and not page.locator("#wfInnovation").is_disabled()
+            assert page.locator("#wfVoc").is_visible() and not page.locator("#wfVoc").is_disabled()
             page.keyboard.press("Tab")
             stages = page.locator("#wfBoard .wf-stage")
             for index in range(stages.count()):

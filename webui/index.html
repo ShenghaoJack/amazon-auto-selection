@@ -122,6 +122,7 @@
   button:hover{border-color:var(--line-2);background:rgba(255,255,255,.09);transform:translateY(-1px)}
   button:active{transform:translateY(0) scale(.97)}
   button:disabled{opacity:.35;cursor:not-allowed;transform:none}
+  button[hidden]{display:none!important}
   button:focus-visible{box-shadow:0 0 0 3px rgba(122,162,255,.4)}
   .shine::after{content:"";position:absolute;inset:-2px;pointer-events:none;
     background:linear-gradient(115deg,transparent 32%,rgba(255,255,255,.32) 50%,transparent 68%);
@@ -460,6 +461,7 @@
   #stepGrid .wf-stage:focus{outline:none;box-shadow:none}
   #stepGrid .wf-stage:focus-visible .wf-head h3{color:var(--wf-accent)}
   #stepGrid :is(.stp,.wf-sub):focus{outline:2px solid var(--wf-accent);outline-offset:4px}
+  #stepGrid .wf-expansion[hidden]{display:none!important}
   #stepGrid .wf-expansion{margin:18px -10px 0;padding:13px 10px 12px;--wf-line:#458c8a;
     background:linear-gradient(120deg,#0b2a32e8,#0d2233d9);border-radius:13px}
   #stepGrid .wf-expansion:not(:last-child)::before{left:-14px;top:22px;bottom:-46px}
@@ -480,14 +482,18 @@
   #stepGrid .wf-event{color:var(--wf-text);font-size:11px;font-weight:500}
   #stepGrid .wf-sub[aria-expanded=true]{border-color:var(--wf-mint);background:color-mix(in srgb,var(--wf-mint) 20%,#0d172a)}
   #stepGrid .wf-sub[aria-expanded=true] svg{transform:rotate(180deg)}
-  #stepGrid .wf-sub[data-st=RUNNING]{border-color:var(--run);background:#122f54;animation:runPulse 1.8s ease-in-out infinite}
+  #stepGrid .wf-sub[data-st=RUNNING]{border-color:var(--run)!important;background:#122f54!important;animation:runPulse 1.8s ease-in-out infinite}
   #stepGrid .wf-sub[data-st=RUNNING] .wf-event{color:#b5d8ff}
-  #stepGrid .wf-sub[data-st=DONE]{border-color:#32846e;background:#10332f}
+  #stepGrid .wf-sub[data-st=DONE]{border-color:#32846e!important;background:#10332f!important}
   #stepGrid .wf-sub[data-st=DONE] .wf-event{color:#7ff4c6}
-  #stepGrid .wf-sub[data-st=FAILED]{border-color:var(--bad);background:#402332}
+  #stepGrid .wf-sub[data-st=SKIP]{border-color:#3b5169!important;background:#142235!important;opacity:.82}
+  #stepGrid .wf-sub[data-st=SKIP] .wf-event{color:#8fb2d4}
+  #stepGrid .wf-sub[data-st=FAILED]{border-color:var(--bad)!important;background:#402332!important}
   #stepGrid .wf-sub[data-st=FAILED] .wf-event{color:#ffb6c3}
   #stepGrid .wf-sub[data-st=INTERRUPTED] .wf-event{color:#ffd69a}
-  #stepGrid .wf-sub[data-st=INTERRUPTED]{border-color:#b88444}
+  #stepGrid .wf-sub[data-st=INTERRUPTED]{border-color:#b88444!important}
+  #stepGrid .wf-file-badge{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--wf-text)}
+  #stepGrid .wf-file-badge.has-files{color:var(--wf-mint);font-weight:600;background:#ffffff12;border:1px solid #ffffff1f;border-radius:999px;padding:1px 8px}
   #stepGrid .wf-detail{font-size:13px;color:#d3dff1;padding:14px 12px 4px;overflow-wrap:anywhere}
   #stepGrid .wf-detail b{color:var(--wf-mint)}
   #stepGrid .wf-detail span{font-size:12px;color:var(--wf-text)}
@@ -8175,7 +8181,10 @@ async function loadStepFiles() {
   if (!box.querySelector("table")) box.innerHTML = `<div class="empty">加载中…</div>`;   // 同步骤刷新时保留旧表, 不闪
   try {
     const url = "/api/step-files?file=" + encodeURIComponent(file);
-    const d = await api(url + (want === "14.x" ? "&step=14.x&source=live" : `&step=${want}&source=archive`));
+    const qs = want === "14.x"
+      ? "&step=14.x&source=live"
+      : ((want === 19 || want === 20) ? `&step=${want}&source=auto` : `&step=${want}&source=archive`);
+    const d = await api(url + qs);
     // **乱序保护(2026-09-15 实测踩到)**: 连点两个步骤卡片时, 先发的请求可能后到 ——
     // 若直接渲染, 会出现"标题是 STEP 00, 内容却是 STEP 09 的文件"。只认当前步骤的响应。
     if (sfStep !== want || file !== selFile) return;
@@ -8400,11 +8409,11 @@ const workflowCanvas = (() => {
   async function showFiles(detail, group, index, id) {
     const [title, , help, patterns] = parts[group][index];
     const active = ++request, file = selFile;
-    const params = new URLSearchParams({file, step:group === 14 ? id : String(group), source:group === 14 ? "live" : "archive"});
+    const isBranch14 = group === 14;
+    const params = new URLSearchParams({file, step:id, source:isBranch14 ? "live" : "auto"});
     detail.innerHTML = `<b>${id} · ${title}</b><p>${help}</p><span role="status">正在读取产物…</span><div></div>`;
     const status = detail.querySelector("span");
-    const live = group === 14;
-    if (live) {
+    if (isBranch14) {
       const actions = document.createElement("div");
       for (const [label, action] of [["仅运行 " + id, () => startRun("step")], ["重置 " + id + " 及下游", () => resetStep()]]) {
         const btn = document.createElement("button");
@@ -8423,22 +8432,36 @@ const workflowCanvas = (() => {
     try {
       const data = await api(`/api/step-files?${params}`);
       if (active !== request || file !== selFile) return;
-      const names = live ? (data.files || []).map(item => item.name) : archivedFiles(data, patterns);
-      if (!live) params.set("snapshot", data.snapshot || "");
+      const isArchive = data.source === "archive";
+      const items = data.files || [];
+      const names = (isBranch14 || data.parent_step != null)
+        ? items.map(item => item.name)
+        : archivedFiles(data, patterns);
+      const dlParams = new URLSearchParams({
+        file,
+        step: isBranch14 ? id : String(group),
+        source: isArchive ? "archive" : "live",
+      });
+      if (isArchive && data.snapshot) dlParams.set("snapshot", data.snapshot);
       status.textContent = names.length
-        ? (live ? "当前子步骤产物" : "归档快照 · " + (data.snapshot_created || data.snapshot || "最近一次"))
-        : (live ? "此子任务尚未登记产物" : "当前归档中没有此环节的产物");
+        ? (isBranch14
+            ? `当前子步骤产物（共 ${names.length} 个文件）`
+            : isArchive
+              ? `归档快照 · ${data.snapshot_created || data.snapshot || "最近一次"}（共 ${names.length} 个文件）`
+              : `实时目录 · 已生成 ${names.length} 个文件`)
+        : (isBranch14 ? "此子任务尚未登记产物" : "该子步骤尚未生成产物");
+      const listBox = detail.querySelector("div");
       for (const name of names) {
         const link = document.createElement("a");
-        params.set("name", name);
-        link.href = "/api/download?" + params;
+        dlParams.set("name", name);
+        link.href = "/api/download?" + dlParams;
         link.download = "";
-        link.textContent = name.split("/").slice(1).join("/");
-        detail.querySelector("div").appendChild(link);
+        link.textContent = name.split("/").slice(1).join("/") || name;
+        listBox.appendChild(link);
       }
     } catch (error) {
       if (active !== request || file !== selFile) return;
-      status.textContent = group === 14 && error.message.includes("文件不存在")
+      status.textContent = isBranch14 && error.message.includes("文件不存在")
         ? "尚未找到此子步骤的扩搜产物。" : "产物读取失败，请重新展开重试。";
     }
   }
@@ -8593,7 +8616,9 @@ const workflowCanvas = (() => {
         button.setAttribute("aria-expanded","false");
         button.innerHTML = `<span class="wf-row"><span class="wf-id">${id}</span><span class="wf-event">${condition || ""}</span></span>
           <span class="wf-label">${name}</span><span class="wf-output">${output}</span>
-          <span class="wf-link">查看产物<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span>`;
+          <span class="wf-link"><span class="wf-file-badge">查看产物</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span>`;
+        button.dataset.cond = condition || "";
+        button.dataset.desc = description || "";
         button.title = description;
         button.onclick = () => {
           const open = button.getAttribute("aria-expanded") === "false";
@@ -8673,6 +8698,74 @@ const workflowCanvas = (() => {
       sub.querySelector(".wf-event").textContent = rec ? states[rec.st] + duration : states.PENDING;
       sub.title = rec?.error || "点击查看产物、单独运行或重置此子步骤";
     }
+    // 步骤 19/20 明细区：未运行主步骤前保持隐藏，主步骤开始运行及之后自动显示并实时跟随闪动、更新产物计数徽标。
+    const stepByNum = Object.fromEntries((data.steps || []).map(s => [s.number, s]));
+    const subGroups = data.step_substeps || {};
+    const parseSubTs = s => {
+      const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(s || "");
+      return m ? new Date(m[1].replace(/-/g, "/") + " " + m[2] + ":" + m[3] + ":" + m[4]).getTime() : null;
+    };
+    for (const gnum of [19, 20]) {
+      const stageEl = board.querySelector(`[data-group="${gnum}"]`);
+      if (!stageEl) continue;
+      const mainStep = stepByNum[gnum];
+      const gData = subGroups[String(gnum)] || null;
+      const visible = gData
+        ? !!gData.visible
+        : (!!mainStep && ["RUNNING", "DONE", "FAILED", "INTERRUPTED"].includes(mainStep.status));
+      const wasHidden = stageEl.hidden;
+      stageEl.hidden = !visible;
+      // 同步顶部快捷跳转按钮与阶段下拉选项
+      const jumpBtn = $(gnum === 19 ? "wfInnovation" : "wfVoc");
+      if (jumpBtn) {
+        jumpBtn.hidden = !visible;
+        jumpBtn.disabled = !visible;
+      }
+      const stageIdx = [...board.children].indexOf(stageEl);
+      if (stageIdx >= 0 && select.options[stageIdx + 1]) {
+        select.options[stageIdx + 1].hidden = !visible;
+        select.options[stageIdx + 1].disabled = !visible;
+      }
+      if (!visible) {
+        const det = stageEl.querySelector(".wf-detail");
+        if (det && !det.hidden) {
+          det.hidden = true;
+          det.replaceChildren();
+          for (const b of stageEl.querySelectorAll('.wf-sub[aria-expanded=true]')) b.setAttribute("aria-expanded", "false");
+        }
+        continue;
+      }
+      if (wasHidden) {
+        const trackEl = stageEl.querySelector(".wf-track");
+        if (trackEl) requestAnimationFrame(() => route(trackEl));
+      }
+      const subMap = gData?.substeps || {};
+      for (const sub of stageEl.querySelectorAll("[data-branch]")) {
+        const rec = subMap[sub.dataset.branch] || null;
+        const st = rec?.status || "";
+        sub.dataset.st = st;
+        let elapsed = rec?.duration_sec;
+        if (st === "RUNNING" && rec?.started_at) {
+          const t0 = parseSubTs(rec.started_at);
+          if (t0 != null) elapsed = Math.max(0, Math.round((Date.now() - t0) / 1000));
+        }
+        const duration = elapsed == null ? "" : " · " + (+elapsed >= 60 ? fmtClock(+elapsed) : elapsed + "s");
+        const evEl = sub.querySelector(".wf-event");
+        if (evEl) {
+          evEl.textContent = st && states[st]
+            ? states[st] + (st === "RUNNING" || st === "DONE" || st === "FAILED" ? duration : "")
+            : (sub.dataset.cond || states.PENDING);
+        }
+        const badgeEl = sub.querySelector(".wf-file-badge");
+        if (badgeEl) {
+          const fcnt = Number(rec?.file_count || 0);
+          badgeEl.classList.toggle("has-files", fcnt > 0);
+          badgeEl.textContent = fcnt > 0 ? `已生成 ${fcnt} 个文件` : "暂无产物";
+        }
+        const baseDesc = sub.dataset.desc || "";
+        sub.title = rec?.error ? (baseDesc ? baseDesc + "\n" + rec.error : rec.error) : baseDesc;
+      }
+    }
     for (const stage of board.children) {
       const count = stage.querySelector(".wf-count");
       if (!count) continue;
@@ -8683,16 +8776,15 @@ const workflowCanvas = (() => {
     }
     const target = pending ?? current?.number;
     const jump = $("wfLocate");
-    const focusBranch = board.querySelector('.wf-sub[data-st="RUNNING"]') ||
+    const focusBranch = board.querySelector('.wf-stage:not([hidden]) .wf-sub[data-st="RUNNING"]') ||
       (pending == null && current?.number === 16 && current.status !== "RUNNING" &&
-       [...activeSub].find(node => ["FAILED","INTERRUPTED"].includes(node.dataset.st)));
+       ([...activeSub].find(node => ["FAILED","INTERRUPTED"].includes(node.dataset.st)) ||
+        (current.status === "PENDING" && [...activeSub].find(node => !["DONE","SKIP"].includes(node.dataset.st)))));
     jump.querySelector("span").textContent = focusBranch ? "定位步骤 " + focusBranch.dataset.branch :
       pending != null ? "定位待审阅" : "定位步骤 " + pad(target);
     jump.disabled = !focusBranch && !map[target];
     jump.onclick = () => locate(focusBranch || map[target]);
     $("wfBranch").disabled = !activeSub.length;
-    $("wfInnovation").disabled = !ids.includes(19);
-    $("wfVoc").disabled = !ids.includes(20);
   }
   for (const [id, group] of [["wfBranch",14],["wfInnovation",19],["wfVoc",20]]) {
     $(id).onclick = () => locate($("wfBoard").querySelector(`[data-group="${group}"]`));
@@ -8747,7 +8839,8 @@ function renderSteps(data) {
   const map = window.__stepEls || (window.__stepEls = {});
   // 轮询早退(2026-10-09 性能): 步骤数据与计数/进度都没变 → 不碰 DOM
   const __sig = stepsPayloadSig(data) + "|" + (data.manual_gate?.kind || "") + "|" +
-    !!data.has_step19_data + "|" + selFile + "|" + data.cat + "|" + workflowCanvas.readBranch(data);
+    !!data.has_step19_data + "|" + selFile + "|" + data.cat + "|" + workflowCanvas.readBranch(data) +
+    "|" + JSON.stringify(data.step_substeps || {});
   if (__sig === __stepsSig && grid.childElementCount) return;
   __stepsSig = __sig;
   // 时间解析与秒差(供各步卡片/累计时长使用, 含 acc 累计段)

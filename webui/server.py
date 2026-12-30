@@ -1586,8 +1586,9 @@ def _archive_step_files(snap: Path, step: int) -> tuple[str, list[dict]]:
         return dname, []
     rows: list[dict] = []
     try:
+        from core.substep_progress import STATE_FILENAME as _SUBSTEP_STATE_FILE
         for p in sorted(d.rglob("*")):
-            if not p.is_file():
+            if not p.is_file() or p.name == _SUBSTEP_STATE_FILE:
                 continue
             try:
                 st = p.stat()
@@ -1754,9 +1755,11 @@ def step_files_live(cat: str, data_root: str, step: int) -> dict:
     rows: list[dict] = []
     seen: set[str] = set()
 
+    from core.substep_progress import STATE_FILENAME as _SUBSTEP_STATE_FILE
+
     def _add(rel: str, declared: bool) -> None:
         rel = str(rel).replace("\\", "/")
-        if not rel or rel in seen:
+        if not rel or rel in seen or rel == _SUBSTEP_STATE_FILE or rel.endswith("/" + _SUBSTEP_STATE_FILE):
             return
         p = base / rel
         try:
@@ -2864,6 +2867,132 @@ def _brand_branch_snapshot(root: Path, active: bool, run_started: str | None) ->
     return result
 
 
+def _step_substeps_snapshot(
+    cat: str,
+    data_root: str,
+    steps: list[dict],
+    *,
+    active: bool,
+    run_started: str | None,
+) -> dict[str, dict]:
+    """返回步骤 19 与步骤 20 的子步骤可见性、实时进度状态及产物数量徽标数据。"""
+    if not cat:
+        return {}
+    from core.substep_progress import read_step_substeps_snapshot
+
+    root = cat_root_dir(cat, data_root)
+    status_by_num = {int(s["number"]): str(s.get("status") or "PENDING").upper() for s in (steps or []) if "number" in s}
+    out: dict[str, dict] = {}
+    snap_dir = None
+    snap_checked = False
+    for step_num in (19, 20):
+        main_status = status_by_num.get(step_num, "PENDING")
+        if main_status not in ("RUNNING", "DONE", "FAILED", "INTERRUPTED"):
+            out[str(step_num)] = read_step_substeps_snapshot(
+                root, step_num, main_status=main_status, active=active, run_started=run_started,
+                files=[], file_source="live",
+            )
+            continue
+        files: list[dict] = []
+        file_source = "live"
+        if main_status == "RUNNING":
+            files = step_files_live(cat, data_root, step_num).get("files") or []
+            file_source = "live"
+        else:
+            if not snap_checked:
+                snap_dir = pick_snapshot(cat, data_root, "")
+                snap_checked = True
+            _, arch_rows = _archive_step_files(snap_dir, step_num) if snap_dir is not None else ("", [])
+            if arch_rows:
+                files = arch_rows
+                file_source = "archive"
+            else:
+                files = step_files_live(cat, data_root, step_num).get("files") or []
+                file_source = "live"
+        out[str(step_num)] = read_step_substeps_snapshot(
+            root, step_num, main_status=main_status, active=active, run_started=run_started,
+            files=files, file_source=file_source,
+        )
+    return out
+
+
+def _hub_workflow_progress(
+    root: Path,
+    st: list[str],
+    *,
+    alive: bool,
+    live_started: str,
+    branch_only: bool,
+) -> tuple[str, list[str], list[str]]:
+    """按实际工作流顺序 00–15 → 14.1–14.6 → 16–18 → 19(19.1–19.7) → 20(20.1–20.8) → 21 计算类目中心进度文案。
+
+    返回 `(current, running_labels, failed_labels)`，保证与运行台画布顺序一致：
+    - 跑完步骤 15 且步骤 16 未完成时，优先看 14.1–14.6（未开始显示「待续步骤14.1」，中断/失败显示「卡在步骤14.x」）；
+    - 步骤 19/20 运行中或失败时，若存在具体活动/失败子步骤，精确展示到 19.x / 20.x。
+    """
+    from core.substep_progress import read_step_substeps_snapshot
+
+    branch = _brand_branch_snapshot(root, alive, live_started)
+    step16_done = len(st) > 16 and st[16] in ("DONE", "SKIP")
+
+    # 按真实工作流顺序组装节点列表：(label, status)
+    ordered: list[tuple[str, str]] = []
+    for n in range(min(16, len(st))):
+        ordered.append((f"{n:02d}", st[n]))
+
+    # 14.1–14.6 位于步骤 15 之后、步骤 16 之前。
+    # 若步骤 16 尚未完成/跳过，全部 14.1–14.6 纳入顺序；若步骤 16 已完成，仅在 14.x 存在运行/失败/中断时纳入。
+    branch_has_issue_or_run = any(
+        rec.get("status") in ("RUNNING", "FAILED", "INTERRUPTED") for rec in branch.values()
+    )
+    if not step16_done or branch_has_issue_or_run:
+        for sid in SUBTASK_IDS:
+            b_st = (branch.get(sid) or {}).get("status", "PENDING")
+            if not step16_done or b_st in ("RUNNING", "FAILED", "INTERRUPTED"):
+                ordered.append((sid, b_st))
+
+    for n in range(16, len(st)):
+        main_st = st[n]
+        label = f"{n:02d}"
+        if n in (19, 20) and main_st in ("RUNNING", "FAILED", "INTERRUPTED"):
+            sub_snap = read_step_substeps_snapshot(
+                root, n, main_status=main_st,
+                active=alive and not branch_only,
+                run_started=live_started,
+                files=[], file_source="live",
+            )
+            sub_items = sub_snap.get("substeps") or {}
+            if main_st == "RUNNING":
+                active_sub = next((sid for sid, r in sub_items.items() if r.get("status") == "RUNNING"), None)
+                if active_sub:
+                    label = active_sub
+            else:
+                bad_sub = next(
+                    (sid for sid, r in sub_items.items() if r.get("status") in ("FAILED", "INTERRUPTED")),
+                    None,
+                )
+                if bad_sub:
+                    label = bad_sub
+        ordered.append((label, main_st))
+
+    running_labels = [lbl for lbl, s in ordered if s == "RUNNING"]
+    failed_items = [(lbl, s) for lbl, s in ordered if s in ("FAILED", "INTERRUPTED")]
+    failed_labels = [lbl for lbl, _ in failed_items]
+    done = sum(1 for s in st if s in ("DONE", "SKIP"))
+
+    if running_labels:
+        return f"步骤{running_labels[0]} 运行中", running_labels, failed_labels
+    if alive and branch_only:
+        return "扩搜准备中", ["14.x"], failed_labels
+    if failed_items:
+        lbl, f_st = failed_items[0]
+        return f"卡在步骤{lbl}({f_st})", running_labels, failed_labels
+    if done >= len(st):
+        return "已完成", running_labels, failed_labels
+    nxt = next((lbl for lbl, s in ordered if s == "PENDING"), f"{len(st):02d}")
+    return f"待续步骤{nxt}", running_labels, failed_labels
+
+
 def _main_step_number(raw) -> int:
     # JSON 小数不能用 int() 截断，否则 14.1 会误启动或重置主线 14。
     if type(raw) is int or (isinstance(raw, str) and raw.strip().isdigit()):
@@ -3599,22 +3728,69 @@ class Handler(BaseHTTPRequestHandler):
 
         2026-09-16: **默认读归档快照**(用户定调"读取每个类目 archive 中每个步骤里的数据");
         `&source=live` 可回退到旧的"声明产物 + 实时目录 + 未归属"口径(排查用);
+        `&source=auto` 用于运行中优先实时目录、跑完优先归档快照（缺归档自动回退实时目录）;
         `&snapshot=<快照目录名>` 可指定看哪一份快照(缺省最新)。
         """
+        from core.substep_progress import filter_substep_files, is_tracked_substep_id, substep_parent
+
         cfg = self._status_cfg(q.get("file", [None])[0])
         raw = (q.get("step", [None])[0] or "").strip()
         if raw in SUBTASK_IDS or raw == "14.x":
             return {"ok": True, **_branch_files(cfg["CAT"], cfg["DATA_ROOT"], raw)}
-        try:
-            step = int(raw)
-        except (TypeError, ValueError):
-            raise ValueError(f"step 必须是 0-{STEP_COUNT - 1} 的整数")
-        if not 0 <= step < STEP_COUNT:
-            raise ValueError(f"step 必须在 0-{STEP_COUNT - 1}")
+
+        substep_id = raw if is_tracked_substep_id(raw) else ""
+        if substep_id:
+            step = int(substep_parent(substep_id))
+        else:
+            try:
+                step = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"step 必须是 0-{STEP_COUNT - 1} 的整数")
+            if not 0 <= step < STEP_COUNT:
+                raise ValueError(f"step 必须在 0-{STEP_COUNT - 1}")
+
         source = str((q.get("source", [None])[0] or "archive")).strip().lower()
         snapshot = str((q.get("snapshot", [None])[0] or "")).strip()
-        data = step_files(cfg["CAT"], cfg["DATA_ROOT"], step,
-                          source=source, snapshot=snapshot)
+        cat = cfg["CAT"]
+        droot = cfg["DATA_ROOT"]
+
+        if source == "auto":
+            prefer_live = False
+            if cat and step in (19, 20):
+                try:
+                    run = RUNNER.snapshot(cat)
+                    lock_alive, lock_started, _ = _lock_live_started(cat, droot)
+                    run_is_here = bool(run.get("active")) and str(run.get("cat") or "") == cat
+                    active = run_is_here or lock_alive
+                    run_started = run.get("started_at") if run_is_here else lock_started
+                    st_map = parse_step_status(cat_root_dir(cat, droot) / "20_备份与监控" / "step-status.txt")
+                    rec = st_map.get(step) or {}
+                    if rec.get("status") == "RUNNING" and active and not _residual_running(active, run_started, rec.get("start")):
+                        prefer_live = True
+                except Exception:  # noqa: BLE001
+                    prefer_live = False
+            if prefer_live:
+                data = step_files(cat, droot, step, source="live")
+            else:
+                data = step_files(cat, droot, step, source="archive", snapshot=snapshot)
+                if not data.get("files"):
+                    live_data = step_files(cat, droot, step, source="live")
+                    if live_data.get("files"):
+                        data = live_data
+        else:
+            data = step_files(cat, droot, step, source=source, snapshot=snapshot)
+
+        if substep_id:
+            matched = filter_substep_files(data.get("files") or [], substep_id)
+            data = {
+                **data,
+                "step": substep_id,
+                "parent_step": step,
+                "files": matched,
+                "declared_count": len(matched),
+                "extra_count": 0,
+                "unclaimed": [],
+            }
         data["ok"] = True
         return data
 
@@ -4291,6 +4467,9 @@ class Handler(BaseHTTPRequestHandler):
         snap = status_snapshot(cfg, after, run_active=main_active, run_started=run_started, ring=ring)
         snap["brand_branch"] = (_brand_branch_snapshot(cat_root_dir(cfg_cat, cfg_root), active, run_started)
                                 if cfg_cat else {})
+        snap["step_substeps"] = (_step_substeps_snapshot(cfg_cat, cfg_root, snap.get("steps") or [],
+                                                         active=main_active, run_started=run_started)
+                                 if cfg_cat else {})
         run.pop("effective_conf", None)
         snap["run"] = run
         # 别的类目也在跑(多类目并行, 2026-09-15): 前端在运行横幅里提示"并行中: B, C";
@@ -4428,28 +4607,13 @@ class Handler(BaseHTTPRequestHandler):
                                      str(parsed.get(_n, {}).get("start") or "")):
                     st[_n] = "INTERRUPTED"
             done = sum(1 for s in st if s in ("DONE", "SKIP"))
-            running = [n for n, s in enumerate(st) if s == "RUNNING"]
-            failed = [n for n, s in enumerate(st) if s in ("FAILED", "INTERRUPTED")]
-            current = ""
-            if running:
-                current = f"步骤{running[0]:02d} 运行中"
-            elif failed:
-                current = f"卡在步骤{failed[0]:02d}({st[failed[0]]})"
-            elif done >= STEP_COUNT:
-                current = "已完成"
-            else:
-                nxt = next((n for n, s in enumerate(st) if s == "PENDING"), STEP_COUNT)
-                current = f"待续步骤{nxt:02d}"
-            running_labels = [f"{n:02d}" for n in running]
-            if _alive and not running:
-                branch = _brand_branch_snapshot(cat_root_dir(cat, _droot), _alive, _live_started)
-                active_sid = next((sid for sid, rec in branch.items() if rec["status"] == "RUNNING"), None)
-                if active_sid:
-                    current = f"步骤{active_sid} 运行中"
-                    running_labels = [active_sid]
-                elif _branch_only:
-                    current = "扩搜准备中"
-                    running_labels = ["14.x"]
+            current, running_labels, failed_labels = _hub_workflow_progress(
+                cat_root_dir(cat, _droot),
+                st,
+                alive=_alive,
+                live_started=_live_started,
+                branch_only=_branch_only,
+            )
             # ★ 2026-11-12: 归属与共享（类目中心展示「创建人 / 创建时间 / 共享给谁」）
             _created_raw = None
             try:
@@ -4467,7 +4631,7 @@ class Handler(BaseHTTPRequestHandler):
             info.update({
                 "done": done, "total": STEP_COUNT,
                 "running": running_labels,
-                "failed": [f"{n:02d}" for n in failed],
+                "failed": failed_labels,
                 "current": current,
                 "can_resume": done < STEP_COUNT or bool(running_labels),
                 # 累计执行时长(2026-09-15): 与 ②流程状态 的 ⏱ / 日志完成行同口径,

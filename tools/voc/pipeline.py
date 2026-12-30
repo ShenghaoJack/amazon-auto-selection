@@ -1507,66 +1507,71 @@ def run_voc(cat_dir: str, config, *, log=print, traffic_xlsx: str | None = None,
         col.on_reviews = lambda: None
     log("[VOC] 数据源优先级: %s(当前 %s); 断点续跑已完成键 %d 个, 已用积分 %d"
         % (",".join(col.sources), col.sources[0], len(col.done), col.points))
-    try:
-        if hasattr(col, "collect_with_fallback"):
-            col.collect_with_fallback(parents, kids, pages_per_parent, star_mix)
-        else:
-            col.collect_parents(parents, kids, pages_per_parent, star_mix)
-            if hasattr(col, "retry_failed"):
-                col.retry_failed()
-    finally:
-        if semantic is not None:
-            semantic.close()
-    audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
-    log("[VOC] 采集完成: 记录 %d 条 / 成功请求 %d 页 / %d 积分%s"
-        % (col_stats["records"], col_stats["pages"], col_stats["points"],
-           ("; 已停止(%s)" % col.stopped_reason) if col.stopped_reason else ""))
+    from core.substep_progress import SubstepTracker
+    tracker = SubstepTracker(out_dir, 20)
+    tracker.reset()
+    with tracker.stage("20.1"):
+        try:
+            if hasattr(col, "collect_with_fallback"):
+                col.collect_with_fallback(parents, kids, pages_per_parent, star_mix)
+            else:
+                col.collect_parents(parents, kids, pages_per_parent, star_mix)
+                if hasattr(col, "retry_failed"):
+                    col.retry_failed()
+        finally:
+            if semantic is not None:
+                semantic.close()
+        audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
+        log("[VOC] 采集完成: 记录 %d 条 / 成功请求 %d 页 / %d 积分%s"
+            % (col_stats["records"], col_stats["pages"], col_stats["points"],
+               ("; 已停止(%s)" % col.stopped_reason) if col.stopped_reason else ""))
 
     # ---- 3 归一化 + 去重
-    raw_rows = [r for s in ("pangolinfo", "sellersprite")
-                for r in read_jsonl(col.rev_path[s])]
-    if not raw_rows:
-        raise RuntimeError("未采集到任何评论(父体 %d 个, 审计 %d 条) —— 检查凭据/ASIN/预算"
-                           % (len(parents), len(audit_rows)))
-    unique, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
-    semantic_rows = unique
-    asin_recovery = None
-    if hasattr(col, "completed_records"):
-        from tools.voc.asin_recovery import AsinRecovery
-        asin_recovery = AsinRecovery(col, out_dir, catalog, plan)
-        if asin_recovery.run(semantic_rows):
+    with tracker.stage("20.2"):
+        raw_rows = [r for s in ("pangolinfo", "sellersprite")
+                    for r in read_jsonl(col.rev_path[s])]
+        if not raw_rows:
+            raise RuntimeError("未采集到任何评论(父体 %d 个, 审计 %d 条) —— 检查凭据/ASIN/预算"
+                               % (len(parents), len(audit_rows)))
+        unique, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
+        semantic_rows = unique
+        asin_recovery = None
+        if hasattr(col, "completed_records"):
+            from tools.voc.asin_recovery import AsinRecovery
+            asin_recovery = AsinRecovery(col, out_dir, catalog, plan)
+            if asin_recovery.run(semantic_rows):
+                raw_rows = [r for s in ("pangolinfo", "sellersprite") for r in read_jsonl(col.rev_path[s])]
+                semantic_rows, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
+            asin_recovery.annotate(semantic_rows)
+            unique = semantic_rows
+        from tools.voc.identity import admit_reviews, write_admission
+        unique, excluded, admission_rows, admission = admit_reviews(unique, catalog, site)
+        write_admission(raw_dir, excluded, admission_rows, admission)
+        if ((not unique or attribution_repair_pending(raw_dir)) and hasattr(col, "repair_attribution")
+                and col.repair_attribution(catalog, parents, pages_per_parent, star_mix)):
+            # Collection success does not imply identity success. Rebuild from raw
+            # receipts after the bounded, resumable primary-source identity repair.
             raw_rows = [r for s in ("pangolinfo", "sellersprite") for r in read_jsonl(col.rev_path[s])]
             semantic_rows, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
-        asin_recovery.annotate(semantic_rows)
-        unique = semantic_rows
-    from tools.voc.identity import admit_reviews, write_admission
-    unique, excluded, admission_rows, admission = admit_reviews(unique, catalog, site)
-    write_admission(raw_dir, excluded, admission_rows, admission)
-    if ((not unique or attribution_repair_pending(raw_dir)) and hasattr(col, "repair_attribution")
-            and col.repair_attribution(catalog, parents, pages_per_parent, star_mix)):
-        # Collection success does not imply identity success. Rebuild from raw
-        # receipts after the bounded, resumable primary-source identity repair.
-        raw_rows = [r for s in ("pangolinfo", "sellersprite") for r in read_jsonl(col.rev_path[s])]
-        semantic_rows, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
+            if asin_recovery is not None:
+                asin_recovery.annotate(semantic_rows)
+            unique, excluded, admission_rows, admission = admit_reviews(semantic_rows, catalog, site)
+            write_admission(raw_dir, excluded, admission_rows, admission)
+            audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
         if asin_recovery is not None:
-            asin_recovery.annotate(semantic_rows)
-        unique, excluded, admission_rows, admission = admit_reviews(semantic_rows, catalog, site)
-        write_admission(raw_dir, excluded, admission_rows, admission)
-        audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
-    if asin_recovery is not None:
-        audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
-    dedupe_stats.update(step18_included=len(unique), step18_excluded=len(excluded))
-    dedupe_csv = write_dedupe_csv(os.path.join(out_dir, "去重审计.csv"),
-                                  dedupe_stats, norm_rows, semantic_rows, badges)
-    log("[VOC] 归一+去重: 原始 %d 行 → 唯一 %d 条(移除 %d, 跨源合并 %d); 质量标记: %s"
-        % (dedupe_stats["raw"], dedupe_stats["unique"], dedupe_stats["removed"],
-           dedupe_stats["cross_source_merges"], badges or "无"))
-    log("[VOC准入] 步骤18匹配%d条，排除%d条；排除项不进入方面提取或兼容标注" % (len(unique), len(excluded)))
-    if not unique:
-        dump_json(os.path.join(out_dir, "VOC流水线摘要.json"), {"status": "no_eligible_reviews", "unique_reviews": 0,
-            "raw_unique_reviews": len(semantic_rows), "admission_summary": admission,
-            "asin_recovery": asin_recovery.summary if asin_recovery else {}})
-        raise RuntimeError("步骤18准入后无可分析评论，已保存排除原因与原文，未调用模型")
+            audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
+        dedupe_stats.update(step18_included=len(unique), step18_excluded=len(excluded))
+        dedupe_csv = write_dedupe_csv(os.path.join(out_dir, "去重审计.csv"),
+                                      dedupe_stats, norm_rows, semantic_rows, badges)
+        log("[VOC] 归一+去重: 原始 %d 行 → 唯一 %d 条(移除 %d, 跨源合并 %d); 质量标记: %s"
+            % (dedupe_stats["raw"], dedupe_stats["unique"], dedupe_stats["removed"],
+               dedupe_stats["cross_source_merges"], badges or "无"))
+        log("[VOC准入] 步骤18匹配%d条，排除%d条；排除项不进入方面提取或兼容标注" % (len(unique), len(excluded)))
+        if not unique:
+            dump_json(os.path.join(out_dir, "VOC流水线摘要.json"), {"status": "no_eligible_reviews", "unique_reviews": 0,
+                "raw_unique_reviews": len(semantic_rows), "admission_summary": admission,
+                "asin_recovery": asin_recovery.summary if asin_recovery else {}})
+            raise RuntimeError("步骤18准入后无可分析评论，已保存排除原因与原文，未调用模型")
 
     # ---- 4 标注 + 归一
     if bool(getattr(config, "dry_run", False)) or not str(config.get("LLM_API_KEY", "") or "").strip():
@@ -1589,6 +1594,7 @@ def run_voc(cat_dir: str, config, *, log=print, traffic_xlsx: str | None = None,
         fast_summary = run_fast_aligned(
             unique, config, fast_dir, site_name, cat=cat,
             cat_dir=cat_dir, traffic_xlsx=traffic_xlsx, stage=voc_stage, log=log,
+            substep_tracker=tracker,
             **({"meter": meter} if meter is not None else {}),
         )
         opportunity_summary = {"status": "skipped_fast_aligned", "mode": "fast_aligned", "stage": voc_stage}
@@ -1643,34 +1649,48 @@ def run_voc(cat_dir: str, config, *, log=print, traffic_xlsx: str | None = None,
             artifacts.append(os.path.join(out_dir, "VOC流水线摘要.json"))
             log("[VOC] 精简模式(need_only)已完成：仅输出痛点/好评对齐与 Need 列表（跳过解法核查、Open/方案及老版14表V3校验）")
             if summary["collection_pending_parents"]:
-                raise RuntimeError("VOC采集仍有%d个父体待补试；其他成功数据已分析并保留，请续跑步骤20" % len(summary["collection_pending_parents"]))
+                msg = "VOC采集仍有%d个父体待补试；其他成功数据已分析并保留，请续跑步骤20" % len(summary["collection_pending_parents"])
+                tracker.fail("20.8", msg)
+                raise RuntimeError(msg)
+            tracker.done("20.8")
             return summary
-        derived = annotate.derive_labels_from_opportunity(unique, fast_dir, site_name) if derive_enabled else None
-        if derived is not None:
-            labels, ann_stats = derived
-            derived_ok = True
-            log("[VOC] 兼容主标签由极速对齐结果(分类结果.json)直接派生: %d 条(0 额外 LLM Token)" % len(labels))
-        else:
-            labels, ann_stats = _run_compat_annotation()
+        with tracker.stage("20.7"):
+            derived = annotate.derive_labels_from_opportunity(unique, fast_dir, site_name) if derive_enabled else None
+            if derived is not None:
+                labels, ann_stats = derived
+                derived_ok = True
+                log("[VOC] 兼容主标签由极速对齐结果(分类结果.json)直接派生: %d 条(0 额外 LLM Token)" % len(labels))
+            else:
+                labels, ann_stats = _run_compat_annotation()
     elif semantic is not None and derive_enabled and not annot_overridden:
-        opportunity_summary = semantic.finalize(semantic_rows)
-        site_name = str(config.get("SITE", "") or config.get("MARKET", "") or "unknown")
-        derived = annotate.derive_labels_from_opportunity(unique, semantic.analyzer.directory, site_name)
-        if derived is not None:
-            labels, ann_stats = derived
-            derived_ok = True
-            log("[VOC] 兼容主标签由需求机会链(分类结果.json)直接派生: %d 条(0 额外 LLM Token)" % len(labels))
-        else:
-            labels, ann_stats = _run_compat_annotation()
+        with tracker.stage("20.3"):
+            opportunity_summary = semantic.finalize(semantic_rows)
+        for sid in ("20.4", "20.5", "20.6"):
+            tracker.done(sid)
+        with tracker.stage("20.7"):
+            site_name = str(config.get("SITE", "") or config.get("MARKET", "") or "unknown")
+            derived = annotate.derive_labels_from_opportunity(unique, semantic.analyzer.directory, site_name)
+            if derived is not None:
+                labels, ann_stats = derived
+                derived_ok = True
+                log("[VOC] 兼容主标签由需求机会链(分类结果.json)直接派生: %d 条(0 额外 LLM Token)" % len(labels))
+            else:
+                labels, ann_stats = _run_compat_annotation()
     elif semantic is not None:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="voc-dual-track") as dual_pool:
-            fut_sem = dual_pool.submit(semantic.finalize, semantic_rows)
-            fut_ann = dual_pool.submit(_run_compat_annotation)
-            opportunity_summary = fut_sem.result()
-            labels, ann_stats = fut_ann.result()
+        with tracker.stage("20.3"):
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="voc-dual-track") as dual_pool:
+                fut_sem = dual_pool.submit(semantic.finalize, semantic_rows)
+                fut_ann = dual_pool.submit(_run_compat_annotation)
+                opportunity_summary = fut_sem.result()
+                labels, ann_stats = fut_ann.result()
+        for sid in ("20.4", "20.5", "20.6", "20.7"):
+            tracker.done(sid)
     else:
+        for sid in ("20.3", "20.4", "20.5", "20.6"):
+            tracker.skip(sid, "未启用机会链/极速对齐")
         opportunity_summary = {"status": "disabled"}
-        labels, ann_stats = _run_compat_annotation()
+        with tracker.stage("20.7"):
+            labels, ann_stats = _run_compat_annotation()
     if not derived_ok:
         annotate.canonicalize(labels, unique, config,
                               cache_path=os.path.join(out_dir, "规范化标签.json"), log=log,
@@ -1680,88 +1700,89 @@ def run_voc(cat_dir: str, config, *, log=print, traffic_xlsx: str | None = None,
         % (sum(1 for x in labels if x), ann_stats["failed_batches"], ann_stats["failed_reviews"]))
 
     # ---- 5 聚合 + 工作簿 + 校验
-    agg = report.aggregate(unique, labels)
-    agg["annotation"] = ann_stats
-    agg["admission"] = admission
-    coverage = report.load_audit(list(col.raw_path.values()))[1]
-    xlsx = os.path.join(out_dir, "%s-VOC报告.xlsx" % cat)
-    report.build_workbook(unique, labels, agg, audit_rows, dedupe_stats, coverage, xlsx)
-    log("[VOC] 工作簿: %s" % xlsx)
-    report.write_summary_csv(os.path.join(out_dir, "评分汇总.csv"), agg)
-    val = {"returncode": None, "status": "SKIP", "json": None, "stdout": ""}
-    if validate:
-        val = report.validate_workbook(xlsx, report.DEFAULT_VALIDATOR,
-                                       json_path=os.path.join(out_dir, "校验结果.json"))
-        vj = val.get("json") or {}
-        log("[VOC] 校验: status=%s errors=%d warnings=%d returncode=%s"
-            % (val["status"], len(vj.get("errors") or []), len(vj.get("warnings") or []),
-               val["returncode"]))
+    with tracker.stage("20.8"):
+        agg = report.aggregate(unique, labels)
+        agg["annotation"] = ann_stats
+        agg["admission"] = admission
+        coverage = report.load_audit(list(col.raw_path.values()))[1]
+        xlsx = os.path.join(out_dir, "%s-VOC报告.xlsx" % cat)
+        report.build_workbook(unique, labels, agg, audit_rows, dedupe_stats, coverage, xlsx)
+        log("[VOC] 工作簿: %s" % xlsx)
+        report.write_summary_csv(os.path.join(out_dir, "评分汇总.csv"), agg)
+        val = {"returncode": None, "status": "SKIP", "json": None, "stdout": ""}
+        if validate:
+            val = report.validate_workbook(xlsx, report.DEFAULT_VALIDATOR,
+                                           json_path=os.path.join(out_dir, "校验结果.json"))
+            vj = val.get("json") or {}
+            log("[VOC] 校验: status=%s errors=%d warnings=%d returncode=%s"
+                % (val["status"], len(vj.get("errors") or []), len(vj.get("warnings") or []),
+                   val["returncode"]))
 
-    artifacts = [xlsx, os.path.join(out_dir, "分析明细.jsonl"),
-                 os.path.join(out_dir, "评分汇总.csv"), dedupe_csv,
-                 os.path.join(out_dir, "采集审计.csv"),
-                 os.path.join(out_dir, "规范化标签.json")]
-    artifacts.extend(os.path.join(out_dir, name) for name in ("ASIN缺失评论明细.csv", "ASIN跨源补抓任务.json", "ASIN跨源补抓结果.json")
-                     if os.path.exists(os.path.join(out_dir, name)))
-    for src in ("pangolinfo", "sellersprite"):
-        if os.path.exists(col.rev_path[src]):
-            artifacts.append(col.rev_path[src])
-            artifacts.append(col.raw_path[src])
-    if val.get("json") is not None:
-        artifacts.append(os.path.join(out_dir, "校验结果.json"))
-    if fast_summary is not None:
-        from pathlib import Path
-        fdir = Path(fast_dir)
-        artifacts.extend(str(fdir / name) for name in (
-            f"{cat}_VOC全量分析与机会方案总表.xlsx",
-            f"{cat}_极速痛点好评对齐报告.xlsx",
-            "极速痛点好评对齐结果.json",
-            "需求机会与方案链.json",
-            "极速对齐摘要.json",
-            "分类结果.json",
-        ) if (fdir / name).is_file())
-    if semantic is not None:
-        from pathlib import Path
-        chain_dir = Path(out_dir) / "2_需求机会链"
-        artifacts.extend(str(path) for path in sorted(chain_dir.glob("*.csv")))
-        artifacts.extend(str(path) for path in sorted(chain_dir.glob("步骤18标准化交付-*.xlsx")))
-        artifacts.extend(str(chain_dir / name) for name in ("chain.json", "需求机会链摘要.json", "步骤18关联来源.json", "阶段断点.json"))
+        artifacts = [xlsx, os.path.join(out_dir, "分析明细.jsonl"),
+                     os.path.join(out_dir, "评分汇总.csv"), dedupe_csv,
+                     os.path.join(out_dir, "采集审计.csv"),
+                     os.path.join(out_dir, "规范化标签.json")]
+        artifacts.extend(os.path.join(out_dir, name) for name in ("ASIN缺失评论明细.csv", "ASIN跨源补抓任务.json", "ASIN跨源补抓结果.json")
+                         if os.path.exists(os.path.join(out_dir, name)))
+        for src in ("pangolinfo", "sellersprite"):
+            if os.path.exists(col.rev_path[src]):
+                artifacts.append(col.rev_path[src])
+                artifacts.append(col.raw_path[src])
+        if val.get("json") is not None:
+            artifacts.append(os.path.join(out_dir, "校验结果.json"))
+        if fast_summary is not None:
+            from pathlib import Path
+            fdir = Path(fast_dir)
+            artifacts.extend(str(fdir / name) for name in (
+                f"{cat}_VOC全量分析与机会方案总表.xlsx",
+                f"{cat}_极速痛点好评对齐报告.xlsx",
+                "极速痛点好评对齐结果.json",
+                "需求机会与方案链.json",
+                "极速对齐摘要.json",
+                "分类结果.json",
+            ) if (fdir / name).is_file())
+        if semantic is not None:
+            from pathlib import Path
+            chain_dir = Path(out_dir) / "2_需求机会链"
+            artifacts.extend(str(path) for path in sorted(chain_dir.glob("*.csv")))
+            artifacts.extend(str(path) for path in sorted(chain_dir.glob("步骤18标准化交付-*.xlsx")))
+            artifacts.extend(str(chain_dir / name) for name in ("chain.json", "需求机会链摘要.json", "步骤18关联来源.json", "阶段断点.json"))
 
-    summary = {
-        "cat": cat,
-        "voc_mode": voc_mode,
-        "out_dir": out_dir,
-        "parents": len(parents),
-        "parents_from": parents_from,
-        "pages": col_stats["pages"],
-        "points": col_stats["points"],
-        "raw_rows": dedupe_stats["raw"],
-        "unique_reviews": len(unique),
-        "raw_unique_reviews": dedupe_stats["unique"],
-        "excluded_reviews": len(excluded),
-        "admission_summary": admission,
-        "asin_recovery": asin_recovery.summary if asin_recovery else {},
-        "mcp_cost_incomplete": any(n.get("billed_notice") and n.get("billing_amount") is None
-                                   for n in getattr(col, "redirected_asins", {}).values()),
-        "issues": len(agg["neg_rows"]),
-        "drivers": len(agg["pos_rows"]),
-        "validation_status": val["status"],
-        "stopped_reason": col.stopped_reason,
-        "call_records": col_stats["records"],
-        "source_used": col.sources[0],
-        "annotation_failed_reviews": ann_stats["failed_reviews"],
-        "collection_pending_parents": list(getattr(col, "failed_parents", {})),
-        "fast_aligned": fast_summary,
-        "opportunity_chain": opportunity_summary,
-        "safety_evidence": len(agg["safety"]),
-        "neutral3": len(agg["neutral3"]),
-        "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-        "artifacts": artifacts,
-    }
-    if val.get("json") is not None:
-        summary["validation_errors"] = val["json"].get("errors") or []
-        summary["validation_warnings"] = val["json"].get("warnings") or []
-    dump_json(os.path.join(out_dir, "VOC流水线摘要.json"), summary)
+        summary = {
+            "cat": cat,
+            "voc_mode": voc_mode,
+            "out_dir": out_dir,
+            "parents": len(parents),
+            "parents_from": parents_from,
+            "pages": col_stats["pages"],
+            "points": col_stats["points"],
+            "raw_rows": dedupe_stats["raw"],
+            "unique_reviews": len(unique),
+            "raw_unique_reviews": dedupe_stats["unique"],
+            "excluded_reviews": len(excluded),
+            "admission_summary": admission,
+            "asin_recovery": asin_recovery.summary if asin_recovery else {},
+            "mcp_cost_incomplete": any(n.get("billed_notice") and n.get("billing_amount") is None
+                                       for n in getattr(col, "redirected_asins", {}).values()),
+            "issues": len(agg["neg_rows"]),
+            "drivers": len(agg["pos_rows"]),
+            "validation_status": val["status"],
+            "stopped_reason": col.stopped_reason,
+            "call_records": col_stats["records"],
+            "source_used": col.sources[0],
+            "annotation_failed_reviews": ann_stats["failed_reviews"],
+            "collection_pending_parents": list(getattr(col, "failed_parents", {})),
+            "fast_aligned": fast_summary,
+            "opportunity_chain": opportunity_summary,
+            "safety_evidence": len(agg["safety"]),
+            "neutral3": len(agg["neutral3"]),
+            "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+            "artifacts": artifacts,
+        }
+        if val.get("json") is not None:
+            summary["validation_errors"] = val["json"].get("errors") or []
+            summary["validation_warnings"] = val["json"].get("warnings") or []
+        dump_json(os.path.join(out_dir, "VOC流水线摘要.json"), summary)
     if summary["mcp_cost_incomplete"]:
         log("[VOC计费] 服务端声明部分重定向请求已计费但未返回金额；积分合计仅含明确数值，详见ASIN重定向记录.json")
     artifacts.append(os.path.join(out_dir, "VOC流水线摘要.json"))

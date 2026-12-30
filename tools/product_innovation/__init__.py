@@ -137,40 +137,61 @@ def _enrich_counts_market_metrics(counts: list[dict], products: dict, facts: lis
 
 
 def run_analysis(source, output, *, market, cache=None, provider=None, llm=None, verify_cache=None, log=print):
+    from core.substep_progress import SubstepTracker
     from .report import export
 
     source, output = Path(source), Path(output)
+    tracker = SubstepTracker(output, 19)
+    tracker.reset()
     cache = Path(cache) if cache else source.with_name("keepa_monthly_cache.json")
     vcache = Path(verify_cache) if verify_cache else (output / "ai_peer_verify_cache.json")
-    end, products, facts, dims, warnings = read_source(source, online=provider is not None)
-    month = end.isoformat()[:7]
-    site = _marketplace(market)
-    attach_bsr(facts, products, cache, site, provider, log, warnings)
-    families, cohorts, variants, events = evaluate(facts, products, month)
-    data = analyze(products, dims, variants, month)
-    _enrich_counts_market_metrics(data["counts"], products, facts)
-    brand_analysis = analyze_brands(products, dims, facts, variants)
-    verify_stats = verify_pending_deltas(source, data["deltas"], llm=llm, cache_path=vcache, log=log)
-    if verify_stats.get("pseudo"):
-        update_signals(data, products)
-    summary = data["summary"]
-    summary.update(market=site, as_of=end.isoformat(), source=source.name, rows=len(facts),
-                   brand_ladder_version=BRAND_LADDER_VERSION,
-                   attrs=len(dims), bsr_rows=sum(f["bsr"] is not None for f in facts),
-                   families=len(families), evaluated=sum(x["label"] != EARLY for x in families),
-                   stable=sum(x["label"] == "稳定成长" for x in families),
-                   ai_verify=verify_stats, warnings=warnings)
-    data.update(families=families, cohorts=cohorts, variants=variants, events=events,
-                products=list(products.values()), monthly=facts, brand_analysis=brand_analysis)
-    voc = [dict(asin=v["asin"], family=v["family"], subtype=v["subtype"], status=v["status"],
-                reasons=v["reasons"], features=[dict(dim=d["dim"], attr=d["attr"], value=d["value"],
-                                                     level=d["level"], task=d["task"])
-                                              for d in data["deltas"]
-                                              if d.get("level") != PSEUDO_LEVEL and v["asin"] in d["asins"].split("、")])
-           for v in variants if v["status"] in (CONFIRMED, PENDING)]
-    output.mkdir(parents=True, exist_ok=True)
-    export(data, output / "新老品四维分析.xlsx")
-    write_json_atomic(output / "innovation.json", data)
-    write_json_atomic(output / "voc_candidates.json", voc)
-    write_json_atomic(output / "summary.json", summary)
+
+    with tracker.stage("19.1"):
+        end, products, facts, dims, warnings = read_source(source, online=provider is not None)
+        month = end.isoformat()[:7]
+        site = _marketplace(market)
+
+    with tracker.stage("19.2"):
+        attach_bsr(facts, products, cache, site, provider, log, warnings)
+
+    with tracker.stage("19.3"):
+        families, cohorts, variants, events = evaluate(facts, products, month)
+
+    with tracker.stage("19.4"):
+        data = analyze(products, dims, variants, month)
+        _enrich_counts_market_metrics(data["counts"], products, facts)
+
+    with tracker.stage("19.5"):
+        brand_analysis = analyze_brands(products, dims, facts, variants)
+
+    if llm is None:
+        tracker.skip("19.6", "未启用 AI 定向核验")
+        verify_stats = verify_pending_deltas(source, data["deltas"], llm=None, cache_path=vcache, log=log)
+    else:
+        with tracker.stage("19.6"):
+            verify_stats = verify_pending_deltas(source, data["deltas"], llm=llm, cache_path=vcache, log=log)
+            if verify_stats.get("pseudo"):
+                update_signals(data, products)
+
+    with tracker.stage("19.7"):
+        summary = data["summary"]
+        summary.update(market=site, as_of=end.isoformat(), source=source.name, rows=len(facts),
+                       brand_ladder_version=BRAND_LADDER_VERSION,
+                       attrs=len(dims), bsr_rows=sum(f["bsr"] is not None for f in facts),
+                       families=len(families), evaluated=sum(x["label"] != EARLY for x in families),
+                       stable=sum(x["label"] == "稳定成长" for x in families),
+                       ai_verify=verify_stats, warnings=warnings)
+        data.update(families=families, cohorts=cohorts, variants=variants, events=events,
+                    products=list(products.values()), monthly=facts, brand_analysis=brand_analysis)
+        voc = [dict(asin=v["asin"], family=v["family"], subtype=v["subtype"], status=v["status"],
+                    reasons=v["reasons"], features=[dict(dim=d["dim"], attr=d["attr"], value=d["value"],
+                                                         level=d["level"], task=d["task"])
+                                                  for d in data["deltas"]
+                                                  if d.get("level") != PSEUDO_LEVEL and v["asin"] in d["asins"].split("、")])
+               for v in variants if v["status"] in (CONFIRMED, PENDING)]
+        output.mkdir(parents=True, exist_ok=True)
+        export(data, output / "新老品四维分析.xlsx")
+        write_json_atomic(output / "innovation.json", data)
+        write_json_atomic(output / "voc_candidates.json", voc)
+        write_json_atomic(output / "summary.json", summary)
     return summary
