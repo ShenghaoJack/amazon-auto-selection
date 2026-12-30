@@ -751,17 +751,17 @@ def start_apply_std_plan(workspace, request, config_values, *, client_factory=ne
 
 def _classification_key(state, request, config_values):
     """Only model inputs, never a previous classification or a proposal ID."""
-    from tools.attr_stability.step18_model import _META_TYPE_ATTRS
+    from tools.attr_stability.product_type_rules import OUTPUT_COLUMNS, RULE_VERSION
 
     cfg = apply_env_overrides(dict(config_values or {}))
-    attrs = {a["name"]: a for a in state["attributes"] if a["name"] not in _META_TYPE_ATTRS}
+    attrs = {a["name"]: a for a in state["attributes"] if a["name"] not in OUTPUT_COLUMNS}
     rows = {
         row["id"]: [row.get("input", {}).get("标题", ""),
-                    {k: v.get("value") for k, v in row["attributes"].items() if k not in _META_TYPE_ATTRS}]
+                    {k: [v.get("value"), v.get("basis")] for k, v in row["attributes"].items() if k not in OUTPUT_COLUMNS}]
         for row in state["rows"]
     }
     return digest({
-        "rules": "product-types-v2", "cat": state["cat"], "source": state["source_id"],
+        "rules": RULE_VERSION, "cat": state["cat"], "source": state["source_id"],
         "attributes": attrs, "rows": rows, "request": request,
         "model": {k: cfg.get(k) for k in ("LLM_MODEL", "LLM_BASE_URL", "LLM_NO_THINK", "LLM_EXTRA_BODY")},
     })

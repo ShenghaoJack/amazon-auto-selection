@@ -163,14 +163,15 @@ def test_after_review_fetches_again_despite_workbooks_and_done_checkpoints(tmp_p
                                    child_asins=[asin], title="Cat Feeder", price=29, listed_date_raw="2022-01-01"))
     verify = Mock(return_value=fetch)
     history = Mock(side_effect=[[dict(month="2024-02", asin=asin, parent_asin=parent, monthly_sales=n,
-                                     listed_date_raw="2022-01-01", price=29, variant_count=1)] for n in (120, 240)])
+                                     child_sales_tier=f"{(n // 100) * 100}+",
+                                     listed_date_raw="2022-01-01", price=29, variant_count=1)] for n in (150, 250)])
     traffic = Mock(return_value=[])
     monkeypatch.setattr(live, "run_live_sellersprite_expand", expand)
     monkeypatch.setattr(live, "make_step10_page_fetcher", verify)
     monkeypatch.setattr(live, "make_llm_relevance_reviewer", lambda *a, **k: lambda r: {"decision": "keep"})
     monkeypatch.setattr(live, "fetch_live_monthly_ss_records", history)
     monkeypatch.setattr(live, "fetch_live_monthly_traffic_records", traffic)
-    for count, expected in enumerate((120, 240), 1):
+    for count, expected in enumerate((150, 250), 1):
         path = collect_after_review(ctx)
         assert path == monthly_path(root)
         for adapter in (expand, verify, history, traffic):
@@ -1813,4 +1814,532 @@ def test_step10_extract_page_brand_and_s14_3_retry_review(tmp_path):
     assert (len(res2["verified"]), len(res2["excluded"]), len(res2["review"])) == (3, 1, 0)
     by_asin = {r["input_asin"]: r for r in res2["verified"]}
     assert by_asin["B0DIRTYBC01"]["page_brand"] == "GIOTOHUN"
+
+
+def test_14_6_tier_anchored_ruler_reconciliation_and_audit_sync(tmp_path):
+    """验证 14.6 档位中点、三级双全标尺换算、全年无档位封顶 49、无档位无流量置 0 及主表/审计同源。"""
+    from tools.brand_monthly_split.s14_6_estimate import _tier_band_midpoint
+
+    # 校验用户确认的档位区间与中点（含 100+=[100,200)→150、500+=[500,1000)→750、1000+=[1000,2000)→1500）
+    assert _tier_band_midpoint(50) == (50, 100, 75)
+    assert _tier_band_midpoint(100) == (100, 200, 150)
+    assert _tier_band_midpoint(200) == (200, 300, 250)
+    assert _tier_band_midpoint(500) == (500, 1000, 750)
+    assert _tier_band_midpoint(1000) == (1000, 2000, 1500)
+
+    # 场景汇总（覆盖 3 个月）：
+    # - 2026-06:
+    #   * P_GAP (3737): A1 有 300+(350) + 50 流量 → 组内标尺 7.0;
+    #     A2 无档位 + 10 流量 → 70 封顶 49; A3 无档位 + 5 流量 → 35; 差额 3303 不硬塞。
+    #   * P_DUAL (2000): B1 有 300+(350)+50 流量, B2 有 100+(150)+25 流量 → 合并标尺 500/75=6.6667;
+    #     B3 当月无档位(即使 05 月有档位也不跨月放宽) + 10 流量 → 67 封顶 49。
+    #   * P_CROSS (1000): C1 有 300+(350) 但当月流量为空; C2 当月无档位 + 5 流量 →
+    #     回退同父体 05 月双全标尺 ((350+150)/(70+20)=5.5556) → 得 28（<=49 不触发封顶）。
+    #   * P_CAT (1000): D1 有 300+(350) 但全年流量均空; D2 当月无档位 + 5 流量 →
+    #     回退同月全类目中位标尺 (7.0) → 得 35; D3 当月无档位且无流量 → 直接置 0。
+    #   * P_NO_TR (2400): F1 有 500+(750) + 100 流量; F2 无档位且无流量 → 直接置 0，且跳过标尺（审计标尺来源=none）。
+    #   * P_100_EXACT (150): G1 有 100+ 初算恰为 150 ∈ [100,200)，不得触发无意义的 tier_band_fix。
+    families_by_month = {
+        "2026-05": {
+            "P_DUAL": {
+                "parent_asin": "P_DUAL", "parent_monthly_sales": 1000, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "B1", "traffic_count": 50, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "B2", "traffic_count": 25, "child_sales_tier_raw": "100+", "price": 20},
+                    {"asin": "B3", "traffic_count": 20, "child_sales_tier_raw": "100+", "price": 20},
+                ],
+            },
+            "P_CROSS": {
+                "parent_asin": "P_CROSS", "parent_monthly_sales": 800, "expected_variant_count": 2,
+                "children": [
+                    {"asin": "C1", "traffic_count": 70, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "C2", "traffic_count": 20, "child_sales_tier_raw": "100+", "price": 20},
+                ],
+            },
+            "P_CAT": {
+                "parent_asin": "P_CAT", "parent_monthly_sales": 900, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "D1", "traffic_count": None, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "D2", "traffic_count": None, "child_sales_tier_raw": "100+", "price": 20},
+                    {"asin": "D3", "traffic_count": None, "child_sales_tier_raw": "200+", "price": 20},
+                ],
+            },
+        },
+        "2026-06": {
+            "P_GAP": {
+                "parent_asin": "P_GAP", "parent_monthly_sales": 3737, "expected_variant_count": 6,
+                "children": [
+                    {"asin": "B09BJDNZJ5", "traffic_count": 50, "child_sales_tier_raw": "300+", "price": 30},
+                    {"asin": "B0FD7RSRKR", "traffic_count": 10, "child_sales_tier_raw": "", "price": 30},
+                    {"asin": "B0HH752SLF", "traffic_count": 5, "child_sales_tier_raw": "", "price": 30},
+                ],
+            },
+            "P_DUAL": {
+                "parent_asin": "P_DUAL", "parent_monthly_sales": 2000, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "B1", "traffic_count": 50, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "B2", "traffic_count": 25, "child_sales_tier_raw": "100+", "price": 20},
+                    {"asin": "B3", "traffic_count": 10, "child_sales_tier_raw": "", "price": 20},
+                ],
+            },
+            "P_CROSS": {
+                "parent_asin": "P_CROSS", "parent_monthly_sales": 1000, "expected_variant_count": 2,
+                "children": [
+                    {"asin": "C1", "traffic_count": None, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "C2", "traffic_count": 5, "child_sales_tier_raw": "", "price": 20},
+                ],
+            },
+            "P_CAT": {
+                "parent_asin": "P_CAT", "parent_monthly_sales": 1000, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "D1", "traffic_count": None, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "D2", "traffic_count": 5, "child_sales_tier_raw": "", "price": 20},
+                    {"asin": "D3", "traffic_count": None, "child_sales_tier_raw": "", "price": 20},
+                ],
+            },
+            "P_BUDGET": {
+                "parent_asin": "P_BUDGET", "parent_monthly_sales": 400, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "E1", "traffic_count": 50, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "E2", "traffic_count": 6, "child_sales_tier_raw": "", "price": 20},
+                    {"asin": "E3", "traffic_count": 4, "child_sales_tier_raw": "", "price": 20},
+                ],
+            },
+            "P_NO_TR": {
+                "parent_asin": "P_NO_TR", "parent_monthly_sales": 2400, "expected_variant_count": 2,
+                "children": [
+                    {"asin": "F1", "traffic_count": 100, "child_sales_tier_raw": "500+", "price": 20},
+                    {"asin": "F2", "traffic_count": None, "child_sales_tier_raw": "", "price": 20},
+                ],
+            },
+            "P_100_EXACT": {
+                "parent_asin": "P_100_EXACT", "parent_monthly_sales": 150, "expected_variant_count": 1,
+                "children": [
+                    {"asin": "G1", "traffic_count": 20, "child_sales_tier_raw": "100+", "price": 20},
+                ],
+            },
+        },
+        "2026-07": {
+            "P_CAT": {
+                "parent_asin": "P_CAT", "parent_monthly_sales": 900, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "D1", "traffic_count": None, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "D2", "traffic_count": None, "child_sales_tier_raw": "100+", "price": 20},
+                    {"asin": "D3", "traffic_count": None, "child_sales_tier_raw": "300+", "price": 20},
+                ],
+            },
+            "P_BUDGET": {
+                "parent_asin": "P_BUDGET", "parent_monthly_sales": 500, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "E1", "traffic_count": 50, "child_sales_tier_raw": "300+", "price": 20},
+                    {"asin": "E2", "traffic_count": 30, "child_sales_tier_raw": "100+", "price": 20},
+                    {"asin": "E3", "traffic_count": 20, "child_sales_tier_raw": "100+", "price": 20},
+                ],
+            },
+            "P_NO_TR": {
+                "parent_asin": "P_NO_TR", "parent_monthly_sales": 800, "expected_variant_count": 2,
+                "children": [
+                    {"asin": "F1", "traffic_count": 100, "child_sales_tier_raw": "500+", "price": 20},
+                    {"asin": "F2", "traffic_count": 10, "child_sales_tier_raw": "50+", "price": 20},
+                ],
+            },
+        },
+    }
+
+    out = run_plan_e_estimation(
+        {"families_by_month": families_by_month},
+        ["2026-05", "2026-06", "2026-07"],
+        tmp_path,
+        reference_date="2026-08-01",
+    )
+
+    wb_main = openpyxl.load_workbook(out["files"]["monthly_workbook"], read_only=True, data_only=True)
+    rows_06 = list(wb_main["2026-06"].iter_rows(values_only=True))
+    hdr = list(rows_06[0])
+    main_06 = {r[hdr.index("变体ASIN")]: (r[hdr.index("变体月销量")], r[hdr.index("流量占比")]) for r in rows_06[1:]}
+    wb_main.close()
+
+    # 1) P_GAP: 有档位取 350，无档位按组内标尺 7.0 换算且全年无档位封顶 49，差额 3303 不硬塞
+    assert main_06["B09BJDNZJ5"][0] == 350
+    assert main_06["B0FD7RSRKR"][0] == 49
+    assert main_06["B0HH752SLF"][0] == 35
+
+    # 2) P_DUAL: 2 个有档位合并加权标尺 (350+150)/(50+25)=6.6667，B3 当月无档位一律封顶 49（不参考 05 月档位）
+    assert main_06["B1"][0] == 350
+    assert main_06["B2"][0] == 150
+    assert main_06["B3"][0] == 49
+
+    # 3) P_CROSS: C1 有档位无流量仍取 350；C2 回退同父体 05 月双全标尺 (350+150)/(70+20)=5.5556 → 5*5.5556=28
+    assert main_06["C1"][0] == 350
+    assert main_06["C2"][0] == 28
+
+    # 4) P_CAT: D1 取 350；D2 回退 06 月全类目双全中位标尺 (7.0) → 5*7=35；D3 当月无档位且无流量 → 直接置 0
+    assert main_06["D1"][0] == 350
+    assert main_06["D2"][0] == 35
+    assert main_06["D3"][0] == 0
+
+    # 5) P_BUDGET: E1 有 300+ 一律直接取中点 350（标尺 350/50=7.0）；父体 400 - 350 = 余量 50，
+    #    E2(6*7=42) 与 E3(4*7=28) 合计 70 > 50，按 3:2 缩回余量 → 30 与 20
+    assert main_06["E1"][0] == 350
+    assert main_06["E2"][0] == 30
+    assert main_06["E3"][0] == 20
+
+    # 6) P_NO_TR: F1 500+ 修正为 750；F2 无档位无流量置 0；全组无有流量无档位变体 → 跳过标尺
+    assert main_06["F1"][0] == 750
+    assert main_06["F2"][0] == 0
+
+    # 7) P_100_EXACT: G1 100+ 初算 150 已在 [100,200) 内，保留 150 且不打 tier_band_fix
+    assert main_06["G1"][0] == 150
+
+    # 8) 校验「审计明细」final_sales/final_share 与主表同源一致，且「档位锚定与差额审计」正确记录标尺来源与未分配差额
+    wb_aud = openpyxl.load_workbook(out["files"]["audit_workbook"], read_only=True, data_only=True)
+    det_rows = list(wb_aud["审计明细"].iter_rows(values_only=True))
+    dhdr = list(det_rows[0])
+    det_06 = {
+        r[dhdr.index("child_asin")]: (r[dhdr.index("final_sales")], r[dhdr.index("final_share")], r[dhdr.index("confidence")])
+        for r in det_rows[1:] if r[dhdr.index("month")] == "2026-06"
+    }
+    for asin, (msales, mshare) in main_06.items():
+        assert det_06[asin][0] == msales
+        assert abs(float(det_06[asin][1]) - float(mshare)) < 1e-6
+    assert "untiered_cap49" in det_06["B0FD7RSRKR"][2]
+    assert "parent_hist_ruler" in det_06["C2"][2]
+    assert "cat_month_ruler" in det_06["D2"][2]
+    assert "untiered_no_traffic_zero" in det_06["D3"][2]
+    assert "untiered_no_traffic_zero" in det_06["F2"][2]
+    assert "parent_rem_scaled" in det_06["E2"][2]
+    assert "tier_band_fix" not in det_06["G1"][2]
+
+    rec_rows = list(wb_aud["档位锚定与差额审计"].iter_rows(values_only=True))
+    rhdr = list(rec_rows[0])
+    rec_06 = {r[rhdr.index("父体ASIN")]: dict(zip(rhdr, r)) for r in rec_rows[1:] if r[rhdr.index("月份")] == "2026-06"}
+    assert rec_06["P_GAP"]["标尺来源"] == "group_ruler"
+    assert rec_06["P_GAP"]["未分配差额"] == 3737 - (350 + 49 + 35)
+    assert rec_06["P_CROSS"]["标尺来源"] == "parent_hist_ruler"
+    assert "完整家族" in rec_06["P_CROSS"]["说明"]
+    assert rec_06["P_CAT"]["标尺来源"] == "cat_month_ruler"
+    assert rec_06["P_BUDGET"]["未分配差额"] == 0
+    assert rec_06["P_NO_TR"]["标尺来源"] == "none"
+    assert rec_06["P_NO_TR"]["标尺(件/流量词)"] is None
+    wb_aud.close()
+
+
+def test_14_6_cat_global_ruler_and_no_ruler_fallback(tmp_path):
+    """覆盖全局类目标尺（cat_global_ruler）与全类目无双全标尺（ruler=None）兜底分支。"""
+    # 场景 A: 05 月有双全记录 (1000+→1500, 流量 100 → 标尺 15.0)；06 月无任何双全记录，回退 cat_global_ruler
+    out_global = run_plan_e_estimation(
+        {
+            "families_by_month": {
+                "2026-05": {
+                    "P_REF": {
+                        "parent_asin": "P_REF", "parent_monthly_sales": 1500, "expected_variant_count": 1,
+                        "children": [{"asin": "R1", "traffic_count": 100, "child_sales_tier_raw": "1000+", "price": 20}],
+                    },
+                },
+                "2026-06": {
+                    "P_TARGET": {
+                        "parent_asin": "P_TARGET", "parent_monthly_sales": 1000, "expected_variant_count": 2,
+                        "children": [
+                            {"asin": "T1", "traffic_count": None, "child_sales_tier_raw": "300+", "price": 20},
+                            {"asin": "T2", "traffic_count": 5, "child_sales_tier_raw": "", "price": 20},
+                        ],
+                    },
+                },
+            }
+        },
+        ["2026-05", "2026-06"],
+        tmp_path / "global_ruler",
+        reference_date="2026-07-01",
+    )
+    wb_g = openpyxl.load_workbook(out_global["files"]["audit_workbook"], read_only=True, data_only=True)
+    det_g = list(wb_g["审计明细"].iter_rows(values_only=True))
+    dh_g = list(det_g[0])
+    t2 = next(dict(zip(dh_g, r)) for r in det_g[1:] if r[dh_g.index("child_asin")] == "T2")
+    assert t2["final_sales"] == 49  # 5 * 15 = 75，全年无档位封顶 49
+    assert "cat_global_ruler" in t2["confidence"]
+    assert "untiered_cap49" in t2["confidence"]
+    wb_g.close()
+
+    # 场景 B: 全类目全周期均无双全记录（ruler=None），有流量的无档位变体保守封顶 49
+    out_none = run_plan_e_estimation(
+        {
+            "families_by_month": {
+                "2026-06": {
+                    "P_NONE": {
+                        "parent_asin": "P_NONE", "parent_monthly_sales": 1000, "expected_variant_count": 2,
+                        "children": [
+                            {"asin": "N1", "traffic_count": None, "child_sales_tier_raw": "300+", "price": 20},
+                            {"asin": "N2", "traffic_count": 10, "child_sales_tier_raw": "", "price": 20},
+                        ],
+                    },
+                },
+            }
+        },
+        ["2026-06"],
+        tmp_path / "no_ruler",
+        reference_date="2026-07-01",
+    )
+    wb_n = openpyxl.load_workbook(out_none["files"]["audit_workbook"], read_only=True, data_only=True)
+    det_n = list(wb_n["审计明细"].iter_rows(values_only=True))
+    dh_n = list(det_n[0])
+    n2 = next(dict(zip(dh_n, r)) for r in det_n[1:] if r[dh_n.index("child_asin")] == "N2")
+    assert n2["final_sales"] == 49
+    assert "untiered_cap49" in n2["confidence"]
+    wb_n.close()
+
+
+def test_14_6_single_untiered_variant_capped_at_25(tmp_path):
+    """单变体无有效子体档位（空 / 0+）且父体月销 >25 时直接给 25（不参考其他月份占比）；父体月销 <=25 时保持原值。"""
+    out = run_plan_e_estimation(
+        {
+            "families_by_month": {
+                "2026-05": {
+                    # 即便该父体在 05 月有多个成员、S2 历史上占比很低（~1%），06 月单变体仍直接看当月子体销量给 25
+                    "P_EMPTY": {
+                        "parent_asin": "P_EMPTY", "parent_monthly_sales": 5000, "expected_variant_count": 2,
+                        "children": [
+                            {"asin": "S2_BIG", "traffic_count": 100, "child_sales_tier_raw": "1000+", "price": 20},
+                            {"asin": "S2", "traffic_count": 1, "child_sales_tier_raw": "", "price": 20},
+                        ],
+                    },
+                },
+                "2026-06": {
+                    "P_ZERO_PLUS": {
+                        "parent_asin": "P_ZERO_PLUS", "parent_monthly_sales": 1111, "expected_variant_count": 1,
+                        "children": [{"asin": "S1", "traffic_count": 20, "child_sales_tier_raw": "0+", "price": 20}],
+                    },
+                    "P_EMPTY": {
+                        "parent_asin": "P_EMPTY", "parent_monthly_sales": 1111, "expected_variant_count": 2,
+                        "children": [{"asin": "S2", "traffic_count": None, "child_sales_tier_raw": "", "price": 20}],
+                    },
+                    "P_LOW": {
+                        "parent_asin": "P_LOW", "parent_monthly_sales": 20, "expected_variant_count": 1,
+                        "children": [{"asin": "S3", "traffic_count": None, "child_sales_tier_raw": "", "price": 20}],
+                    },
+                },
+            }
+        },
+        ["2026-05", "2026-06"],
+        tmp_path / "single_cap",
+        reference_date="2026-07-01",
+    )
+    wb_m = openpyxl.load_workbook(out["files"]["monthly_workbook"], read_only=True, data_only=True)
+    m_rows = list(wb_m["2026-06"].iter_rows(values_only=True))
+    mh = list(m_rows[0])
+    by_asin = {r[mh.index("变体ASIN")]: (r[mh.index("变体月销量")], r[mh.index("流量占比")]) for r in m_rows[1:]}
+    wb_m.close()
+
+    assert by_asin["S1"][0] == 25
+    assert abs(by_asin["S1"][1] - round(25 / 1111, 6)) < 1e-6
+    assert by_asin["S2"][0] == 25
+    assert by_asin["S3"][0] == 20
+
+    wb_a = openpyxl.load_workbook(out["files"]["audit_workbook"], read_only=True, data_only=True)
+    det = list(wb_a["审计明细"].iter_rows(values_only=True))
+    dh = list(det[0])
+    det_map = {r[dh.index("child_asin")]: dict(zip(dh, r)) for r in det[1:] if r[dh.index("month")] == "2026-06"}
+    assert det_map["S1"]["final_sales"] == 25
+    assert "single_untiered_cap25" in det_map["S1"]["confidence"]
+    assert det_map["S2"]["final_sales"] == 25
+    assert "single_untiered_cap25" in det_map["S2"]["confidence"]
+    assert "share_capped" not in det_map["S2"]["confidence"]
+    assert det_map["S3"]["final_sales"] == 20
+    assert "single_untiered_cap25" not in det_map["S3"]["confidence"]
+
+    rec = list(wb_a["档位锚定与差额审计"].iter_rows(values_only=True))
+    rh = list(rec[0])
+    rec_map = {r[rh.index("父体ASIN")]: dict(zip(rh, r)) for r in rec[1:] if r[rh.index("月份")] == "2026-06"}
+    assert rec_map["P_ZERO_PLUS"]["未分配差额"] == 1111 - 25
+    assert rec_map["P_EMPTY"]["未分配差额"] == 1111 - 25
+    assert "P_LOW" not in rec_map
+    wb_a.close()
+
+
+def test_14_6_tiered_exceeds_parent_drops_untiered_with_traffic(tmp_path):
+    """有档位一律取中点；当有档位子体合计超过父体月销时，即使第三个无档位子体有流量词也不算标尺、直接置 0。"""
+    # parent=210: U1(100+→一律中点 150) + U2(50+→一律中点 75) = 225 > 210（即便 U1/U2 都有流量词且初算原本在区间内）；
+    # U3(无档位, 有流量词) → 不算标尺、直接置 0，且全周期总销量为 0，导出主表自动仅保留 U1/U2。
+    out = run_plan_e_estimation(
+        {
+            "families_by_month": {
+                "2026-06": {
+                    "P_OVER": {
+                        "parent_asin": "P_OVER", "parent_monthly_sales": 210, "expected_variant_count": 3,
+                        "children": [
+                            {"asin": "U1", "traffic_count": 20, "child_sales_tier_raw": "100+", "price": 20},
+                            {"asin": "U2", "traffic_count": 10, "child_sales_tier_raw": "50+", "price": 20},
+                            {"asin": "U3", "traffic_count": 10, "child_sales_tier_raw": "", "price": 20},
+                        ],
+                    },
+                },
+            }
+        },
+        ["2026-06"],
+        tmp_path / "over_parent",
+        reference_date="2026-07-01",
+    )
+    wb_m = openpyxl.load_workbook(out["files"]["monthly_workbook"], read_only=True, data_only=True)
+    m_rows = list(wb_m["2026-06"].iter_rows(values_only=True))
+    mh = list(m_rows[0])
+    by_asin = {r[mh.index("变体ASIN")]: r[mh.index("变体月销量")] for r in m_rows[1:]}
+    wb_m.close()
+
+    assert by_asin == {"U1": 150, "U2": 75}  # U3 置 0 且全周期为 0，主表仅保留 U1/U2
+
+    wb_a = openpyxl.load_workbook(out["files"]["audit_workbook"], read_only=True, data_only=True)
+    det = list(wb_a["审计明细"].iter_rows(values_only=True))
+    dh = list(det[0])
+    det_map = {r[dh.index("child_asin")]: dict(zip(dh, r)) for r in det[1:]}
+    assert det_map["U1"]["final_sales"] == 150
+    assert det_map["U2"]["final_sales"] == 75
+    assert det_map["U3"]["final_sales"] == 0
+    assert "untiered_parent_exhausted_zero" in det_map["U3"]["confidence"]
+
+    rec = list(wb_a["档位锚定与差额审计"].iter_rows(values_only=True))
+    rh = list(rec[0])
+    rec_row = dict(zip(rh, rec[1]))
+    assert rec_row["标尺来源"] == "none"
+    assert rec_row["标尺(件/流量词)"] is None
+    assert rec_row["修正后合计"] == 225
+    assert rec_row["未分配差额"] == -15
+    assert "无档位变体置0" in rec_row["说明"]
+    wb_a.close()
+
+
+def test_14_6_untiered_multi_variant_groups_scheme_a_and_dual_empty(tmp_path):
+    """全无档位多变体组：双空当月置0（全周期全0自动从主表剔除、父体审计留痕）；有流量按同父体历史>同月类目>全局标尺换算并封顶49且受父体余量约束；单变体维持封顶25。"""
+    families_by_month = {
+        "2026-05": {
+            # 提供同父体历史标尺（1500/1500 = 1.0 件/词）与同月双全样本
+            "P_HIST": {
+                "parent_asin": "P_HIST", "parent_monthly_sales": 7451, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "H_MAIN", "traffic_count": 1500, "child_sales_tier_raw": "1000+", "price": 50},
+                    {"asin": "H1", "traffic_count": 10, "child_sales_tier_raw": "", "price": 50},
+                    {"asin": "H2", "traffic_count": 20, "child_sales_tier_raw": "", "price": 50},
+                ],
+            },
+            # 另一父体当月全双空，但 M1 在 06 月有 500+ 档位 → 05 月置 0 不删整变体，M2 全周期 0 主表自动剔除
+            "P_RECOVER": {
+                "parent_asin": "P_RECOVER", "parent_monthly_sales": 721, "expected_variant_count": 2,
+                "children": [
+                    {"asin": "M1", "traffic_count": None, "child_sales_tier_raw": "", "price": 40},
+                    {"asin": "M2", "traffic_count": None, "child_sales_tier_raw": "", "price": 40},
+                ],
+            },
+        },
+        "2026-06": {
+            # 锚点类目当月标尺：300+(350) / 70 = 5.0 件/词
+            "P_ANCHOR": {
+                "parent_asin": "P_ANCHOR", "parent_monthly_sales": 400, "expected_variant_count": 1,
+                "children": [{"asin": "ANC1", "traffic_count": 70, "child_sales_tier_raw": "300+", "price": 50}],
+            },
+            # 1) 全无档位有流量，命中同父体历史标尺(1.0)优先于同月类目标尺(5.0)：3*1=3, 13*1=13（而非瓜分7348）
+            "P_HIST": {
+                "parent_asin": "P_HIST", "parent_monthly_sales": 7348, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "H1", "traffic_count": 3, "child_sales_tier_raw": "", "price": 50},
+                    {"asin": "H2", "traffic_count": 13, "child_sales_tier_raw": "", "price": 50},
+                ],
+            },
+            # 2) 全无档位有流量+双空混合，无父体历史 → 回退同月类目标尺(5.0)：2*5=10, 13*5=65→封顶49, 无流量→0
+            "P_CAT_CAP": {
+                "parent_asin": "P_CAT_CAP", "parent_monthly_sales": 7688, "expected_variant_count": 3,
+                "children": [
+                    {"asin": "C_LOW", "traffic_count": 2, "child_sales_tier_raw": "", "price": 50},
+                    {"asin": "C_CAP", "traffic_count": 13, "child_sales_tier_raw": "", "price": 50},
+                    {"asin": "C_ZERO", "traffic_count": None, "child_sales_tier_raw": "", "price": 50},
+                ],
+            },
+            # 3) 全无档位有流量且父体月销小(41)：14*5→49、34*5→49，合计 98 > 41 → 按比例缩回 41（21+20）
+            "P_SMALL": {
+                "parent_asin": "P_SMALL", "parent_monthly_sales": 41, "expected_variant_count": 2,
+                "children": [
+                    {"asin": "SM1", "traffic_count": 14, "child_sales_tier_raw": "", "price": 50},
+                    {"asin": "SM2", "traffic_count": 34, "child_sales_tier_raw": "", "price": 50},
+                ],
+            },
+            # 4) 全组双空（如 Bundle 挂大父体 5699）：当月全置 0，全周期全 0 自动从主表剔除，父体审计留痕
+            "P_ALL_EMPTY": {
+                "parent_asin": "P_ALL_EMPTY", "parent_monthly_sales": 5699, "expected_variant_count": 2,
+                "children": [
+                    {"asin": "E_Z1", "traffic_count": None, "child_sales_tier_raw": "", "price": 90},
+                    {"asin": "E_Z2", "traffic_count": 0, "child_sales_tier_raw": "", "price": 90},
+                ],
+            },
+            # 5) M1 在 06 月起量出 500+ 档位，验证 05 月双空记 0 但保留该变体连续月份
+            "P_RECOVER": {
+                "parent_asin": "P_RECOVER", "parent_monthly_sales": 1000, "expected_variant_count": 1,
+                "children": [{"asin": "M1", "traffic_count": None, "child_sales_tier_raw": "500+", "price": 40}],
+            },
+            # 6) 单变体无档位维持现行封顶 25
+            "P_SINGLE": {
+                "parent_asin": "P_SINGLE", "parent_monthly_sales": 500, "expected_variant_count": 1,
+                "children": [{"asin": "SG1", "traffic_count": None, "child_sales_tier_raw": "", "price": 30}],
+            },
+        },
+    }
+
+    out = run_plan_e_estimation(
+        {"families_by_month": families_by_month},
+        ["2026-05", "2026-06"],
+        tmp_path / "untiered_multi",
+        reference_date="2026-07-01",
+    )
+
+    wb_m = openpyxl.load_workbook(out["files"]["monthly_workbook"], read_only=True, data_only=True)
+    rows_05 = list(wb_m["2026-05"].iter_rows(values_only=True))
+    h05 = list(rows_05[0])
+    m05 = {r[h05.index("变体ASIN")]: r[h05.index("变体月销量")] for r in rows_05[1:]}
+    rows_06 = list(wb_m["2026-06"].iter_rows(values_only=True))
+    h06 = list(rows_06[0])
+    m06 = {r[h06.index("变体ASIN")]: (r[h06.index("变体月销量")], r[h06.index("流量占比")]) for r in rows_06[1:]}
+    wb_m.close()
+
+    # M1 05月置0但保留在主表（因06月有750），M2 全周期0自动从主表剔除
+    assert m05["M1"] == 0
+    assert "M2" not in m05
+    assert m06["M1"][0] == 750
+
+    # P_HIST 命中同父体历史标尺 1.0（而非类目标尺 5.0）
+    assert m06["H1"][0] == 3
+    assert m06["H2"][0] == 13
+    # P_CAT_CAP 命中同月类目标尺 5.0 + 封顶 49；C_ZERO 全周期 0 自动剔除
+    assert m06["C_LOW"][0] == 10
+    assert m06["C_CAP"][0] == 49
+    assert "C_ZERO" not in m06
+    # P_SMALL 两个都封顶 49 后合计 98 > 41，等比例缩回 41（21 + 20）
+    assert m06["SM1"][0] + m06["SM2"][0] == 41
+    assert {m06["SM1"][0], m06["SM2"][0]} == {20, 21}
+    # P_ALL_EMPTY 全周期全 0，主表已剔除
+    assert "E_Z1" not in m06 and "E_Z2" not in m06
+    # P_SINGLE 单变体无档位维持封顶 25
+    assert m06["SG1"][0] == 25
+
+    # 核查审计明细与父体级「档位锚定与差额审计」同源留痕
+    wb_a = openpyxl.load_workbook(out["files"]["audit_workbook"], read_only=True, data_only=True)
+    det_rows = list(wb_a["审计明细"].iter_rows(values_only=True))
+    dh = list(det_rows[0])
+    det06 = {r[dh.index("child_asin")]: dict(zip(dh, r)) for r in det_rows[1:] if r[dh.index("month")] == "2026-06"}
+    assert det06["H1"]["final_sales"] == 3 and "parent_hist_ruler" in det06["H1"]["confidence"]
+    assert det06["C_CAP"]["final_sales"] == 49 and "cat_month_ruler" in det06["C_CAP"]["confidence"] and "untiered_cap49" in det06["C_CAP"]["confidence"]
+    assert det06["C_ZERO"]["final_sales"] == 0 and "untiered_no_traffic_zero" in det06["C_ZERO"]["confidence"]
+    assert det06["E_Z1"]["final_sales"] == 0 and det06["E_Z1"]["final_share"] == 0.0 and "untiered_no_traffic_zero" in det06["E_Z1"]["confidence"]
+    assert det06["E_Z2"]["final_sales"] == 0 and "untiered_no_traffic_zero" in det06["E_Z2"]["confidence"]
+
+    rec_rows = list(wb_a["档位锚定与差额审计"].iter_rows(values_only=True))
+    rh = list(rec_rows[0])
+    rec06 = {r[rh.index("父体ASIN")]: dict(zip(rh, r)) for r in rec_rows[1:] if r[rh.index("月份")] == "2026-06"}
+    assert rec06["P_HIST"]["标尺来源"] == "parent_hist_ruler"
+    assert rec06["P_HIST"]["未分配差额"] == 7348 - 16
+    assert rec06["P_CAT_CAP"]["标尺来源"] == "cat_month_ruler"
+    assert rec06["P_CAT_CAP"]["未分配差额"] == 7688 - 59
+    assert rec06["P_SMALL"]["修正后合计"] == 41 and rec06["P_SMALL"]["未分配差额"] == 0
+    assert rec06["P_ALL_EMPTY"]["标尺来源"] == "none"
+    assert rec06["P_ALL_EMPTY"]["修正后合计"] == 0
+    assert rec06["P_ALL_EMPTY"]["未分配差额"] == 5699
+    assert "全组无档位且无流量" in rec06["P_ALL_EMPTY"]["说明"]
+    wb_a.close()
+
+
 

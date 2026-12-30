@@ -784,6 +784,8 @@ OP_ACTIONS = {
     "/api/step15-review/confirm": "步骤15 确认继续深挖",
     "/api/step15-review/reject": "步骤15 否决（不推荐进入）",
     "/api/step15-settings/save": "保存步骤15选品标准",
+    "/api/step20-voc/webhook/save": "保存步骤20 VOC 外部接口设置",
+    "/api/step20-voc/webhook/push": "推送步骤20 VOC Top10 数据到外部接口",
 }
 _AMZ_LOGIN_MANAGER = None
 
@@ -1422,6 +1424,7 @@ INTEGRATED_DOWNLOADS = {
     "brand_standardized": (BRAND_STANDARDIZED, "{cat}-" + STANDARDIZED_FILENAME),
     "innovation": (INNOVATION_WORKBOOK, "{cat}-新老品四维分析.xlsx"),
     "voc": ("19_VOC报告/{cat}-VOC报告.xlsx", "{cat}-VOC报告.xlsx"),
+    "voc_fast": ("19_VOC报告/极速对齐分析/{cat}_极速痛点好评对齐报告.xlsx", "{cat}-痛点好评与Need分析.xlsx"),
 }
 
 
@@ -1449,6 +1452,10 @@ def integrated_download_path(cat: str, data_root: str, kind: str) -> Path | None
         s19 = _resolve_step19_dir(cat, data_root)
         if s19 and (s19 / "新老品四维分析.xlsx").is_file():
             return s19 / "新老品四维分析.xlsx"
+    if not primary.is_file() and str(kind or "").strip().lower() == "voc":
+        fast_xlsx = base / "19_VOC报告" / "极速对齐分析" / f"{cat}_极速痛点好评对齐报告.xlsx"
+        if fast_xlsx.is_file():
+            return fast_xlsx
     return primary
 
 
@@ -3334,6 +3341,16 @@ class Handler(BaseHTTPRequestHandler):
             return {"public": True}
         user = auth.session(self._session_token())
         if not user:
+            # 允许外部系统使用静态 pull_api_key 只读拉取步骤20 VOC 固定 JSON（仅限该只读接口）
+            if not post and path == "/api/step20-voc/export":
+                auth_hdr = str(self.headers.get("Authorization") or "").strip()
+                provided_key = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else str(self.headers.get("X-API-Key") or "").strip()
+                if provided_key:
+                    from tools.voc.export_webhook import verify_pull_api_key
+                    if verify_pull_api_key(provided_key):
+                        api_user = {"username": "_voc_pull_api", "role": "admin", "api_pull": True}
+                        self._user = api_user
+                        return api_user
             if not post and path in ("/", "/index.html", "/account", "/accounts", "/readonly"):
                 self._redirect("/login")
             else: self._json({"ok": False, "error": "请先登录"}, 401)
@@ -3688,6 +3705,165 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": f"文件不存在(该步骤可能还没跑): {p}"}, 404)
             return
         self._send_file(p, INTEGRATED_DOWNLOADS[kind][1].format(cat=cat))
+
+    def _api_step20_voc(self, q) -> dict:
+        """GET /api/step20-voc?file=…&cat=… → 返回步骤20 VOC 痛点/好评/Need 结构化数据。"""
+        cat_param = str(q.get("cat", [""])[0] or "").strip()
+        file_param = q.get("file", [None])[0]
+        if cat_param:
+            cat = safe_cat_name(cat_param)
+            droot = str(q.get("data_root", [""])[0] or "").strip() or _cat_data_root(cat)
+        else:
+            cfg = self._status_cfg(file_param)
+            cat = safe_cat_name(str(cfg.get("CAT") or ""))
+            droot = str(cfg.get("DATA_ROOT") or "data")
+        self._require_cat(cat)
+        voc_dir = cat_root_dir(cat, droot) / "19_VOC报告"
+        fast_dir = voc_dir / "极速对齐分析"
+        aligned_path = fast_dir / "极速痛点好评对齐结果.json"
+        if not aligned_path.is_file():
+            return {
+                "ok": True,
+                "ready": False,
+                "cat": cat,
+                "message": "该类目尚未生成步骤 20 VOC 痛点/好评/Need 结果（将仅使用 Pangolinfo MCP 采集评论并提取痛点、好评点与 Need）。",
+            }
+        try:
+            aligned = json.loads(aligned_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"ok": True, "ready": False, "cat": cat, "message": f"步骤 20 结果文件读取失败：{exc}"}
+        pipeline_summary = {}
+        sum_path = voc_dir / "VOC流水线摘要.json"
+        if sum_path.is_file():
+            try:
+                pipeline_summary = json.loads(sum_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pipeline_summary = {}
+        needs = aligned.get("needs")
+        if needs is None:
+            chain_path = fast_dir / "需求机会与方案链.json"
+            if chain_path.is_file():
+                try:
+                    needs = (json.loads(chain_path.read_text(encoding="utf-8")) or {}).get("needs_chain") or []
+                except (OSError, json.JSONDecodeError):
+                    needs = []
+            else:
+                needs = []
+        fast_summary = aligned.get("summary") or {}
+        fast_xlsx = fast_dir / f"{cat}_极速痛点好评对齐报告.xlsx"
+        dl_url = ""
+        if fast_xlsx.is_file() and file_param:
+            dl_url = f"/api/integrated-report/download?file={quote(str(file_param), safe='')}&kind=voc_fast"
+        return {
+            "ok": True,
+            "ready": True,
+            "cat": cat,
+            "voc_stage": str(pipeline_summary.get("voc_stage") or fast_summary.get("voc_stage") or "need_only"),
+            "summary": pipeline_summary,
+            "fast_summary": fast_summary,
+            "categories": aligned.get("categories") or [],
+            "subcategories": aligned.get("subcategories") or [],
+            "needs": needs,
+            "subtypes": aligned.get("subtypes") or [],
+            "by_subtype": aligned.get("by_subtype") or {},
+            "xlsx_download": dl_url,
+        }
+
+    def _resolve_step20_target(self, cat_param: str, file_param: str | None, data_root_param: str = "") -> tuple[str, Path]:
+        if cat_param:
+            cat = safe_cat_name(cat_param)
+            droot = str(data_root_param or "").strip() or _cat_data_root(cat)
+        else:
+            cfg = self._status_cfg(file_param)
+            cat = safe_cat_name(str(cfg.get("CAT") or ""))
+            droot = str(cfg.get("DATA_ROOT") or "data")
+        return cat, cat_root_dir(cat, droot)
+
+    def _api_step20_voc_export(self, q) -> None:
+        """GET /api/step20-voc/export?file=…&cat=…&top_n=10&download=0 → 输出细分 Top10 痛点/好评固定 JSON。"""
+        from tools.voc.export_webhook import build_voc_subtype_top_payload
+        cat_param = str(q.get("cat", [""])[0] or "").strip()
+        file_param = q.get("file", [None])[0]
+        droot_param = str(q.get("data_root", [""])[0] or "").strip()
+        cat, root = self._resolve_step20_target(cat_param, file_param, droot_param)
+        self._require_cat(cat)
+        raw_top = str(q.get("top_n", [""])[0] or "").strip()
+        top_n = int(raw_top) if raw_top.isdigit() else None
+        try:
+            payload = build_voc_subtype_top_payload(root, cat, top_n=top_n)
+        except FileNotFoundError as exc:
+            self._json({"ok": False, "ready": False, "cat": cat, "error": str(exc)}, 404)
+            return
+        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        if str(q.get("download", ["0"])[0]).strip().lower() in ("1", "true", "yes"):
+            fname = f"{cat}_VOC_Top{payload['top_n']}.json"
+            self._send(
+                200, body, "application/json; charset=utf-8",
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+            )
+            return
+        self._send(200, body, "application/json; charset=utf-8")
+
+    def _api_step20_voc_webhook_get(self, q) -> dict:
+        """GET /api/step20-voc/webhook?file=…&cat=… → 返回全局外部接口脱敏配置与本类目推送记录。"""
+        from tools.voc.export_webhook import public_settings, read_push_history
+        cat_param = str(q.get("cat", [""])[0] or "").strip()
+        file_param = q.get("file", [None])[0]
+        droot_param = str(q.get("data_root", [""])[0] or "").strip()
+        cat = ""
+        history: list[dict] = []
+        can_push = False
+        if cat_param or file_param:
+            cat, root = self._resolve_step20_target(cat_param, file_param, droot_param)
+            self._require_cat(cat)
+            history = read_push_history(root, limit=10)
+            can_push = self._can_run_cat(cat)
+        role = str((getattr(self, "_user", None) or {}).get("role") or "")
+        return {
+            "ok": True,
+            "cat": cat,
+            "settings": public_settings(),
+            "recent_pushes": history,
+            "can_edit": role == "admin",
+            "can_push": can_push,
+            "pull_path": f"/api/step20-voc/export?cat={quote(cat, safe='')}" if cat else "/api/step20-voc/export",
+        }
+
+    def _api_step20_voc_webhook_save(self, body: dict) -> dict:
+        """POST /api/step20-voc/webhook/save → 管理员保存全局 VOC 外部接口配置。"""
+        from tools.voc.export_webhook import save_settings
+        user = getattr(self, "_user", None) or {}
+        if user.get("role") != "admin":
+            raise Forbidden("只有管理员可以修改全局 VOC 外部接口设置")
+        actor = str(user.get("username") or user.get("name") or "admin")
+        saved = save_settings(body if isinstance(body, dict) else {}, actor=actor)
+        return {"ok": True, "settings": saved}
+
+    def _api_step20_voc_webhook_push(self, body: dict) -> dict:
+        """POST /api/step20-voc/webhook/push → 立即将当前类目的细分 Top10 痛点/好评 JSON 推送至目标接口。"""
+        from tools.voc.export_webhook import push_voc_payload, read_push_history
+        b = body if isinstance(body, dict) else {}
+        cat_param = str(b.get("cat") or "").strip()
+        file_param = b.get("config_file") or b.get("file")
+        droot_param = str(b.get("data_root") or "").strip()
+        cat, root = self._resolve_step20_target(cat_param, file_param, droot_param)
+        self._require_run(cat)
+        user = getattr(self, "_user", None) or {}
+        actor = str(user.get("username") or user.get("name") or "")
+        raw_top = b.get("top_n")
+        top_n = int(raw_top) if raw_top not in (None, "") else None
+        try:
+            res = push_voc_payload(root, cat, top_n=top_n, trigger="manual", actor=actor)
+        except FileNotFoundError as exc:
+            raise UserFacingError(str(exc)) from exc
+        return {
+            "ok": res["ok"],
+            "cat": cat,
+            "record": res["record"],
+            "summary": res["summary"],
+            "error": res["error"],
+            "recent_pushes": read_push_history(root, limit=10),
+        }
 
     def _api_step19_innovation(self, q) -> dict:
         """GET /api/step19-innovation?file=…&cat=… → 返回步骤19新老品四维分析结构化数据。"""
@@ -4160,6 +4336,9 @@ class Handler(BaseHTTPRequestHandler):
             snap["remote_verify"] = []
         s19_dir = _resolve_step19_dir(cfg_cat, cfg_root) if cfg_cat else None
         snap["has_step19_data"] = bool(s19_dir and (s19_dir / "innovation.json").is_file())
+        snap["has_step20_data"] = bool(
+            cfg_cat and (cat_root_dir(cfg_cat, cfg_root) / "19_VOC报告" / "极速对齐分析" / "极速痛点好评对齐结果.json").is_file()
+        )
         return snap
 
     def _api_history(self) -> dict:
@@ -4403,6 +4582,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_step19_summary({k: v[0] for k, v in q.items()}))
             elif path == "/api/step19-export-html":
                 self._api_step19_export_html(q)
+            elif path == "/api/step20-voc":
+                self._json(self._api_step20_voc(q))
+            elif path == "/api/step20-voc/export":
+                self._api_step20_voc_export(q)
+            elif path == "/api/step20-voc/webhook":
+                self._json(self._api_step20_voc_webhook_get(q))
             elif path == "/api/keyword-lists":
                 cfg = self._status_cfg(q.get("file", [None])[0])
                 raw_preview = q.get("preview_core", [None])[0]
@@ -4434,7 +4619,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_attr_spec(q))
             elif path == "/api/attr-spec/dsh-chat":
                 self._json(self._api_attr_spec_dsh_chat_get(q))
-            elif path in ("/step18-panel.js", "/step18-panel.css", "/step19-summary.js", "/step19-summary.css"):
+            elif path in ("/step18-panel.js", "/step18-panel.css", "/step19-summary.js", "/step19-summary.css", "/step20-panel.js"):
                 asset = WEBUI_DIR / path.lstrip("/")
                 self._send(200, asset.read_bytes(), "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
             elif path == "/api/std-workspace":
@@ -4550,6 +4735,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_step15_review_reject(self._read_body()))
             elif path == "/api/step15-settings/save":
                 self._json(self._api_step15_settings_save(self._read_body()))
+            elif path == "/api/step20-voc/webhook/save":
+                self._json(self._api_step20_voc_webhook_save(self._read_body()))
+            elif path == "/api/step20-voc/webhook/push":
+                self._json(self._api_step20_voc_webhook_push(self._read_body()))
             elif path == "/api/stop":
                 self._json(self._api_stop(self._read_body()))
 

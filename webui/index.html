@@ -1032,7 +1032,7 @@
 .kw-candidate-table label { display:flex; align-items:center; gap:8px; cursor:pointer; overflow-wrap:anywhere; }
 .kw-candidate-table input { flex:none; accent-color:#34d399; }
 .kw-pool-heading { color:var(--txt-2); font-size:12px; margin:8px 0 4px; }
-#secLog,#secMon,#secKwLists,#secAttr,#secStd,#secStep19,#secCfg{display:none}
+#secLog,#secMon,#secKwLists,#secAttr,#secStd,#secStep19,#secStep20,#secCfg{display:none}
 /* ===== 步骤19 新老品四维分析面板 ===== */
 .s19-sub-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:14px;padding:10px 12px;background:var(--glass);border:1px solid var(--line);border-radius:12px}
 .s19-global-bar{margin-bottom:10px}
@@ -1229,10 +1229,11 @@
 .workbench-actions{display:flex;gap:8px;flex-wrap:wrap;margin-left:auto}
 #workbenchClose[hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="/step18-panel.css?v=20261228-s18-ui2">
-<script src="/step18-panel.js?v=20261229-s18-rename1"></script>
+<link rel="stylesheet" href="/step18-panel.css?v=20261229-s18-perf1">
+<script src="/step18-panel.js?v=20261229-s18-perf1"></script>
 <link rel="stylesheet" href="/step19-summary.css?v=1">
 <script src="/step19-summary.js?v=1" defer></script>
+<script src="/step20-panel.js?v=20261229-s20-v2" defer></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -2001,6 +2002,102 @@
     </div>
   </section>
 
+  <!-- ============ ⑦c 步骤20 VOC 痛点·好评·Need ============ -->
+  <section class="card fade-up" id="secStep20">
+    <div class="card-head">
+      <div>
+        <div class="overline">05c · Step20 VOC</div>
+        <h2>步骤20 · VOC 痛点、好评点与 Need 分析（仅 Pangolinfo MCP）</h2>
+      </div>
+      <div class="head-spacer"></div>
+      <span id="s20Meta" class="s18-help"></span>
+      <button id="s20RunStep" type="button" class="btn-sm btn-run">运行 / 续跑步骤 20</button>
+      <button id="s20WebhookBtn" type="button" class="btn-sm btn-ghost">外部接口设置</button>
+      <button id="s20DownloadXlsx" type="button" class="btn-sm btn-ok" disabled>下载 Excel 报告</button>
+      <button id="s20Reload" type="button" class="btn-sm btn-ghost">刷新</button>
+    </div>
+    <div class="card-body">
+      <div id="s20WebhookPanel" hidden style="margin-bottom:14px;padding:14px;border-radius:12px;border:1px solid rgba(96,165,250,.28);background:rgba(15,23,42,.58)">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+          <strong style="font-size:13.5px;color:#e2e8f0">外部系统接口设置（全局共用 · 固定 JSON 传输各细分 Top10 痛点与好评）</strong>
+          <span id="s20WhStatus" class="s18-help" style="margin-left:auto"></span>
+          <button id="s20WhClose" type="button" class="btn-sm btn-ghost">收起</button>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:10px">
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#94a3b8;grid-column:span 2">
+            <span>目标系统接收接口 URL（HTTP POST JSON）</span>
+            <input id="s20WhUrl" type="url" placeholder="https://your-system.example.com/api/voc/receive" style="padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.75);color:#e2e8f0;font-size:12.5px">
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#94a3b8">
+            <span>鉴权方式</span>
+            <select id="s20WhAuthType" style="padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.75);color:#e2e8f0;font-size:12.5px">
+              <option value="none">无鉴权</option>
+              <option value="bearer">Bearer Token（Authorization）</option>
+              <option value="header">自定义 Header</option>
+            </select>
+          </label>
+          <label id="s20WhHeaderWrap" style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#94a3b8" hidden>
+            <span>自定义 Header 名称</span>
+            <input id="s20WhHeaderName" type="text" value="X-API-Key" placeholder="X-API-Key" style="padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.75);color:#e2e8f0;font-size:12.5px">
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#94a3b8">
+            <span>推送鉴权密钥 / Token（留空保持已保存值）</span>
+            <input id="s20WhToken" type="password" autocomplete="new-password" placeholder="未设置" style="padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.75);color:#e2e8f0;font-size:12.5px">
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#94a3b8">
+            <span>外部只读拉取密钥（可选，供外部 GET 拉取免登录）</span>
+            <input id="s20WhPullKey" type="password" autocomplete="new-password" placeholder="留空仅允许已登录用户拉取" style="padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.75);color:#e2e8f0;font-size:12.5px">
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#94a3b8">
+            <span>每细分 Top N（默认 10）</span>
+            <input id="s20WhTopN" type="number" min="1" max="50" value="10" style="padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.75);color:#e2e8f0;font-size:12.5px">
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#94a3b8">
+            <span>超时秒数（3–120）</span>
+            <input id="s20WhTimeout" type="number" min="3" max="120" value="15" style="padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,.28);background:rgba(15,23,42,.75);color:#e2e8f0;font-size:12.5px">
+          </label>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:10px;font-size:12.5px;color:#cbd5e1">
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+            <input id="s20WhEnabled" type="checkbox"> 启用外部接口
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+            <input id="s20WhAutoPush" type="checkbox"> 步骤 20 完成后自动推送
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#94a3b8">
+            <input id="s20WhClearToken" type="checkbox"> 清空已存推送密钥
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:#94a3b8">
+            <input id="s20WhClearPullKey" type="checkbox"> 清空已存拉取密钥
+          </label>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+          <button id="s20WhSave" type="button" class="btn-sm btn-ok">保存接口设置</button>
+          <button id="s20WhPush" type="button" class="btn-sm btn-run">立即推送当前类目</button>
+          <button id="s20WhPreview" type="button" class="btn-sm btn-ghost">预览固定 JSON</button>
+          <button id="s20WhDownload" type="button" class="btn-sm btn-ghost">下载 JSON</button>
+          <span id="s20WhPullInfo" class="s18-help" style="margin-left:auto;font-family:var(--mono);font-size:11.5px"></span>
+        </div>
+        <div id="s20WhMsg" style="font-size:12.5px;margin-bottom:8px" hidden></div>
+        <div id="s20WhHistory" style="font-size:12px;color:#cbd5e1"></div>
+        <pre id="s20WhJsonBox" hidden style="margin-top:10px;max-height:320px;overflow:auto;padding:10px;border-radius:8px;border:1px solid rgba(148,163,184,.2);background:rgba(2,6,23,.82);color:#cbd5e1;font-family:var(--mono);font-size:11.5px;white-space:pre-wrap;word-break:break-word"></pre>
+      </div>
+      <div id="s20Empty" class="empty" hidden></div>
+      <div id="s20Content" hidden>
+        <div id="s20SubBar" class="s19-sub-bar" role="tablist" aria-label="按细分产品类型切换" style="margin-bottom:12px"></div>
+        <div id="s20Kpis" class="s19-kpis" style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px"></div>
+        <div class="s19-tabs" role="tablist" style="margin-bottom:12px">
+          <button type="button" class="s19-tab active" data-s20-tab="needs">高频 Need 清单</button>
+          <button type="button" class="s19-tab" data-s20-tab="subcategories">痛点与好评对齐</button>
+          <button type="button" class="s19-tab" data-s20-tab="categories">10 维大类汇总</button>
+          <button type="button" class="s19-tab" data-s20-tab="subtypes">细分产品类型对比</button>
+        </div>
+        <div id="s20FilterBar" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px"></div>
+        <div id="s20PaneBody"></div>
+      </div>
+    </div>
+  </section>
+
   <!-- ============ ⑧ 配置中心 ============ -->
   <section class="card fade-up" id="secCfg">
     <div class="card-head">
@@ -2102,9 +2199,9 @@ const M = {CAT:"类目名",LIST_URLS:"榜单URL(;分隔)",SITE:"卖家精灵站�
   ATTR_MAX:"步骤16: 属性集最终数量上限(0=不截断; 超出会被丢弃, 已确认的属性优先保留)",
   RECENT_LOG_LINES:"成功率统计窗口(步骤21)",REPORT_FRESH_DAYS:"报告新鲜度天数(步骤21)",
   STEP_DURATION_MAX_SECONDS:"单步耗时阈值秒(步骤21)",STEP_DURATION_MEAN_MULT:"耗时超均值倍数(步骤21)",STEP_DURATION_MEAN_FLOOR:"耗时均值下限秒(步骤21)",
- VOC_ENABLED:"启用 VOC 评论分析(步骤20)",VOC_PAGES_PER_PARENT:"每个父ASIN爬取的评论页数(步骤20; 约10条/页·5积分/页)",VOC_STAR_MIX:"页数星级分配模板(步骤20; critical:3,four_star:1,five_star:1)",VOC_LLM_BATCH:"VOC 标注批大小(步骤20)",VOC_LLM_WORKERS:"VOC 标注并发线程(步骤20)",VOC_VALIDATE_STRICT:"VOC 严格校验(步骤20)"};
+ VOC_ENABLED:"启用 VOC 评论分析(步骤20)",VOC_LLM_BATCH:"VOC 标注批大小(步骤20)",VOC_LLM_WORKERS:"VOC 标注并发线程(步骤20)",VOC_VALIDATE_STRICT:"VOC 严格校验(步骤20)"};
 const BOOL_KEYS = new Set(["LLM_NO_THINK","REVIEW_AUTO","SS_FORCE_RESUBMIT","DRY_RUN","ATTR_STAB_GEN_VOCAB","ATTR_STAB_AUTO_ONBOARD","VOC_ENABLED","VOC_VALIDATE_STRICT"]);
-const NUM_KEYS = new Set(["GATE_MIN_QUALIFIED","GATE_NEW_SELLERS","LONGTAIL_PER_DIM","MONTHLY_SALES_MIN","BATCH_FILTER","FILTER_JUDGE_TRIES","FILTER_JUDGE_WORKERS","LLM_TIMEOUT","REQUEST_MIN_INTERVAL","REQUEST_MAX_INTERVAL","FETCH_WORKERS","FETCH_ROUND_PAUSE","FETCH_STALL_ROUNDS","FETCH_ASIN_TRIES","QUERY_WAIT_TIMEOUT","FETCH_LONG_EVERY","FETCH_LONG_MIN","FETCH_LONG_MAX","REVIEW_LIMIT","REVIEW_MIN_RATE","EXPORT_STATUS_WAIT","EXPORT_STATUS_INTERVAL","CORE_SEARCH_PAGES","LONGTAIL_SEARCH_PAGES","ATTR_SPEC_RUNS","ATTR_STAB_CHUNK","ATTR_STAB_MAX_ALONE","ATTR_STAB_MAX_RETRY","ATTR_STAB_MIN_RATE","RECENT_LOG_LINES","REPORT_FRESH_DAYS","STEP_DURATION_MAX_SECONDS","STEP_DURATION_MEAN_MULT","STEP_DURATION_MEAN_FLOOR","ATTR_STAB_WORKERS","VOC_PAGES_PER_PARENT","VOC_LLM_BATCH","VOC_LLM_WORKERS"]);
+const NUM_KEYS = new Set(["GATE_MIN_QUALIFIED","GATE_NEW_SELLERS","LONGTAIL_PER_DIM","MONTHLY_SALES_MIN","BATCH_FILTER","FILTER_JUDGE_TRIES","FILTER_JUDGE_WORKERS","LLM_TIMEOUT","REQUEST_MIN_INTERVAL","REQUEST_MAX_INTERVAL","FETCH_WORKERS","FETCH_ROUND_PAUSE","FETCH_STALL_ROUNDS","FETCH_ASIN_TRIES","QUERY_WAIT_TIMEOUT","FETCH_LONG_EVERY","FETCH_LONG_MIN","FETCH_LONG_MAX","REVIEW_LIMIT","REVIEW_MIN_RATE","EXPORT_STATUS_WAIT","EXPORT_STATUS_INTERVAL","CORE_SEARCH_PAGES","LONGTAIL_SEARCH_PAGES","ATTR_SPEC_RUNS","ATTR_STAB_CHUNK","ATTR_STAB_MAX_ALONE","ATTR_STAB_MAX_RETRY","ATTR_STAB_MIN_RATE","RECENT_LOG_LINES","REPORT_FRESH_DAYS","STEP_DURATION_MAX_SECONDS","STEP_DURATION_MEAN_MULT","STEP_DURATION_MEAN_FLOOR","ATTR_STAB_WORKERS","VOC_LLM_BATCH","VOC_LLM_WORKERS"]);
 // 页面不展示的键(代码默认值已固定, 如 CANDIDATE_LIMIT=20; 即使出现在 yaml 也在表单中隐藏, 保存不改动)
 // 注: LONGTAIL_COUNT 是**兼容旧键**(长尾总条数) —— 2026-09-13 起长尾条数以 LONGTAIL_PER_DIM(每维条数, 可见可改)为准,
 //     仅当 yaml 里没有 LONGTAIL_PER_DIM 时才按 LONGTAIL_COUNT//5 折算每维条数, 故仍保留在隐藏列表里
@@ -2123,7 +2220,7 @@ const HIDDEN_KEYS = new Set(["CANDIDATE_LIMIT","CORE_KEYWORD_COUNT","LONGTAIL_CO
  "LLM_API_KEY","VISION_API_KEY","SS_MCP_KEY","PANGOLIN_MCP_URL","PANGOLIN_MCP_KEY",
  // 2026-10-12: VOC 两个键也移出表单 —— `VOC_SOURCE_PRIORITY` **写死在代码**（就两个源）,
  // `VOC_SITE` **由 SITE 自适应**（原来那份独立拷贝在英/德站里还写着 amz_us, 会抓错站）。
- "VOC_SOURCE_PRIORITY","VOC_SITE",
+ "VOC_SOURCE_PRIORITY","VOC_SITE","VOC_PAGES_PER_PARENT","VOC_STAR_MIX",
  // 2026-10-12: 属性集三键也移出表单（属性集的确认入口已统一到下面「步骤16 属性集提取与确认」表）：
  //   · `ATTR_MODE` —— **真删**（"跳过 LLM"的快捷模式，无耐久作用）；
  //   · `ATTR_KEYS` / `ATTR_DESC` —— **机制保留**（人工属性 / 手改说明的**耐久通道**：
@@ -2926,7 +3023,7 @@ async function submitNewCat() {
 
 /* ============ 视图切换: 类目中心 / 运行台(2026-09) ============ */
 const RUN_CARDS = ["secRun", "secState"];
-const PANEL_NAMES = {secKwLists:"关键词清单",secMarketReport:"步骤15 选品报告",secStep15Settings:"选品指标标准",secAttr:"步骤16 属性集提取与确认",secStd:"步骤18 标准化",secStep19:"步骤19 新老品四维分析",secMon:"监控与告警",secCfg:"配置中心",secLog:"实时日志"};
+const PANEL_NAMES = {secKwLists:"关键词清单",secMarketReport:"步骤15 选品报告",secStep15Settings:"选品指标标准",secAttr:"步骤16 属性集提取与确认",secStd:"步骤18 标准化",secStep19:"步骤19 新老品四维分析",secStep20:"步骤20 VOC 痛点·好评·Need",secMon:"监控与告警",secCfg:"配置中心",secLog:"实时日志"};
 const GATE_PANELS = {keywords:"secKwLists",market_report:"secMarketReport",attributes:"secAttr",standardization:"secStd"};
 let __openWorkbenchPanel = "", __mandatoryGate = "", __dismissedManualGate = "", __manualGateMessage = "", __panelReturnFocus = null;
 function initWorkbenchPanels() {
@@ -2975,6 +3072,7 @@ function openWorkbenchPanel(id, mandatory=false, message="") {
     else if(id==="secAttr") loadAttrSpec(true);
     else if(id==="secStd") loadStdVocab(true);
     else if(id==="secStep19") loadStep19(true);
+    else if(id==="secStep20") window.Step20Panel?.load(true);
   }
   $("workbenchTitle").textContent=PANEL_NAMES[id];
   $("workbenchTitle").hidden=id==="secStd";
@@ -7496,7 +7594,7 @@ function renderStep19Brands() {
 
   let bodyHtml = "";
   if (s19BrandTab === "ladder") {
-    const cardsHtml = `<div class="s19-sec-title"><span>${s19Esc(curB.brand)} · 细分产品价格阶梯（按均价低→高排列，展示相对上一阶梯的四维属性变化）</span></div>
+    const cardsHtml = `<div class="s19-sec-title"><span>${s19Esc(curB.brand)} · 细分产品价格阶梯（按销量+销额加权均价低→高排列，展示相对上一阶梯的四维属性变化）</span></div>
       <div class="s19-ladder-grid">` + rungs.map(r => {
         const changes = r.step_up_changes || [];
         const baseCfg = r.dim_configs || {};
@@ -7981,6 +8079,12 @@ function panelShortcutReady(step, steps, statusData) {
       || (steps || []).some(s => s.number === 19 && s.status === "DONE")
     );
   }
+  if (step === 20) {
+    return Boolean(
+      (statusData && statusData.has_step20_data)
+      || (steps || []).some(s => (s.number === 20 && s.status === "DONE") || (s.number === 14 && s.status === "DONE") || (s.number === 18 && s.status === "DONE"))
+    );
+  }
   const prerequisite = {8: 8, 15: 15, 16: 16, 18: 17}[step];
   return prerequisite !== undefined && (steps || []).some(s => s.number === prerequisite && s.status === "DONE");
 }
@@ -7995,7 +8099,7 @@ function openStepFiles(n) {
   const meta = n === "14.x" ? {t:"品牌扩搜与月度拆分",d:"按子步骤列出已生成的分支产物。"} : STEPS[n] || {};
   $("sfTitle").textContent = `STEP ${pad(n)} · ${meta.t || "步骤" + n}`;
   $("sfDesc").textContent = meta.d || "";
-  const panel = {8:"secKwLists",15:"secMarketReport",16:"secAttr",18:"secStd",19:"secStep19"}[n];
+  const panel = {8:"secKwLists",15:"secMarketReport",16:"secAttr",18:"secStd",19:"secStep19",20:"secStep20"}[n];
   const ready = panelShortcutReady(n, lastStatus && lastStatus.steps, lastStatus);
   const review = $("sfReview");
   review.style.display = panel && ready ? "" : "none";
@@ -8717,6 +8821,7 @@ function renderSteps(data) {
       16: { panel: "secAttr",    cls: "open-attr-panel", label: "打开属性集面板" },
       18: { panel: "secStd",     cls: "open-std-panel",  label: "打开标准化面板" },
       19: { panel: "secStep19",  cls: "open-s19-panel",  label: "打开四维分析面板" },
+      20: { panel: "secStep20",  cls: "open-s20-panel",  label: "打开 VOC 痛点/Need 面板" },
     };
     const sc = PANEL_SHORTCUTS[s.number];
     if (sc) {
@@ -9053,7 +9158,7 @@ function renumberCards() {
     secRun: "01 · Run Control", secState: "02 · Pipeline State",
     secKwLists: "03 · Keyword Lists",
     secAttr: "04 · Step16 Attribute Set",
-    secStd: "05 · Step18 Standardize", secStep19: "05b · Step19 Innovation", secLog: "06 · Live Log",
+    secStd: "05 · Step18 Standardize", secStep19: "05b · Step19 Innovation", secStep20: "05c · Step20 VOC", secLog: "06 · Live Log",
     secMon: "07 · Monitor & Alerts", secCfg: "08 · Config Studio"
   };
   Object.keys(map).forEach(id => {

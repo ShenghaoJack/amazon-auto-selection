@@ -59,28 +59,31 @@ SUMMARY_NAME = "VOC流水线摘要.json"
 class Step20Voc(BaseStep):
     number = 20
     title = "VOC评论分析"
-    description = ("FR-20: 按父ASIN抓取 1–5 星评论(Pangolinfo 主 / 卖家精灵兜底) → reviewId 去重 → "
-                   "LLM 归类 → 生成 V3 14 表 VOC 工作簿并做严格校验")
+    description = ("FR-20: 按父ASIN通过 Pangolinfo MCP 抓取 1–5 星评论 → reviewId 去重 → "
+                   "提取痛点/好评点并归并生成高频 Need（可配置 full 模式输出完整方案与 14 表工作簿）")
 
     # ---------------- 上游校验
     def validate_upstream(self, ctx: StepContext) -> None:
         self._cat = ctx.config.cat
+        self._voc_stage = str(ctx.config.get("VOC_STAGE", "need_only") or "need_only").strip().lower()
         if not self._cat:
             raise ValueError("配置缺少 CAT")
-        # 输入二选一: 步骤14 流量拆分表(优先) 或 步骤10 父体清单
-        split = ctx.resolve_artifact(os.path.join("14_流量拆分", "流量拆分数据-需人工补充.xlsx"))
-        parents = ctx.resolve_artifact("%s-parents.txt" % self._cat)
-        self._traffic = split if os.path.exists(split) else None
-        if not self._traffic and not os.path.exists(parents):
+        # 输入: 仅从含「唯一ASIN属性汇总」sheet 的步骤19关联工作簿读取父/子 ASIN 清单
+        cat_root = ctx.paths.cat_root.as_posix() if hasattr(ctx.paths.cat_root, "as_posix") else str(ctx.paths.cat_root)
+        self._traffic = voc_pipeline.unique_asin_summary_source(cat_root)
+        if not self._traffic:
             raise StepDataError(
-                "缺少 VOC 输入: 既无「14_流量拆分/流量拆分数据-需人工补充.xlsx」, "
-                "也无「%s-parents.txt」(请先跑步骤10 或步骤14)" % self._cat)
+                "缺少 VOC 输入: 未找到含「唯一ASIN属性汇总」sheet 的步骤19工作簿"
+                "（请先完成步骤18/19生成标准化交付表）"
+            )
 
     # ---------------- 产物声明(随编排器归档)
     @property
     def artifacts(self) -> list[str]:
         # 注意: 文件名后缀必须**内联**写在 f-string 里 —— scripts/check_contract.py 从源码提取
         # (`{self._cat}`→CAT 后)的文件名做跨步骤契约比对, 写成 REPORT_SUFFIX 变量会提取不到而误报。
+        if getattr(self, "_voc_stage", "need_only") == "need_only":
+            return [f"{STEP_DIR}/极速对齐分析/{self._cat}_极速痛点好评对齐报告.xlsx"]
         return [f"{STEP_DIR}/{self._cat}-VOC报告.xlsx"]
 
     @property
@@ -106,7 +109,7 @@ class Step20Voc(BaseStep):
                  "2_需求机会链/GitHub大类参考.json",
                  "2_需求机会链/评论准入排除记录.csv", "2_需求机会链/排除评论原文.json",
                  "极速对齐分析/极速对齐摘要.json", "极速对齐分析/极速痛点好评对齐结果.json",
-                 "极速对齐分析/需求机会与方案链.json",
+                 "极速对齐分析/需求机会与方案链.json", "极速对齐分析/外部接口推送记录.json",
                  "极速对齐分析/分类结果.json", "极速对齐分析/extract_batches_cache.jsonl",
                  "极速对齐分析/consolidate_stageA_cache.jsonl", "极速对齐分析/consolidate_stageB_cache.jsonl",
                  "极速对齐分析/judge_cache.jsonl", "极速对齐分析/chain_attr_map_cache.jsonl",
@@ -131,9 +134,6 @@ class Step20Voc(BaseStep):
     def validate_artifacts(self, ctx: StepContext) -> None:
         """工作簿存在/非空 + 摘要必须存在且显示有唯一评论; 不合格抛错让编排器重跑。"""
         cat = ctx.config.cat
-        path = ctx.resolve_artifact(os.path.join(STEP_DIR, "%s%s" % (cat, REPORT_SUFFIX)))
-        if not os.path.exists(path) or os.path.getsize(path) < 10_000:
-            raise StepDataError("VOC 工作簿缺失或过小: %s" % path)
         summary_path = ctx.resolve_artifact(os.path.join(STEP_DIR, SUMMARY_NAME))
         if not os.path.exists(summary_path):
             raise StepDataError("VOC 摘要缺失, 视为未完成: %s" % summary_path)
@@ -151,6 +151,11 @@ class Step20Voc(BaseStep):
         if data.get("asin_recovery", {}).get("pending_tasks"):
             raise StepDataError("VOC还有ASIN缺失跨源补抓任务待补试，请续跑步骤20")
         raw_mode = str(data.get("voc_mode") or "").strip().lower()
+        raw_stage = str(data.get("voc_stage") or "").strip().lower()
+        if not (raw_mode == "fast_aligned" and raw_stage == "need_only"):
+            path = ctx.resolve_artifact(os.path.join(STEP_DIR, "%s%s" % (cat, REPORT_SUFFIX)))
+            if not os.path.exists(path) or os.path.getsize(path) < 10_000:
+                raise StepDataError("VOC 工作簿缺失或过小: %s" % path)
         if raw_mode == "fast_aligned":
             fast_dir = os.path.join(ctx.paths.cat_root, STEP_DIR, "极速对齐分析")
             try:
@@ -236,10 +241,9 @@ class Step20Voc(BaseStep):
     def run(self, ctx: StepContext) -> None:
         cat = ctx.config.cat
         out_dir = ctx.paths.step_dir(self.number)          # 自动创建 data/<CAT>/19_VOC报告/
-        pages = int(ctx.config.get("VOC_PAGES_PER_PARENT", 5) or 5)
-        # ★ 数据源顺序**写死**（2026-10-12 用户口径：就 Pangolinfo → 卖家精灵两个源，
-        #   没有第三种方式；留配置键只会让人以为还有别的花样）。
-        from tools.voc.pipeline import DEFAULT_SOURCE_PRIORITY
+        # ★ 采集策略与数据源写死（仅 Pangolinfo MCP；Most recent 排序；先 positive 10 页 + 后 critical 10 页，不读 config）
+        from tools.voc.pipeline import DEFAULT_PAGES_PER_PARENT, DEFAULT_SOURCE_PRIORITY
+        pages = DEFAULT_PAGES_PER_PARENT
         priority = DEFAULT_SOURCE_PRIORITY
         strict = bool(ctx.config.get("VOC_VALIDATE_STRICT", True))
         self.log(ctx, "开始 FR-20 VOC 评论分析: CAT=%s; 页数/父体=%d; 父体范围=全量; 源顺序=%s"
@@ -267,8 +271,16 @@ class Step20Voc(BaseStep):
                  % (summary.get("issues"), summary.get("drivers"), summary.get("validation_status")))
         if summary.get("stopped_reason"):
             self.log(ctx, "⚠ 提前停止: %s" % summary["stopped_reason"])
-        if not os.path.exists(os.path.join(out_dir, "%s%s" % (cat, REPORT_SUFFIX))):
+        if summary.get("voc_stage") == "need_only":
+            fast_xlsx = os.path.join(out_dir, "极速对齐分析", f"{cat}_极速痛点好评对齐报告.xlsx")
+            if not os.path.exists(fast_xlsx):
+                raise StepDataError("VOC 痛点/好评/Need 报告未生成: %s" % fast_xlsx)
+        elif not os.path.exists(os.path.join(out_dir, "%s%s" % (cat, REPORT_SUFFIX))):
             raise StepDataError("VOC 工作簿未生成: %s" % os.path.join(out_dir, "%s%s" % (cat, REPORT_SUFFIX)))
+
+        # 若全局启用了 VOC 外部接口且勾选步骤 20 完成后自动推送，则推送各细分 Top10 痛点/好评固定 JSON（失败仅告警不阻断）
+        from tools.voc.export_webhook import maybe_auto_push_voc
+        maybe_auto_push_voc(ctx.paths.cat_root, cat, log=lambda m: self.log(ctx, m))
 
 
 # 保留历史导入路径，兼容已有脚本。

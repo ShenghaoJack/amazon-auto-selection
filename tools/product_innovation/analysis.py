@@ -105,8 +105,34 @@ def _has_token(k, cell_val, token):
     return token in _tokens(k, cell_val)
 
 
+_BRAND_NOISE_PATTERNS = (
+    re.compile(r"^\s*see\s+more\s+(.+?)\s+products\s*$", re.I),
+    re.compile(r"^\s*visit\s+(?:the\s+)?(.+?)\s+store\s*$", re.I),
+    re.compile(r"^\s*(?:brand|品牌)\s*[:：]\s*(.+?)\s*$", re.I),
+)
+
+
+def clean_brand_name(raw) -> str:
+    """清洗亚马逊页面残留的品牌文案（如 'See more PETSDA products' -> 'PETSDA'）。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    # 截断混入的页面脚本片段
+    s = re.split(r"\s*\(function\b|\s*Search this page\b", s, maxsplit=1, flags=re.I)[0].strip()
+    for _ in range(2):
+        changed = False
+        for pat in _BRAND_NOISE_PATTERNS:
+            m = pat.match(s)
+            if m and m.group(1).strip():
+                s = m.group(1).strip()
+                changed = True
+        if not changed:
+            break
+    return s
+
+
 def _brand_key(p):
-    brand = str(p.get("brand") or "").strip().casefold()
+    brand = clean_brand_name(p.get("brand")).casefold()
     return "" if is_unknown(brand) or brand in {"无品牌", "未明确品牌", "unknown"} else brand
 
 
@@ -173,7 +199,9 @@ def _spec_summary(dist, k):
     pos = [(tok, cnt) for tok, cnt in dist["values"].items() if _positive(k, tok)]
     if not pos:
         return ""
-    top_str = " / ".join(f"{tok}({round(cnt * 100 / n)}%)" for tok, cnt in pos[:2])
+    shares = dist.get("value_shares")
+    pct_of = (lambda tok, cnt: round(float(shares.get(tok, 0.0)) * 100)) if shares else (lambda tok, cnt: round(cnt * 100 / n))
+    top_str = " / ".join(f"{tok}({pct_of(tok, cnt)}%)" for tok, cnt in pos[:2])
     spans = [s for tok, _ in pos if (s := _num_span(tok)) is not None]
     if spans:
         unit = Counter(s[2] for s in spans).most_common(1)[0][0]

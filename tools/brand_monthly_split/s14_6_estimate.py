@@ -35,9 +35,339 @@ from tools.brand_monthly_split.config import (
     write_json_atomic,
 )
 
-TIER_BANDS = [50, 100, 150, 200, 300, 400, 500, 600, 700, 900, 1000, 2000, 4000, 5000, 10000]
-# 2026-12-10(用户给定): 档位 → 修正值(该档位的代表销量)
-TIER_MID = {50: 75, 100: 150, 150: 175, 200: 250}
+TIER_BANDS = [
+    50, 100, 200, 300, 400, 500, 600, 700, 800, 900,
+    1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000,
+    10000, 20000, 30000, 40000, 50000,
+]
+# 2026-12-29(用户确认): 50+→75, 100+→150, 200+→250, 500+→750([500,1000)), 1000+→1500
+TIER_BAND_UPPER = {500: 1000}
+TIER_MID = {50: 75, 100: 150, 200: 250, 500: 750, 1000: 1500}
+UNTIERED_LOW_SALES_CAP = 49
+SINGLE_UNTIERED_SALES_CAP = 25
+
+
+def _tier_band_midpoint(tier_num: float) -> tuple[int, int, int]:
+    """返回子体销量档位 (>=50) 对应的区间 [下限, 上限) 与代表中点。"""
+    lo = float(tier_num)
+    lo_int = int(lo)
+    hi = float(TIER_BAND_UPPER[lo_int]) if lo_int in TIER_BAND_UPPER else next(
+        (float(b) for b in TIER_BANDS if b > lo), lo * 2
+    )
+    mid = int(TIER_MID.get(lo_int) or round((lo + hi) / 2))
+    return lo_int, int(hi), mid
+
+
+def _build_tier_ruler_indexes(
+    families_by_month: dict,
+    months: list[str],
+    *,
+    tier_mapping: dict[str, float] | None = None,
+) -> dict:
+    """预扫全周期：建立各变体历史档位表，以及同父体/同月全类目的「件/流量词」中位标尺（仅用档位+流量双全记录）。"""
+    asin_tier_months: dict[str, dict[str, int]] = {}
+    parent_rulers: dict[str, list[float]] = {}
+    cat_month_ratios: dict[str, list[float]] = {}
+    all_cat_ratios: list[float] = []
+
+    for m in months:
+        for pa, fam in (families_by_month.get(m) or {}).items():
+            ps = _unify_family_metrics(fam)
+            dual_sales = 0.0
+            dual_traffic = 0.0
+            for ch in fam.get("children") or []:
+                asin = str(ch.get("asin") or "").strip()
+                if not asin:
+                    continue
+                t_num, _ = parse_sales_tier(ch.get("child_sales_tier_raw"), tier_mapping=tier_mapping)
+                if t_num is None or float(t_num) < 50:
+                    continue
+                _, _, mid = _tier_band_midpoint(float(t_num))
+                asin_tier_months.setdefault(asin, {})[m] = mid
+                if ps is None or ps <= 0:
+                    continue
+                tr = to_float(ch.get("traffic_count"))
+                if tr is not None and tr > 0:
+                    dual_sales += float(mid)
+                    dual_traffic += float(tr)
+                    ratio = float(mid) / float(tr)
+                    cat_month_ratios.setdefault(m, []).append(ratio)
+                    all_cat_ratios.append(ratio)
+            if dual_traffic > 0:
+                parent_rulers.setdefault(pa, []).append(dual_sales / dual_traffic)
+
+    return {
+        "asin_tier_months": asin_tier_months,
+        "parent_ruler_median": {pa: statistics.median(vals) for pa, vals in parent_rulers.items() if vals},
+        "cat_month_ruler": {m: statistics.median(vals) for m, vals in cat_month_ratios.items() if vals},
+        "cat_global_ruler": statistics.median(all_cat_ratios) if all_cat_ratios else None,
+    }
+
+
+def reconcile_family_with_tier_rulers(
+    rows: list[dict],
+    audits: list[dict],
+    parent_sales: float,
+    *,
+    month: str,
+    months: list[str],
+    parent_asin: str,
+    expected_variant_count: int | None = None,
+    ruler_indexes: dict | None = None,
+    tier_fix_records: list[dict] | None = None,
+    reconcile_records: list[dict] | None = None,
+) -> None:
+    """对同父体单月行执行档位锚定与无档位标尺换算，并同步回写 share 与 audit。
+
+    规则（只看当月子体销量，不跨月参考其他月份的档位或历史占比）：
+    1) 当 parent_sales > 0 且组内只有 1 个变体、且当月无有效档位（空 / 0+ / <50）时，
+       若估算 >25 则直接给 25（<=25 保持原值）；
+    2) 组内有 ≥1 个有效档位 (>=50) 变体，或组内有 ≥2 个变体且全无有效档位时，统一介入：
+       - 有档位变体：一律直接使用档位中点（50+→75、100+→150、200+→250、500+→750、1000+→1500 等，不依赖流量词）；
+       - 无档位变体：
+         * 若有档位变体中点合计已 ≥ 父体月销，跳过标尺计算并全部置 0；
+         * 无流量词（双空）：当月直接置 0（不参与等分或流量分摊，全周期总销为 0 的变体后续自动从主表剔除）；
+         * 有流量词：按「档位+流量双全」标尺顺次查找（当月同组加权标尺[仅混档组] → 同父体历史中位 → 同月全类目中位 → 全局全类目中位），
+           按 流量词 × 标尺 换算，且当月无档位一律封顶 UNTIERED_LOW_SALES_CAP (49)；
+    3) 所有无档位变体合计不超过父体剩余销量 max(0, parent_sales - sum(有档位))，超出时按比例最大余数法缩回；
+       不足时不强行把缺口塞给低销/双空无档位变体，记录父体级未分配差额到 reconcile_records。
+    """
+    if not rows or parent_sales <= 0:
+        return
+
+    p_int = int(round(float(parent_sales)))
+    if p_int <= 0:
+        return
+
+    idx_info = ruler_indexes or {}
+    parent_ruler_median: dict[str, float] = idx_info.get("parent_ruler_median") or {}
+    cat_month_ruler: dict[str, float] = idx_info.get("cat_month_ruler") or {}
+    cat_global_ruler: float | None = idx_info.get("cat_global_ruler")
+
+    tiered_idxs: list[int] = []
+    untiered_idxs: list[int] = []
+    tier_meta: dict[int, tuple[int, int, int]] = {}
+    for i, item in enumerate(rows):
+        t_num = item.get("tier_numeric")
+        if t_num is None:
+            t_num = to_float(str(item.get("child_sales_tier") or item.get("tier_raw") or "").strip())
+        if t_num is not None and float(t_num) >= 50:
+            tiered_idxs.append(i)
+            tier_meta[i] = _tier_band_midpoint(float(t_num))
+        else:
+            untiered_idxs.append(i)
+
+    if not tiered_idxs and len(rows) == 1:
+        # 2026-12-30(用户确认): 单变体无档位组维持现行“封顶 25”（若估算 >25 直接给 25，<=25 保持原值）
+        item = rows[0]
+        cur = int(item.get("estimated_sales") or 0)
+        if cur > SINGLE_UNTIERED_SALES_CAP:
+            new_v = SINGLE_UNTIERED_SALES_CAP
+            share_i = round(new_v / float(parent_sales), 6) if parent_sales else 0.0
+            item["estimated_sales"] = new_v
+            item["share"] = share_i
+            item["confidence"] = str(item.get("confidence") or "") + "|single_untiered_cap25"
+            asin = str(item.get("asin") or "").strip()
+            for aud in audits:
+                if str(aud.get("asin") or "").strip() == asin:
+                    aud["final_sales"] = new_v
+                    aud["final_share"] = share_i
+                    aud["confidence"] = item["confidence"]
+                    break
+            if reconcile_records is not None:
+                exp_cnt = int(expected_variant_count) if expected_variant_count else 1
+                reconcile_records.append({
+                    "month": month,
+                    "parent_asin": parent_asin,
+                    "parent_sales": p_int,
+                    "n_members": 1,
+                    "expected_variant_count": exp_cnt,
+                    "tiered_count": 0,
+                    "untiered_count": 1,
+                    "ruler_source": "none",
+                    "ruler_value": None,
+                    "raw_sum": cur,
+                    "final_sum": new_v,
+                    "unallocated_gap": p_int - new_v,
+                    "share_sum": share_i,
+                    "note": "单变体无子体销量档位（或<50），直接取25",
+                })
+        return
+
+    orig_sales = [int(item.get("estimated_sales") or 0) for item in rows]
+    any_changed = False
+
+    # 1. 锚定有档位变体（2026-12-30 用户确认：只要有有效档位，一律直接使用档位中点）
+    for i in tiered_idxs:
+        item = rows[i]
+        lo, hi, mid = tier_meta[i]
+        cur = int(item["estimated_sales"])
+        if cur != mid:
+            if tier_fix_records is not None:
+                tier_fix_records.append({
+                    "month": month, "parent_asin": parent_asin,
+                    "child_asin": str(item.get("asin") or "").strip(),
+                    "tier_raw": lo, "band_low": lo, "band_high": hi,
+                    "tier_mid": mid, "raw_sales": cur, "corrected_sales": mid,
+                    "diff": mid - cur,
+                })
+            item["estimated_sales"] = mid
+            item["confidence"] = str(item.get("confidence") or "") + "|tier_band_fix"
+            any_changed = True
+
+    tiered_sum = sum(int(rows[i]["estimated_sales"]) for i in tiered_idxs)
+
+    # 2. 仅当「父体尚有余量」且组内存在「有流量词的无档位变体」时才计算标尺
+    rem_budget = max(0, p_int - tiered_sum)
+    ruler: float | None = None
+    ruler_source = "none"
+    capped_by_parent = False
+    untiered_exhausted = False
+    if untiered_idxs:
+        if rem_budget <= 0:
+            # 2026-12-30(用户确认): 有档位变体合计已达到或超过父体月销时，不再计算标尺，无档位变体直接置 0
+            untiered_exhausted = True
+            for i in untiered_idxs:
+                item = rows[i]
+                if int(item.get("estimated_sales") or 0) != 0:
+                    item["estimated_sales"] = 0
+                    any_changed = True
+                item["confidence"] = str(item.get("confidence") or "") + "|untiered_parent_exhausted_zero"
+        else:
+            untiered_traffics = [to_float(rows[i].get("traffic_count")) for i in untiered_idxs]
+            any_untiered_has_traffic = any(tr is not None and tr > 0 for tr in untiered_traffics)
+            if any_untiered_has_traffic:
+                dual_sales = 0.0
+                dual_traffic = 0.0
+                for i in tiered_idxs:
+                    tr = to_float(rows[i].get("traffic_count"))
+                    if tr is not None and tr > 0:
+                        dual_sales += float(rows[i]["estimated_sales"])
+                        dual_traffic += float(tr)
+                if dual_traffic > 0:
+                    ruler = dual_sales / dual_traffic
+                    ruler_source = "group_ruler"
+                elif parent_asin in parent_ruler_median:
+                    ruler = float(parent_ruler_median[parent_asin])
+                    ruler_source = "parent_hist_ruler"
+                elif month in cat_month_ruler:
+                    ruler = float(cat_month_ruler[month])
+                    ruler_source = "cat_month_ruler"
+                elif cat_global_ruler is not None:
+                    ruler = float(cat_global_ruler)
+                    ruler_source = "cat_global_ruler"
+
+            # 3. 估算无档位变体（只看当月子体销量：当月无 >=50 档位即一律封顶 49，不参考其他月份档位）
+            raw_untiered: list[float] = []
+            tags_untiered: list[str] = []
+            for pos, i in enumerate(untiered_idxs):
+                item = rows[i]
+                tr = untiered_traffics[pos]
+                cur = float(int(item["estimated_sales"]))
+
+                if tr is None or tr <= 0:
+                    # 2026-12-29(用户确认): 混档组内无档位且无流量词，直接置 0
+                    est = 0.0
+                    tag = "|untiered_no_traffic_zero"
+                elif ruler is not None:
+                    est = float(tr) * ruler
+                    tag = f"|{ruler_source}"
+                    if est > UNTIERED_LOW_SALES_CAP:
+                        est = float(UNTIERED_LOW_SALES_CAP)
+                        tag += "|untiered_cap49"
+                else:
+                    # 有流量但全类目无任何双全标尺时，保守沿用原估算并封顶 49
+                    if cur > UNTIERED_LOW_SALES_CAP:
+                        est = float(UNTIERED_LOW_SALES_CAP)
+                        tag = "|untiered_cap49"
+                    else:
+                        est = cur
+                        tag = ""
+                raw_untiered.append(max(0.0, est))
+                tags_untiered.append(tag)
+
+            raw_sum = sum(raw_untiered)
+            if raw_sum > rem_budget and raw_sum > 0:
+                scaled = [x * (rem_budget / raw_sum) for x in raw_untiered]
+                final_untiered = largest_remainder_round(scaled, rem_budget)
+                capped_by_parent = True
+            else:
+                final_untiered = [int(round(x)) for x in raw_untiered]
+                capped_by_parent = False
+
+            for pos, i in enumerate(untiered_idxs):
+                item = rows[i]
+                new_v = int(final_untiered[pos])
+                if new_v != int(item["estimated_sales"]):
+                    item["estimated_sales"] = new_v
+                    any_changed = True
+                tag = tags_untiered[pos]
+                if capped_by_parent and raw_untiered[pos] > 0:
+                    tag += "|parent_rem_scaled"
+                if tag:
+                    item["confidence"] = str(item.get("confidence") or "") + tag
+
+    # 4. 统一回写 share 与审计明细（保留 rounded_sales 为初算值，并写入 final_sales/final_share 与主表同源一致）
+    audit_by_asin = {str(a.get("asin") or "").strip(): a for a in audits}
+    for i, item in enumerate(rows):
+        sales_i = int(item["estimated_sales"])
+        if any_changed:
+            share_i = round(sales_i / float(parent_sales), 6) if parent_sales else 0.0
+            item["share"] = share_i
+        else:
+            share_i = float(item.get("share") or 0.0)
+        asin = str(item.get("asin") or "").strip()
+        aud = audit_by_asin.get(asin)
+        if aud is not None:
+            aud["final_sales"] = sales_i
+            aud["final_share"] = share_i
+            aud["confidence"] = item.get("confidence", aud.get("confidence", ""))
+
+    final_sum = sum(int(item["estimated_sales"]) for item in rows)
+    gap = p_int - final_sum
+    if reconcile_records is not None and (any_changed or capped_by_parent or untiered_exhausted or gap != 0 or not tiered_idxs):
+        n_members = len(rows)
+        exp_cnt = int(expected_variant_count) if expected_variant_count else n_members
+        note = ""
+        if not tiered_idxs:
+            if final_sum == 0:
+                note = "全组无档位且无流量，当月未分配（全周期均0的变体自动从主表剔除）"
+            elif capped_by_parent:
+                note = "全无档位多变体组按标尺换算超出父体月销，已按比例缩回父体余量"
+            elif gap > 0 and n_members >= exp_cnt:
+                note = "全无档位多变体组按标尺换算并封顶49，剩余正差额未强行分摊"
+            elif gap > 0:
+                note = "全无档位多变体组按标尺换算并封顶49（含表外/未捕获兄弟变体差额）"
+            else:
+                note = "全无档位多变体组按标尺换算（有流量封顶49，无流量置0）"
+        elif untiered_exhausted and gap < 0:
+            note = "有档位变体合计高于父体月销，无档位变体置0（仅保留有档位变体）"
+        elif untiered_exhausted:
+            note = "有档位变体合计已满父体月销，无档位变体置0"
+        elif gap > 0 and n_members >= exp_cnt:
+            note = "完整家族仍存在正未分配差额（可能父体月销与子体档位口径冲突）"
+        elif gap > 0:
+            note = "表外/未捕获兄弟变体差额"
+        elif gap < 0:
+            note = "有档位变体中点和高于父体月销"
+        elif capped_by_parent:
+            note = "无档位估算超出父体剩余销量，已按比例缩回父体余量"
+        reconcile_records.append({
+            "month": month,
+            "parent_asin": parent_asin,
+            "parent_sales": p_int,
+            "n_members": n_members,
+            "expected_variant_count": exp_cnt,
+            "tiered_count": len(tiered_idxs),
+            "untiered_count": len(untiered_idxs),
+            "ruler_source": ruler_source,
+            "ruler_value": round(ruler, 4) if ruler is not None else None,
+            "raw_sum": sum(orig_sales),
+            "final_sum": final_sum,
+            "unallocated_gap": gap,
+            "share_sum": round(sum(float(item["share"]) for item in rows), 6),
+            "note": note,
+        })
 
 DEFAULT_PROCESSED_COLUMNS = [
     "父ASIN", "变体ASIN", "标题", "五点描述", "主图", "图片链接",
@@ -800,6 +1130,10 @@ def run_plan_e_estimation(
     asin_sales_total: dict[str, float] = {}   # 累计每个变体的全周期销量，用于剔除全 0 变体
     cap_records: list[dict] = []
     tier_fix_records: list[dict] = []
+    reconcile_records: list[dict] = []
+
+    # 预扫全周期：构建变体历史档位表 + 「档位+流量双全」三级标尺（同组/同父体/同月类目）
+    ruler_indexes = _build_tier_ruler_indexes(families_by_month, months, tier_mapping=tier_mapping)
 
     # 2026-12-10(用户要求): 先做一遍"预扫", 只用**多成员家族**的月份统计每个变体的历史占比,
     #   这样即使某变体在最早月份就是单成员家族(没有先前历史), 也能用全周期的历史占比兜底。
@@ -820,6 +1154,16 @@ def run_plan_e_estimation(
                     tier_weight=tier_weight,
                     member_completeness=_fam.get("member_completeness") or "complete",
                     tier_mapping=tier_mapping,
+                )
+                reconcile_family_with_tier_rulers(
+                    _r["rows"],
+                    _r["audit"],
+                    _ps,
+                    month=_m,
+                    months=months,
+                    parent_asin=_pa,
+                    expected_variant_count=_fam.get("expected_variant_count"),
+                    ruler_indexes=ruler_indexes,
                 )
             except Exception:  # noqa: BLE001
                 continue
@@ -915,14 +1259,15 @@ def run_plan_e_estimation(
                 tier_mapping=tier_mapping,
             )
             _n_members = len(fam.get("children") or [])
+            _audit_by_asin = {str(a.get("asin") or "").strip(): a for a in res["audit"]}
             for item in res["rows"]:
-                # 2026-12-10(用户要求): “家族成员塌缩”→ 单成员家族不再独占 100%,
-                #   改用该变体在**多成员月份**的历史占比中位数兜底; 原始独占值同时保留,
-                #   写进审计工作簿的「异常值修正对比」sheet 供比对。
+                # 2026-12-29(用户确认): 单成员家族（_n_members == 1）直接看当月子体销量
+                #   （有档位按档位锚定，无档位/空/0+ 封顶 49），不再参考其他月份的历史占比。
+                #   仅对仍保留 >=2 成员的塌缩家族启用历史占比兜底。
                 _a = str(item.get("asin") or "").strip()
                 _share = float(item.get("share") or 0.0)
                 _pmax = parent_max_members.get(parent_asin, _n_members)
-                _collapsed = (_n_members < max(2, _pmax) * 0.5) or (_n_members == 1 and _pmax >= 2)
+                _collapsed = _n_members >= 2 and (_n_members < max(2, _pmax) * 0.5)
                 if _collapsed and _share >= 0.99 and share_history.get((parent_asin, _a)):
                     _hist = list(share_history[(parent_asin, _a)])
                     _med = statistics.median(_hist)
@@ -944,28 +1289,28 @@ def run_plan_e_estimation(
                         item["share"] = round(_med, 6)
                         item["confidence"] = f"{item.get('confidence') or ''}|share_capped"
                         item["raw_estimated_sales"] = _raw_val
-                # 2026-12-10(用户口径): 用"子体销量档位"修正 —— 档位是亚马逊 "X+ bought" 的下界,
-                #   取 [档位, 下一档) 的中点: 50→75、100→150、150→175、200→250 …
-                #   仅当当前值落在区间之外才改, 原始值保留进审计对比表。
-                _tier_n = item.get("tier_numeric")
-                if _tier_n is None:
-                    _tier_n = to_float(str(item.get("child_sales_tier") or item.get("tier_raw") or "").strip())
-                if unified_sales > 0 and _tier_n is not None and float(_tier_n) >= 50:
-                    _lo = float(_tier_n)
-                    _hi = next((b for b in TIER_BANDS if b > _lo), _lo * 2)
-                    _cur = int(item["estimated_sales"])
-                    if _cur < _lo or _cur >= _hi:
-                        _mid = int(TIER_MID.get(int(_lo)) or round((_lo + _hi) / 2))
-                        tier_fix_records.append({
-                            "month": month, "parent_asin": parent_asin, "child_asin": _a,
-                            "tier_raw": int(_lo), "band_low": int(_lo), "band_high": int(_hi),
-                            "tier_mid": _mid, "raw_sales": _cur, "corrected_sales": _mid,
-                            "diff": _mid - _cur,
-                        })
-                        item["estimated_sales"] = _mid
-                        if unified_sales:
-                            item["share"] = round(_mid / float(unified_sales), 6)
-                        item["confidence"] = str(item.get("confidence") or "") + "|tier_band_fix"
+                        _aud_item = _audit_by_asin.get(_a)
+                        if _aud_item is not None:
+                            _aud_item["final_sales"] = _new_val
+                            _aud_item["final_share"] = round(_med, 6)
+                            _aud_item["confidence"] = item["confidence"]
+
+            # 2026-12-29(用户定调): 整组档位锚定与无档位标尺换算（有档位用档位，无档位按双全标尺换算+低销封顶，同步回写审计）
+            reconcile_family_with_tier_rulers(
+                res["rows"],
+                res["audit"],
+                unified_sales,
+                month=month,
+                months=months,
+                parent_asin=parent_asin,
+                expected_variant_count=fam.get("expected_variant_count"),
+                ruler_indexes=ruler_indexes,
+                tier_fix_records=tier_fix_records,
+                reconcile_records=reconcile_records,
+            )
+
+            for item in res["rows"]:
+                _a = str(item.get("asin") or "").strip()
                 raw_month_rows.append(_build_raw_month_row(
                     item,
                     fam,
@@ -998,6 +1343,8 @@ def run_plan_e_estimation(
                     "float_alloc": aud["float_alloc"],
                     "rounded_sales": aud["rounded_sales"],
                     "rounding_diff": aud["rounding_diff"],
+                    "final_sales": aud.get("final_sales", aud["rounded_sales"]),
+                    "final_share": aud.get("final_share", aud["final_score"]),
                     "member_completeness": aud["member_completeness"],
                     "status": aud["status"],
                     "confidence": aud["confidence"],
@@ -1059,6 +1406,7 @@ def run_plan_e_estimation(
         "traffic_raw", "tier_raw", "tier_numeric", "tier_month",
         "is_tier_cross_month_proxy", "traffic_weight_used", "tier_weight_used",
         "final_score", "float_alloc", "rounded_sales", "rounding_diff",
+        "final_sales", "final_share",
         "member_completeness", "status", "confidence",
         "algorithm_version", "reference_date", "source_sha256",
     ]
@@ -1107,10 +1455,30 @@ def run_plan_e_estimation(
     ws_tier.append(["合计修正行数", len(tier_fix_records),
                     "原始合计", sum(r["raw_sales"] for r in tier_fix_records),
                     "修正合计", sum(r["corrected_sales"] for r in tier_fix_records)])
+
+    # 2026-12-29: 档位锚定、标尺换算与父体未分配差额审计表
+    ws_rec = wb_aud.create_sheet("档位锚定与差额审计")
+    ws_rec.append([
+        "月份", "父体ASIN", "父体月销量", "当月成员数", "父体变体数",
+        "有档位变体数", "无档位变体数", "标尺来源", "标尺(件/流量词)",
+        "修正前合计", "修正后合计", "未分配差额", "修正后占比合计", "说明",
+    ])
+    for rec in reconcile_records:
+        ws_rec.append([
+            rec["month"], rec["parent_asin"], rec["parent_sales"],
+            rec["n_members"], rec["expected_variant_count"],
+            rec["tiered_count"], rec["untiered_count"],
+            rec["ruler_source"], _excel_cell(rec["ruler_value"]),
+            rec["raw_sum"], rec["final_sum"], rec["unallocated_gap"],
+            rec["share_sum"], rec["note"],
+        ])
     if log:
         log(f"档位中点修正: {len(tier_fix_records)} 行 "
             f"(原始合计 {sum(r['raw_sales'] for r in tier_fix_records)} → "
             f"修正合计 {sum(r['corrected_sales'] for r in tier_fix_records)})")
+    if log and reconcile_records:
+        log(f"档位锚定与标尺重算: {len(reconcile_records)} 组 "
+            f"(总未分配差额 {sum(r['unallocated_gap'] for r in reconcile_records)})")
     if log:
         log(f"单成员独占总比修正: {len(cap_records)} 行 "
             f"(原始合计 {sum(r['raw_sales'] for r in cap_records)} → "

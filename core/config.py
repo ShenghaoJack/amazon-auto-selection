@@ -172,13 +172,12 @@ class Config:
         # 兜底总开关(唯一需要用户关心的键): auto=直连抓不到就用本机浏览器补回来(默认);
         # off=完全不用浏览器(只直连, 失败如实记为失败)。步骤01 与步骤10 共用它。
         "FALLBACK": "auto",
-        # ============ VOC 评论分析(步骤20, 2026-10-09 新增) ============
-        # 每个父ASIN爬取的**评论页数**(实测 Pangolinfo 每页约 10 条、5 积分/页;
-        # 首次测试批次即为 5 页/父体)。页数按 VOC_STAR_MIX 分摊到各星级层。
-        "VOC_PAGES_PER_PARENT": 5,
+        # ============ VOC 评论分析(步骤20) ============
+        # 采集策略写死在 tools/voc/pipeline.py：仅 Pangolinfo MCP，Most recent 排序，先 positive 10 页 + 后 critical 10 页（共 20 页/父体），不再通过 config.yaml 配置。
         # 启用开关: false 时步骤20 直接跳过(不消耗任何积分)
         "VOC_ENABLED": True,
         "VOC_MODE": "fast_aligned",  # fast_aligned=极速提取打标+严格同义归并+字典级语义裁判; opportunity=旧版4遍需求机会链
+        "VOC_STAGE": "need_only",  # need_only=仅执行到痛点/好评点提取与Need获取(跳过步骤18解法核查/Open/方案及老版14表V3校验); full=完整流程
         "VOC_OPPORTUNITY_ENABLED": True,  # 仅在 VOC_MODE=opportunity 时生效
         "VOC_FAST_BATCH": 25,  # fast_aligned 常规短评单批最大条数
         "VOC_FAST_SHORT_BATCH_CHARS": 8000,  # fast_aligned 常规短评单批总字符预算
@@ -189,8 +188,7 @@ class Config:
         "VOC_FAST_WORKERS": 16,  # fast_aligned 并发度(上限16)
         "VOC_FAST_CHAIN_ENABLED": True,  # fast_aligned 是否运行轻量 Need/步骤18解法核查/Open/方案链
         "VOC_FAST_NEED_MIN_MENTIONS": 10,  # 进入 Need 方案链的核心小类最低提及数
-        # 页数分配模板(critical=1–3星 / four_star / five_star); 按总页数等比缩放, 每层至少 1 页
-        "VOC_STAR_MIX": "critical:3,four_star:1,five_star:1",
+        # (2026-12-29 移除 VOC_PAGES_PER_PARENT 与 VOC_STAR_MIX，已写死为 positive:10,critical:10 / 20页)
         # 父体范围: **全量写死**(2026-10-09 用户口径"要跑肯定是全量跑") —— 不设上限键;
         # 积分也**不设熔断**: 额度耗尽由数据源兜底消化(Pangolinfo → 卖家精灵),
         # 两源都用完时本步记录 stopped_reason=all_sources_exhausted 并用已采集数据出报告。

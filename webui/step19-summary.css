@@ -23,6 +23,10 @@
 .s19ai-actions span,.s19ai-dimensions small{margin-left:8px;color:var(--txt-2);font-size:12px}
 .s19ai-ref{max-width:100%;margin:3px 5px 3px 0;text-align:left;border:1px solid var(--line-2);background:var(--glass);color:var(--txt);border-radius:6px;padding:3px 7px;cursor:pointer;font:inherit;font-size:12px}
 .s19ai-ref:hover,#s19SummaryView .s19ai-matrix button:hover{border-color:var(--s19ai-accent)}
+#s19SummaryView .s19ai-citations{list-style:none;padding:0}
+.s19ai-citations li{margin:8px 0 12px}
+.s19ai-citations li>div,.s19ai-citations details{color:var(--txt-2);font-size:12px}
+.s19ai-citations li>p{margin:4px 0}
 .s19ai-scroll{overflow:auto;margin:12px 0}
 .s19ai-matrix,.s19ai-rates{width:100%;border-collapse:collapse;font-size:13px}
 .s19ai-matrix{min-width:680px}.s19ai-rates{min-width:540px}

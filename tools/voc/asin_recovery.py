@@ -82,17 +82,19 @@ class AsinRecovery:
         self.running = True
         self.initial = [dict(r) for r in rows if missing_asin(r)]
         parents = {p.get("parent_asin") for p in self.catalog["products"] if p.get("parent_asin")}
+        active_sources = tuple(s for s in SOURCES if s in (getattr(self.collector, "sources", None) or SOURCES))
         for row in self.initial:
             source, parent, target, stratum = request_key(row)
-            other = next((s for s in SOURCES if s != source), None) if source in SOURCES else None
+            other = next((s for s in active_sources if s != source), None) if source in active_sources else None
             ident = digest([VERSION, source, parent, target, stratum])
             if ident not in self.tasks:
                 _, _, pages = self.plan.get(stratum, self.plan.get("critical", ("critical", [1, 2, 3], 1)))
+                single_source = len(active_sources) <= 1
                 self.tasks[ident] = {"task_id": ident, "source": source, "other_source": other,
                     "parent_asin": parent, "queried_asin": target, "stratum": stratum, "pages": pages,
                     "missing_reviews": 0, "attempts": 0,
-                    "status": "queued" if parent in parents and target and other else "out_of_scope",
-                    "reason": "评论未返回可确认ASIN；按同一查询目标和星级层换MCP补抓"}
+                    "status": "skipped_single_source" if single_source else ("queued" if parent in parents and target and other else "out_of_scope"),
+                    "reason": "当前仅启用单一数据源（Pangolinfo MCP），跳过跨源补抓" if single_source else "评论未返回可确认ASIN；按同一查询目标和星级层换MCP补抓"}
             self.tasks[ident]["missing_reviews"] += 1
         self.persist()
         self.annotate(rows)  # Persist the missing rows before any paid calls.

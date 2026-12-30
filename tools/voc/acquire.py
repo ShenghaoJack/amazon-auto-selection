@@ -17,6 +17,14 @@ STRATA = [
     ("four_star", "four_star", [4], 1),
     ("five_star", "five_star", [5], 1),
 ]
+# 扩展分层: 支持 positive(4-5★) 与 critical(1-3★) 各最多 10 页 (=100 条/层)
+ALL_STRATA = [
+    ("positive", "positive", [4, 5], 10),
+    ("critical", "critical", [1, 2, 3], 10),
+    ("four_star", "four_star", [4], 1),
+    ("five_star", "five_star", [5], 1),
+]
+MAX_PAGES_PER_STRATUM = 10
 PROBE_STRATUM = "critical"
 PROBE_PAGES = 1
 
@@ -71,7 +79,7 @@ def looks_exhausted(*texts) -> bool:
 
 def stratum_of(name: str) -> tuple[str, list[int]]:
     """stratum 名 → (pangolinfo filter, 卖家精灵 starList)。"""
-    for stratum, p_filter, stars, _ in STRATA:
+    for stratum, p_filter, stars, _ in ALL_STRATA:
         if stratum == name:
             return p_filter, stars
     raise KeyError(name)

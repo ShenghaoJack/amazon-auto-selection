@@ -4,8 +4,8 @@ from pathlib import Path
 
 from core.mcp import _marketplace
 from tools.brand_monthly_split.config import write_json_atomic
-from .analysis import analyze, update_signals
-from .brand_ladder import analyze_brands
+from .analysis import analyze, clean_brand_name, update_signals
+from .brand_ladder import BRAND_LADDER_VERSION, analyze_brands
 from .growth import CONFIRMED, EARLY, PENDING, evaluate
 from .sources import DIMENSIONS, attach_bsr, read_source
 from .verify import PSEUDO_LEVEL, verify_pending_deltas
@@ -15,6 +15,21 @@ def refresh_metrics(data: dict) -> dict:
     """旧版完整快照只在内存复算。沿用当时的商品、成长状态和核验结论，不读取后续交付。"""
     summary = data.get("summary") or {}
     if summary.get("metrics_version") is not None:
+        if summary.get("brand_ladder_version") == BRAND_LADDER_VERSION:
+            return data
+        source = data.get("products") or []
+        rows = list(source.values()) if isinstance(source, dict) else source
+        dims = {b["attr"]: b["dim"] for b in data.get("baseline") or []
+                if b.get("attr") and b.get("dim") in DIMENSIONS}
+        monthly = data.get("monthly") or []
+        variants = data.get("variants") or []
+        if rows and dims and monthly:
+            products = {r["asin"]: {**r, "brand": clean_brand_name(r.get("brand"))} for r in rows if r.get("asin")}
+            return {
+                **data,
+                "summary": {**summary, "brand_ladder_version": BRAND_LADDER_VERSION},
+                "brand_analysis": analyze_brands(products, dims, monthly, variants),
+            }
         return data
     source = data.get("products") or []
     rows = list(source.values()) if isinstance(source, dict) else source
@@ -140,6 +155,7 @@ def run_analysis(source, output, *, market, cache=None, provider=None, llm=None,
         update_signals(data, products)
     summary = data["summary"]
     summary.update(market=site, as_of=end.isoformat(), source=source.name, rows=len(facts),
+                   brand_ladder_version=BRAND_LADDER_VERSION,
                    attrs=len(dims), bsr_rows=sum(f["bsr"] is not None for f in facts),
                    families=len(families), evaluated=sum(x["label"] != EARLY for x in families),
                    stable=sum(x["label"] == "稳定成长" for x in families),

@@ -172,6 +172,29 @@ SYNTH_CHAIN_PROMPT = """你是资深亚马逊硬科技产品经理与 VOC 需求
 """
 
 
+SYNTH_NEED_ONLY_PROMPT = """你是资深亚马逊产品经理与 VOC 需求提炼专家。
+下面是一批基于全量真实评论聚合出的高频核心小类，以及对应的痛点/好评计数与高频体验样本。
+
+请为每一条提炼用户的本质需求（Need）与优先级（仅需提炼 Need，不需要生成 Open 缺口、已有解法或研发方案）：
+
+硬性要求：
+1. `need_statement`：1 句话精准提炼用户本质需求（≤35字），**必须保持中性与双边覆盖**：
+   - 同时承接该小类下的高频好评与高频痛点；对存在双向偏差的维度（如尺寸偏大/偏小、容量或份量偏多/偏少、音量过吵/过弱、温度过冷/过热等），必须覆盖双向适配或可控范围；
+   - 严禁把具体技术方案当成用户需求，严禁强加样本中未普遍存在的窄限定。
+2. `priority`：只能选以下 4 个之一：
+   - `"P0-核心痛点"`（高频且痛点占比高，严重影响核心体验）
+   - `"P1-重点改进"`（中高痛点，存在明显改进空间）
+   - `"P2-卖点强化"`（高好评低痛点优势项，痛点占比<30%）
+   - `"P2-基础跟进"`（常规基础体验维度）
+
+严格输出 JSON：
+{{"items": [{{"id": 序号整数, "need_statement": "...", "priority": "..."}}, ...]}}
+
+真实 VOC 高频核心小类数据：
+{blocks}
+"""
+
+
 def _hash_key(payload: Any) -> str:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
@@ -965,10 +988,17 @@ def _load_step18_and_step14_meta(
                         pt = str(r.get("产品类型") or "").strip()
                         if pt in ("nan", "None"):
                             pt = ""
+                        st = str(r.get("产品细分类型") or r.get("细分产品类型") or "").strip()
+                        if st in ("nan", "None"):
+                            st = ""
+                        if not st:
+                            st = pt
                         if va and va not in va_meta:
                             va_meta[va] = {
+                                "父ASIN": pa,
                                 "品牌": br,
                                 "产品类型": pt,
+                                "细分产品类型": st,
                                 "价格($)": pd.to_numeric(r.get("价格($)"), errors="coerce"),
                                 "变体月销额": pd.to_numeric(r.get("变体月销额"), errors="coerce"),
                             }
@@ -977,25 +1007,59 @@ def _load_step18_and_step14_meta(
             except Exception:  # noqa: BLE001
                 df18 = None
 
-        p14 = Path(traffic_xlsx) if traffic_xlsx else (cdir / "14_流量拆分" / "流量拆分数据-需人工补充.xlsx")
-        if p14.is_file():
+        # 优先补充读取步骤19关联工作簿中的「唯一ASIN属性汇总」sheet（兼容单行/双行表头）
+        from tools.voc.pipeline import UNIQUE_SUMMARY_SHEET, unique_asin_summary_source
+        u_path = traffic_xlsx if (traffic_xlsx and Path(traffic_xlsx).is_file()) else unique_asin_summary_source(str(cdir))
+        if u_path and Path(u_path).is_file():
             try:
-                df14 = pd.read_excel(p14, sheet_name="AI已补充")
-                for _, r in df14.iterrows():
-                    va = str(r.get("变体ASIN") or "").strip().upper()
-                    pa = str(r.get("父ASIN") or "").strip().upper()
-                    br = str(r.get("品牌") or "").strip()
-                    if br in ("nan", "None"):
-                        br = ""
-                    if va and va not in va_meta and br:
-                        va_meta[va] = {
-                            "品牌": br,
-                            "产品类型": "",
-                            "价格($)": pd.to_numeric(r.get("价格($)"), errors="coerce"),
-                            "变体月销额": pd.to_numeric(r.get("变体月销额"), errors="coerce"),
-                        }
-                    if pa and br and pa not in pa_brand:
-                        pa_brand[pa] = br
+                import openpyxl
+                wb = openpyxl.load_workbook(u_path, read_only=True, data_only=True)
+                try:
+                    if UNIQUE_SUMMARY_SHEET in wb.sheetnames:
+                        ws = wb[UNIQUE_SUMMARY_SHEET]
+                        it = ws.iter_rows(values_only=True)
+                        first = [str(c or "").strip() for c in next(it, ())]
+                        hdr = first if ("变体ASIN" in first or "父ASIN" in first) else [str(c or "").strip() for c in next(it, ())]
+                        idx = {name: i for i, name in enumerate(hdr)}
+                        for row in it:
+                            if not row or not any(row):
+                                continue
+                            va = str(row[idx["变体ASIN"]] if "变体ASIN" in idx and idx["变体ASIN"] < len(row) else "" or "").strip().upper()
+                            pa = str(row[idx["父ASIN"]] if "父ASIN" in idx and idx["父ASIN"] < len(row) else "" or "").strip().upper()
+                            br = str(row[idx["品牌"]] if "品牌" in idx and idx["品牌"] < len(row) else "" or "").strip()
+                            pt = str(row[idx["产品类型"]] if "产品类型" in idx and idx["产品类型"] < len(row) else "" or "").strip()
+                            st_col = "产品细分类型" if "产品细分类型" in idx else ("细分产品类型" if "细分产品类型" in idx else "")
+                            st = str(row[idx[st_col]] if st_col and idx[st_col] < len(row) else "" or "").strip() or pt
+                            if br in ("nan", "None"):
+                                br = ""
+                            if pt in ("nan", "None"):
+                                pt = ""
+                            if st in ("nan", "None"):
+                                st = ""
+                            if va:
+                                cur = va_meta.get(va)
+                                if cur is None:
+                                    va_meta[va] = {
+                                        "父ASIN": pa,
+                                        "品牌": br,
+                                        "产品类型": pt,
+                                        "细分产品类型": st,
+                                        "价格($)": pd.to_numeric(row[idx["价格($)"]] if "价格($)" in idx and idx["价格($)"] < len(row) else None, errors="coerce"),
+                                        "变体月销额": pd.to_numeric(row[idx["变体月销额"]] if "变体月销额" in idx and idx["变体月销额"] < len(row) else None, errors="coerce"),
+                                    }
+                                else:
+                                    if st:
+                                        cur["细分产品类型"] = st
+                                    if pt and not cur.get("产品类型"):
+                                        cur["产品类型"] = pt
+                                    if pa and not cur.get("父ASIN"):
+                                        cur["父ASIN"] = pa
+                                    if br and not cur.get("品牌"):
+                                        cur["品牌"] = br
+                            if pa and br and pa not in pa_brand:
+                                pa_brand[pa] = br
+                finally:
+                    wb.close()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1182,6 +1246,280 @@ def _run_opportunity_chain(
     return chain_rows, sol_check_rows, degraded
 
 
+def _synthesize_needs_only(
+    df_detail: pd.DataFrame,
+    sub_rows: list[dict],
+    llm_factory,
+    out_path: Path,
+    *,
+    min_mentions: int = DEFAULT_NEED_MIN_MENTIONS,
+    workers: int = DEFAULT_WORKERS,
+    log=print,
+) -> tuple[list[dict], list[str]]:
+    """精简阶段：仅对高频核心小类（>= min_mentions，排除泛评小类）提炼 Need 本质需求与优先级（不跑步骤18解法核查/Open/方案）。"""
+    cand_rows = [
+        r for r in sub_rows
+        if r["合计提及数"] >= min_mentions and str(r.get("规范小类") or "").strip() not in _GENERIC_EFFECT_SUBS
+    ]
+    if not cand_rows:
+        return [], []
+
+    degraded: list[str] = []
+    cache_path = out_path / "need_only_cache.jsonl"
+    cache = _load_jsonl_cache(cache_path)
+    lock = threading.Lock()
+
+    need_blocks: dict[int, str] = {}
+    for idx, r in enumerate(cand_rows):
+        cat, sub = r["大类"], r["规范小类"]
+        need_id = f"N{idx + 1:03d}"
+        g_all = df_detail[(df_detail["大类"] == cat) & (df_detail["规范小类"] == sub)]
+        neg_samples = [x for x, _ in Counter(g_all[g_all["极性"] == "痛点"]["简短中文体验"].dropna().astype(str)).most_common(8)]
+        pos_samples = [x for x, _ in Counter(g_all[g_all["极性"] == "好评"]["简短中文体验"].dropna().astype(str)).most_common(5)]
+        need_blocks[idx] = (
+            f"[{idx}] {need_id} | {cat} / {sub}\n"
+            f"  - 全量指标: 痛点={r['痛点提及数']}, 好评={r['好评提及数']}, 合计={r['合计提及数']}, 痛点比={r['痛点占比(%)']}%, "
+            f"涉及父ASIN={r['涉及父ASIN数']}, 变体={r['涉及子ASIN数']}\n"
+            f"  - 高频痛点样本: {'；'.join(neg_samples[:6]) or '无'}\n"
+            f"  - 高频好评样本: {'；'.join(pos_samples[:4]) or '无'}"
+        )
+
+    batch_sz = 12
+    batches = [list(range(i, min(i + batch_sz, len(cand_rows)))) for i in range(0, len(cand_rows), batch_sz)]
+    log(f"[VOC极速] 精简 Need 提炼：为 {len(cand_rows)} 个高频小类提炼 Need（{len(batches)} 批，跳过解法核查与 Open/方案）")
+
+    def synth_one(bi: int, idxs: list[int]) -> list[dict]:
+        ckey = _hash_key(["need-only-v1"] + [need_blocks[i] for i in idxs])
+        if ckey in cache:
+            return cache[ckey]["items"]
+        blocks = "\n\n".join(need_blocks[i] for i in idxs)
+        prompt = SYNTH_NEED_ONLY_PROMPT.format(blocks=blocks)
+        try:
+            res = llm_factory().chat_json(prompt, temperature=0.1, max_tokens=2048, purpose=f"need_only_synth_{bi}")
+            got = res.get("items", []) if isinstance(res, dict) else []
+            _append_jsonl_cache(cache_path, lock, {"key": ckey, "items": got})
+            return got
+        except Exception as exc:  # noqa: BLE001
+            log(f"[VOC极速] 精简 Need 批次 #{bi} 降级: {exc}")
+            degraded.append(f"need_only:#{bi}")
+            return []
+
+    synth_by_idx: dict[int, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(workers, len(batches)), thread_name_prefix="voc-need-only") as ex:
+        for fut in as_completed([ex.submit(synth_one, bi, b) for bi, b in enumerate(batches)]):
+            for it in fut.result():
+                try:
+                    synth_by_idx[int(it.get("id"))] = it
+                except (TypeError, ValueError):
+                    continue
+
+    need_rows: list[dict] = []
+    for idx, r in enumerate(cand_rows):
+        need_id = f"N{idx + 1:03d}"
+        s = synth_by_idx.get(idx, {})
+        need_rows.append({
+            "Need编号": need_id,
+            "优先级": s.get("priority", "P2-基础跟进"),
+            "大类": r["大类"],
+            "规范小类": r["规范小类"],
+            "Need本质需求": s.get("need_statement", ""),
+            "痛点提及数": int(r["痛点提及数"]),
+            "好评提及数": int(r["好评提及数"]),
+            "合计提及数": int(r["合计提及数"]),
+            "痛点占比(%)": float(r["痛点占比(%)"]),
+            "正负双侧对齐": r["正负双侧对齐"],
+            "涉及父ASIN数": int(r["涉及父ASIN数"]),
+            "涉及变体ASIN数": int(r["涉及子ASIN数"]),
+            "代表痛点摘要": r["代表痛点摘要"],
+            "代表好评摘要": r["代表好评摘要"],
+        })
+    return need_rows, degraded
+
+
+def _build_subtype_views(
+    items: list[dict],
+    va_meta: dict[str, dict],
+    chain_rows: list[dict],
+) -> tuple[list[dict], dict[str, dict]]:
+    """按步骤 18 的「细分产品类型」聚合痛点、好评点与 Need（0 Token）。"""
+    pa_subtypes: dict[str, Counter] = defaultdict(Counter)
+    pa_ptypes: dict[str, Counter] = defaultdict(Counter)
+    for meta in va_meta.values():
+        pa = str(meta.get("父ASIN") or "").strip().upper()
+        st = str(meta.get("细分产品类型") or "").strip()
+        pt = str(meta.get("产品类型") or "").strip()
+        if pa and st:
+            pa_subtypes[pa][st] += 1
+        if pa and pt:
+            pa_ptypes[pa][pt] += 1
+    pa_subtype_top = {pa: cnt.most_common(1)[0][0] for pa, cnt in pa_subtypes.items() if cnt}
+    pa_ptype_top = {pa: cnt.most_common(1)[0][0] for pa, cnt in pa_ptypes.items() if cnt}
+
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    subtype_ptype: dict[str, Counter] = defaultdict(Counter)
+    for it in items:
+        va = str(it.get("variant_asin") or "").strip().upper()
+        pa = str(it.get("parent_asin") or "").strip().upper()
+        meta = va_meta.get(va, {})
+        st = str(meta.get("细分产品类型") or "").strip() or pa_subtype_top.get(pa, "") or "未匹配细分类型"
+        pt = str(meta.get("产品类型") or "").strip() or pa_ptype_top.get(pa, "")
+        it["subtype"] = st
+        it["product_type"] = pt
+        grouped[st].append(it)
+        if pt:
+            subtype_ptype[st][pt] += 1
+
+    need_by_key = {(str(n.get("大类") or ""), str(n.get("规范小类") or "")): n for n in chain_rows}
+    subtype_rows: list[dict] = []
+    by_subtype: dict[str, dict] = {}
+
+    for st, sitems in sorted(grouped.items(), key=lambda kv: (kv[0] == "未匹配细分类型", -len(kv[1]), kv[0])):
+        cat_stats: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {"pos": 0, "neg": 0, "subs": set(), "revs": set(), "parents": set(), "variants": set()}
+        )
+        sub_stats: dict[tuple[str, str], dict[str, Any]] = defaultdict(
+            lambda: {
+                "pos": 0, "neg": 0, "pos_revs": set(), "neg_revs": set(),
+                "parents": set(), "variants": set(), "raw_subs": set(),
+                "pos_exps": [], "neg_exps": [],
+            }
+        )
+        revs_all, parents_all, vars_all = set(), set(), set()
+        pos_total = 0
+        neg_total = 0
+        for it in sitems:
+            c, s, pol = it["category"], it["sub"], it["polarity"]
+            rk, pa, va = it["review_key"], it["parent_asin"], it["variant_asin"]
+            revs_all.add(rk)
+            if pa:
+                parents_all.add(pa)
+            if va:
+                vars_all.add(va)
+            if pol == "positive":
+                pos_total += 1
+            else:
+                neg_total += 1
+
+            cs = cat_stats[c]
+            cs["pos" if pol == "positive" else "neg"] += 1
+            cs["subs"].add(s)
+            cs["revs"].add(rk)
+            if pa:
+                cs["parents"].add(pa)
+            if va:
+                cs["variants"].add(va)
+
+            ss = sub_stats[(c, s)]
+            ss["pos" if pol == "positive" else "neg"] += 1
+            (ss["pos_revs"] if pol == "positive" else ss["neg_revs"]).add(rk)
+            if pa:
+                ss["parents"].add(pa)
+            if va:
+                ss["variants"].add(va)
+            ss["raw_subs"].add(it["raw_sub"])
+            exp_list = ss["pos_exps"] if pol == "positive" else ss["neg_exps"]
+            if len(exp_list) < 3 and it["exp"] and it["exp"] not in exp_list:
+                exp_list.append(it["exp"])
+
+        tot_st = max(1, len(sitems))
+        st_cat_rows = [
+            {
+                "大类": c,
+                "规范小类数": len(d["subs"]),
+                "好评提及数": d["pos"],
+                "痛点提及数": d["neg"],
+                "合计提及数": d["pos"] + d["neg"],
+                "痛点占比(%)": round(d["neg"] / max(1, d["pos"] + d["neg"]) * 100, 1),
+                "占总提及(%)": round((d["pos"] + d["neg"]) / tot_st * 100, 1),
+                "涉及评论数": len(d["revs"]),
+                "涉及父ASIN数": len(d["parents"]),
+                "涉及子ASIN数": len(d["variants"]),
+            }
+            for c, d in sorted(cat_stats.items(), key=lambda x: -(x[1]["pos"] + x[1]["neg"]))
+        ]
+        st_sub_rows = [
+            {
+                "大类": c,
+                "规范小类": s,
+                "好评提及数": d["pos"],
+                "痛点提及数": d["neg"],
+                "合计提及数": d["pos"] + d["neg"],
+                "痛点占比(%)": round(d["neg"] / max(1, d["pos"] + d["neg"]) * 100, 1),
+                "正负双侧对齐": "是" if (d["pos"] > 0 and d["neg"] > 0) else "否",
+                "好评评论数": len(d["pos_revs"]),
+                "痛点评论数": len(d["neg_revs"]),
+                "涉及父ASIN数": len(d["parents"]),
+                "涉及子ASIN数": len(d["variants"]),
+                "代表好评摘要": "；".join(d["pos_exps"]),
+                "代表痛点摘要": "；".join(d["neg_exps"]),
+                "归并前原始小类数": len(d["raw_subs"]),
+            }
+            for (c, s), d in sorted(sub_stats.items(), key=lambda x: -(x[1]["pos"] + x[1]["neg"]))
+        ]
+        st_need_rows = []
+        for r in st_sub_rows:
+            nd = need_by_key.get((r["大类"], r["规范小类"]))
+            if not nd:
+                continue
+            st_need_rows.append({
+                "Need编号": nd.get("Need编号", ""),
+                "优先级": nd.get("优先级", ""),
+                "大类": r["大类"],
+                "规范小类": r["规范小类"],
+                "Need本质需求": nd.get("Need本质需求", ""),
+                "痛点提及数": r["痛点提及数"],
+                "好评提及数": r["好评提及数"],
+                "合计提及数": r["合计提及数"],
+                "痛点占比(%)": r["痛点占比(%)"],
+                "正负双侧对齐": r["正负双侧对齐"],
+                "涉及父ASIN数": r["涉及父ASIN数"],
+                "涉及变体ASIN数": r["涉及子ASIN数"],
+                "代表痛点摘要": r["代表痛点摘要"],
+                "代表好评摘要": r["代表好评摘要"],
+            })
+
+        top_pain_subs = "、".join(
+            f"{r['规范小类']}({r['痛点提及数']})"
+            for r in sorted(st_sub_rows, key=lambda x: -x["痛点提及数"])[:3]
+            if r["痛点提及数"] > 0
+        )
+        top_praise_subs = "、".join(
+            f"{r['规范小类']}({r['好评提及数']})"
+            for r in sorted(st_sub_rows, key=lambda x: -x["好评提及数"])[:3]
+            if r["好评提及数"] > 0
+        )
+        pt_top = subtype_ptype[st].most_common(1)[0][0] if subtype_ptype[st] else ""
+        subtype_rows.append({
+            "细分产品类型": st,
+            "产品类型": pt_top,
+            "好评提及数": pos_total,
+            "痛点提及数": neg_total,
+            "合计提及数": pos_total + neg_total,
+            "痛点占比(%)": round(neg_total / max(1, pos_total + neg_total) * 100, 1),
+            "规范小类数": len(st_sub_rows),
+            "高频Need数": len(st_need_rows),
+            "涉及评论数": len(revs_all),
+            "涉及父ASIN数": len(parents_all),
+            "涉及变体ASIN数": len(vars_all),
+            "Top痛点小类": top_pain_subs,
+            "Top好评小类": top_praise_subs,
+        })
+        by_subtype[st] = {
+            "product_type": pt_top,
+            "reviews": len(revs_all),
+            "parents": len(parents_all),
+            "variants": len(vars_all),
+            "praise_mentions": pos_total,
+            "pain_mentions": neg_total,
+            "aspects": pos_total + neg_total,
+            "categories": st_cat_rows,
+            "subcategories": st_sub_rows,
+            "needs": st_need_rows,
+        }
+
+    return subtype_rows, by_subtype
+
+
 # ================================================================ Main Entrypoint
 def run_fast_aligned(
     reviews: list[dict],
@@ -1192,15 +1530,19 @@ def run_fast_aligned(
     cat: str = "",
     cat_dir: str | Path | None = None,
     traffic_xlsx: str | None = None,
+    stage: str | None = None,
     log=print,
     meter=None,
     llm_factory=None,
 ) -> dict:
-    """运行极速全链路对齐 VOC 引擎，落盘 6-Sheet 合并总表 + 3-Sheet 对齐表 + 兼容 `分类结果.json`。"""
+    """运行极速全链路对齐 VOC 引擎。stage='need_only' 时仅输出痛点/好评对齐与 Need 汇总。"""
     t0 = time.monotonic()
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     cat_name = str(cat or config.get("CAT", "") or "VOC").strip()
+    voc_stage = str(stage if stage is not None else (config.get("VOC_STAGE", "need_only") or "need_only")).strip().lower()
+    if voc_stage not in ("need_only", "full"):
+        voc_stage = "need_only"
     workers = max(1, min(16, int(config.get("VOC_FAST_WORKERS") or max(int(config.get("VOC_LLM_WORKERS", 8) or 8), 8))))
     extract_batch = max(5, int(config.get("VOC_FAST_BATCH", DEFAULT_EXTRACT_BATCH) or DEFAULT_EXTRACT_BATCH))
     short_batch_max_chars = max(0, int(config.get("VOC_FAST_SHORT_BATCH_CHARS", DEFAULT_SHORT_BATCH_MAX_CHARS)))
@@ -1338,30 +1680,51 @@ def run_fast_aligned(
     ]
     df_detail = pd.DataFrame(detail_rows)
 
-    # Write 3-sheet aligned Excel (backwards-compatible)
-    xlsx_path = out_path / f"{cat_name}_极速痛点好评对齐报告.xlsx"
-    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
-        pd.DataFrame(cat_rows).to_excel(writer, sheet_name="10维大类汇总", index=False)
-        pd.DataFrame(sub_rows).to_excel(writer, sheet_name="大类x小类_正负对齐", index=False)
-        df_detail.to_excel(writer, sheet_name="全量提取明细", index=False)
-
-    # Step 4/5: Load Step 18/14 metadata + run Need/Solution/Open/Proposal chain
+    # Step 4/5: Load Step 18/14 metadata (for 细分产品类型 / 品牌 / 属性列) + Need-Only vs Full Chain
     t4 = time.monotonic()
     df18, feature_cols, va_meta, pa_brand = _load_step18_and_step14_meta(cat_dir, cat_name, traffic_xlsx)
     chain_rows: list[dict] = []
     sol_check_rows: list[dict] = []
     deg_chain: list[str] = []
-    if enable_chain and not df_detail.empty:
-        chain_rows, sol_check_rows, deg_chain = _run_opportunity_chain(
-            df_detail, sub_rows, df18, feature_cols, llm_factory, out_path,
-            min_mentions=need_min_mentions, workers=workers, log=log,
-        )
-    dt_chain = time.monotonic() - t4
-
-    # Step 6: Build 6-Sheet Unified Master Excel (with Brand / Parent ASIN / Variant ASIN / Need)
-    need_by_key = {(n["大类"], n["规范小类"]): n for n in chain_rows}
     unified_xlsx_path = out_path / f"{cat_name}_VOC全量分析与机会方案总表.xlsx"
-    if not df_detail.empty:
+
+    if voc_stage == "need_only":
+        if enable_chain and not df_detail.empty:
+            chain_rows, deg_chain = _synthesize_needs_only(
+                df_detail, sub_rows, llm_factory, out_path,
+                min_mentions=need_min_mentions, workers=workers, log=log,
+            )
+        dt_chain = time.monotonic() - t4
+        subtype_rows, by_subtype = _build_subtype_views(items, va_meta, chain_rows)
+        if not df_detail.empty:
+            df_detail.insert(3, "细分产品类型", [it.get("subtype", "未匹配细分类型") for it in items])
+        # Write 5-sheet aligned Excel (按细分产品类型汇总 / 10维大类汇总 / 大类x小类_正负对齐 / 高频Need汇总 / 全量提取明细)
+        xlsx_path = out_path / f"{cat_name}_极速痛点好评对齐报告.xlsx"
+        with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+            pd.DataFrame(subtype_rows).to_excel(writer, sheet_name="按细分产品类型汇总", index=False)
+            pd.DataFrame(cat_rows).to_excel(writer, sheet_name="10维大类汇总", index=False)
+            pd.DataFrame(sub_rows).to_excel(writer, sheet_name="大类x小类_正负对齐", index=False)
+            pd.DataFrame(chain_rows).to_excel(writer, sheet_name="高频Need汇总", index=False)
+            df_detail.to_excel(writer, sheet_name="全量提取明细", index=False)
+    else:
+        # Write 3-sheet aligned Excel (backwards-compatible)
+        xlsx_path = out_path / f"{cat_name}_极速痛点好评对齐报告.xlsx"
+        with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+            pd.DataFrame(cat_rows).to_excel(writer, sheet_name="10维大类汇总", index=False)
+            pd.DataFrame(sub_rows).to_excel(writer, sheet_name="大类x小类_正负对齐", index=False)
+            df_detail.to_excel(writer, sheet_name="全量提取明细", index=False)
+
+        if enable_chain and not df_detail.empty:
+            chain_rows, sol_check_rows, deg_chain = _run_opportunity_chain(
+                df_detail, sub_rows, df18, feature_cols, llm_factory, out_path,
+                min_mentions=need_min_mentions, workers=workers, log=log,
+            )
+        dt_chain = time.monotonic() - t4
+        subtype_rows, by_subtype = _build_subtype_views(items, va_meta, chain_rows)
+
+    # Step 6: Build 6-Sheet Unified Master Excel (full stage only)
+    if voc_stage == "full" and not df_detail.empty:
+        need_by_key = {(n["大类"], n["规范小类"]): n for n in chain_rows}
         brands, ptypes, prices, revs_m, need_ids, prios, sol_stats_l = [], [], [], [], [], [], []
         for _, r in df_detail.iterrows():
             va = str(r.get("子ASIN") or "").strip().upper()
@@ -1535,15 +1898,20 @@ def run_fast_aligned(
 
     ge_core = [r for r in sub_rows if r["合计提及数"] >= need_min_mentions]
     ge_core_aligned = sum(1 for r in ge_core if r["正负双侧对齐"] == "是")
+    praise_mentions = sum(1 for it in items if it.get("polarity") == "positive")
+    pain_mentions = sum(1 for it in items if it.get("polarity") == "negative")
     all_degraded = deg_con + deg_judge + deg_chain
     summary = {
         "status": "complete" if not failed_batches else "partial",
         "version": VERSION,
+        "voc_stage": voc_stage,
         "reference_version": REF_VERSION,
         "cat": cat_name,
         "reviews": len(reviews),
         "long_reviews": long_reviews_count,
         "aspects": len(items),
+        "praise_mentions": praise_mentions,
+        "pain_mentions": pain_mentions,
         "categories_count": len(cat_rows),
         "canonical_subs_total": len(sub_rows),
         "core_subs_ge10": len(ge_core),
@@ -1564,7 +1932,7 @@ def run_fast_aligned(
         "chain_sec": round(dt_chain, 2),
         "total_sec": round(time.monotonic() - t0, 2),
         "xlsx_path": str(xlsx_path),
-        "unified_xlsx_path": str(unified_xlsx_path) if unified_xlsx_path.is_file() else "",
+        "unified_xlsx_path": str(unified_xlsx_path) if (voc_stage == "full" and unified_xlsx_path.is_file()) else "",
     }
 
     save_json(
@@ -1573,6 +1941,9 @@ def run_fast_aligned(
             "summary": summary,
             "categories": cat_rows,
             "subcategories": sub_rows,
+            "needs": chain_rows,
+            "subtypes": subtype_rows,
+            "by_subtype": by_subtype,
             "judge_rejected": rejected,
         },
     )

@@ -34,9 +34,9 @@ from tools.voc.dedupe import dedupe_reviews
 from tools.voc.normalize import normalize_record
 
 # ---------------- 默认值与口径
-DEFAULT_PAGES_PER_PARENT = 5
-DEFAULT_STAR_MIX = "critical:3,four_star:1,five_star:1"
-DEFAULT_SOURCE_PRIORITY = "pangolinfo,sellersprite"
+DEFAULT_PAGES_PER_PARENT = 20
+DEFAULT_STAR_MIX = "positive:10,critical:10"
+DEFAULT_SOURCE_PRIORITY = "pangolinfo"
 DEFAULT_SITE = "amz_us"
 DEFAULT_BATCH = 30
 DEFAULT_WORKERS = 8
@@ -238,23 +238,116 @@ def load_parents_file(path: str, limit: int | None = None) -> list[str]:
     return out[:limit] if limit else out
 
 
+UNIQUE_SUMMARY_SHEET = "唯一ASIN属性汇总"
+
+
+def _workbook_has_sheet(xlsx: str, sheet: str) -> bool:
+    if not xlsx or not os.path.exists(xlsx):
+        return False
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(xlsx, read_only=True, data_only=True)
+        try:
+            return sheet in wb.sheetnames
+        finally:
+            wb.close()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def unique_asin_summary_source(cat_dir: str) -> str | None:
+    """定位包含「唯一ASIN属性汇总」sheet 的步骤19输入/产物工作簿。"""
+    from tools.brand_monthly_split.config import OUTPUT_DIR_NAME, STANDARDIZED_FILENAME
+    candidates = [
+        os.path.join(cat_dir, "19_新老品四维分析", "新老品四维分析.xlsx"),
+        os.path.join(cat_dir, OUTPUT_DIR_NAME, STANDARDIZED_FILENAME),
+    ]
+    for path in candidates:
+        if _workbook_has_sheet(path, UNIQUE_SUMMARY_SHEET):
+            return path
+    return None
+
+
+def load_parents_from_unique_summary(xlsx: str, sheet: str = UNIQUE_SUMMARY_SHEET,
+                                     limit: int | None = None) -> tuple[list[str], dict[str, list[str]], dict]:
+    """从「唯一ASIN属性汇总」sheet 读父体(按月销量降序)与父体→子体映射（兼容单行与双行表头）。"""
+    if not xlsx or not os.path.exists(xlsx):
+        return [], {}, {}
+    try:
+        import openpyxl
+    except ImportError:                       # pragma: no cover
+        return [], {}, {}
+    sales: dict[str, float] = {}
+    order: list[str] = []
+    kids: dict[str, list[str]] = {}
+    meta: dict[str, dict] = {}
+    try:
+        wb = openpyxl.load_workbook(xlsx, read_only=True, data_only=True)
+    except Exception as exc:  # noqa: BLE001
+        _emit("  [警告] 唯一ASIN属性汇总读取失败(%s)" % str(exc)[:120])
+        return [], {}, {}
+    try:
+        if sheet not in wb.sheetnames:
+            return [], {}, {}
+        ws = wb[sheet]
+        it = ws.iter_rows(values_only=True)
+        first = [str(c or "").strip() for c in next(it, ())]
+        if "变体ASIN" in first or "父ASIN" in first:
+            header = first
+        else:
+            header = [str(c or "").strip() for c in next(it, ())]
+        if "变体ASIN" not in header and "父ASIN" not in header:
+            return [], {}, {}
+        ip = header.index("父ASIN") if "父ASIN" in header else None
+        iv = header.index("变体ASIN") if "变体ASIN" in header else None
+        ib = header.index("品牌") if "品牌" in header else None
+        it_col = (header.index("商品标题") if "商品标题" in header
+                  else header.index("标题") if "标题" in header else None)
+        isales = next((header.index(k) for k in ("变体月销量", "月销量", "变体月销额", "月销额") if k in header), None)
+        for row in it:
+            if not row or not any(row):
+                continue
+            child = _norm_asin(row[iv] if iv is not None and iv < len(row) else "")
+            parent = _norm_asin(row[ip] if ip is not None and ip < len(row) else "")
+            if not _is_asin(parent):
+                parent = child if _is_asin(child) else ""
+            if not _is_asin(parent):
+                continue
+            if parent not in sales:
+                sales[parent] = 0.0
+                order.append(parent)
+                kids[parent] = []
+                meta[parent] = {
+                    "brand": str(row[ib] if ib is not None and ib < len(row) else "" or "").strip(),
+                    "title": str(row[it_col] if it_col is not None and it_col < len(row) else "" or "").strip(),
+                }
+            try:
+                sales[parent] += float(row[isales] if isales is not None and isales < len(row) else 0 or 0)
+            except (TypeError, ValueError):
+                pass
+            if _is_asin(child) and child != parent and child not in kids[parent]:
+                kids[parent].append(child)
+    finally:
+        wb.close()
+    ranked = sorted(order, key=lambda p: -sales.get(p, 0.0))[:limit] if limit else \
+        sorted(order, key=lambda p: -sales.get(p, 0.0))
+    for p in ranked:
+        meta[p]["sales"] = sales.get(p, 0.0)
+    return ranked, {p: kids.get(p, []) for p in ranked}, meta
+
+
 def resolve_parents(cat_dir: str, cat: str, limit: int | None = None,
                     traffic_xlsx: str | None = None) -> tuple[list[str], dict[str, list[str]], dict, str]:
-    """父ASIN 与子体映射: 流量拆分表优先, 缺失则回退 `data/<CAT>/<CAT>-parents.txt`。
-
-    返回 `(父ASIN列表, 子体映射, 元信息, 来源标识)`; 两处都没有 → 抛错(不静默出空报告)。
-    """
-    xlsx = traffic_xlsx or traffic_path(cat_dir)
-    parents, kids, meta = load_parents_from_traffic(xlsx, limit=limit)
-    if parents:
-        return parents, kids, meta, "14_流量拆分/" + os.path.basename(xlsx)
-    fallback = os.path.join(cat_dir, "%s-parents.txt" % cat)
-    parents = load_parents_file(fallback, limit=limit)
-    if parents:
-        _emit("  [回退] 流量拆分表不可用, 改用 %s(%d 个父体; 无子体映射)"
-              % (os.path.basename(fallback), len(parents)))
-        return parents, {p: [] for p in parents}, {}, os.path.basename(fallback)
-    raise FileNotFoundError("未找到父ASIN: %s 不存在, 且回退文件 %s 不存在/为空" % (xlsx, fallback))
+    """父ASIN 与子体映射: 仅从步骤19关联工作簿的「唯一ASIN属性汇总」sheet 读取（不再使用步骤14/10）。"""
+    xlsx = traffic_xlsx if (traffic_xlsx and _workbook_has_sheet(traffic_xlsx, UNIQUE_SUMMARY_SHEET)) else unique_asin_summary_source(cat_dir)
+    if xlsx:
+        parents, kids, meta = load_parents_from_unique_summary(xlsx, limit=limit)
+        if parents:
+            rel = os.path.relpath(xlsx, cat_dir).replace("\\", "/") if cat_dir else os.path.basename(xlsx)
+            return parents, kids, meta, f"{rel}#{UNIQUE_SUMMARY_SHEET}"
+    raise FileNotFoundError(
+        "未找到含「%s」sheet 的步骤19相关工作簿（请先完成步骤18/19生成标准化交付表）" % UNIQUE_SUMMARY_SHEET
+    )
 
 
 # ================================================================ 2 采集
@@ -272,7 +365,7 @@ def parse_star_mix(spec: str) -> dict[str, int]:
             continue
         name, _, num = part.partition(":")
         name = name.strip()
-        if name in dict((s, p) for s, p, _, _ in acquire.STRATA):
+        if name in dict((s, p) for s, p, _, _ in acquire.ALL_STRATA):
             n = _int(num, 0)
             if n > 0:
                 out[name] = n
@@ -280,36 +373,37 @@ def parse_star_mix(spec: str) -> dict[str, int]:
 
 
 def build_collection_plan(pages_per_parent: int, star_mix: str) -> list[tuple[str, str, list[int], int]]:
-    """按 `VOC_STAR_MIX` 把 `pages_per_parent` 分摊到各星级层。
-
-    硬性口径: **每层至少 1 页, 且总和精确等于 pages_per_parent**(用户口径是"每父体 N 页预算")。
-    实现: 先按权重比例向下取整分配, 每层抬到 ≥1; 再把"抬升造成的超发"从页数最多的层里扣回
-    (扣到 1 页为止); 若仍超出(层数 > 页数), 只保留前 N 层。层次与顺序取自 `acquire.STRATA`,
-    与 pangolinfo `filterByStar` / 卖家精灵 `starList` 的映射保持一致。
-    """
+    """按 `VOC_STAR_MIX` 把 `pages_per_parent` 分摊到各星级层（按配置顺序执行，默认 positive 10 页 + critical 10 页）。"""
     total = max(1, _int(pages_per_parent, DEFAULT_PAGES_PER_PARENT))
     mix = parse_star_mix(star_mix) or parse_star_mix(DEFAULT_STAR_MIX)
-    strata = [s for s, _, _, _ in acquire.STRATA]
-    weights = {s: mix.get(s, 0) for s in strata}
-    if sum(weights.values()) <= 0:
-        weights = {s: 1 for s in strata}
-    used = [s for s in strata if weights.get(s, 0) > 0]
+    catalog_strata = acquire.ALL_STRATA if "positive" in mix else acquire.STRATA
+    by_name = {s: (s, p, stars) for s, p, stars, _ in catalog_strata}
+    # 保持 star_mix 中显式声明的顺序（如 positive:10,critical:10 -> 先 positive 后 critical）
+    ordered_names = [s for s in mix if s in by_name]
+    if not ordered_names:
+        ordered_names = [s for s, _, _, _ in catalog_strata]
+    weights = {s: mix.get(s, 1) for s in ordered_names}
+    used = [s for s in ordered_names if weights.get(s, 0) > 0]
     if len(used) > total:                     # 页数比"要覆盖的层数"还少 → 只保前 N 层
         used = used[:total]
-    alloc = {s: max(1, int(total * weights[s] / max(1, sum(weights[x] for x in used))))
+    max_per = getattr(acquire, "MAX_PAGES_PER_STRATUM", 10)
+    target_total = min(total, len(used) * max_per)
+    alloc = {s: max(1, min(max_per, int(target_total * weights[s] / max(1, sum(weights[x] for x in used)))))
              for s in used}
     guard = 0
-    while sum(alloc.values()) > total and guard < 1000:
+    while sum(alloc.values()) > target_total and guard < 1000:
         guard += 1
         biggest = max(alloc, key=lambda s: (alloc[s], -used.index(s)))
         if alloc[biggest] <= 1:
             break
         alloc[biggest] -= 1
-    order = {"critical": 0, "four_star": 1, "five_star": 2}
-    while sum(alloc.values()) < total:         # 有余量 → 优先给差评层(问题证据价值最高)
-        target = min(alloc, key=lambda s: (order.get(s, 9), -alloc[s]))
+    while sum(alloc.values()) < target_total:
+        cands = [s for s in used if alloc[s] < max_per]
+        if not cands:
+            break
+        target = min(cands, key=lambda s: (used.index(s), -alloc[s]))
         alloc[target] += 1
-    return [(s, p, stars, alloc[s]) for s, p, stars, _ in acquire.STRATA if s in alloc]
+    return [(by_name[s][0], by_name[s][1], by_name[s][2], alloc[s]) for s in used if s in alloc]
 
 
 def remaining_plan(pages_per_parent: int, star_mix: str) -> list[tuple[str, str, list[int], int]]:
@@ -502,11 +596,13 @@ class Collector:
         self.failed_parents = {}
         self.source_phase = "normal"
         self.pango = pango_client(config)
-        self.ss = ss_client(config)
+        self.ss = ss_client(config) if "sellersprite" in self.sources else None
         if "pangolinfo" in self.sources and self.pango is None:
-            self.log("  [警告] 无 Pangolinfo 凭据(config/环境变量/~/.codex/config.toml 均无) → 仅用卖家精灵")
             if "sellersprite" in self.sources:
+                self.log("  [警告] 无 Pangolinfo 凭据(config/环境变量/~/.codex/config.toml 均无) → 仅用卖家精灵")
                 self.sources = [s for s in self.sources if s != "pangolinfo"]
+            else:
+                self.log("  [警告] 当前仅启用 Pangolinfo MCP，但未找到凭据(PANGOLIN_MCP_KEY 或 ~/.codex/config.toml)")
         if "pangolinfo" not in self.sources:
             self.pango = None
         self.ss_pages = self._page_records()
@@ -998,8 +1094,9 @@ class Collector:
         parents = list(dict.fromkeys(parents))
         prior_phase = self.source_phase
         path = os.path.join(self.dir, "采集来源阶段.json")
+        allow_ss = "sellersprite" in self.sources
         def checkpoint(phase, status="running"):
-            dump_json(path, {"policy": "pangolinfo_then_retry_then_sellersprite",
+            dump_json(path, {"policy": "pangolinfo_then_retry_then_sellersprite" if allow_ss else "pangolinfo_only",
                             "phase": phase, "status": status,
                             "pending_parents": list(self.failed_parents)})
         def discard_covered():
@@ -1010,25 +1107,30 @@ class Collector:
             self.source_phase = "pangolinfo"
             checkpoint("pangolinfo")
             if self.pango is not None and "pangolinfo" in self.sources:
-                self.log("[VOC来源] 先完成Pangolinfo首轮及失败补试；此阶段不新调用卖家精灵")
+                self.log("[VOC来源] %s" % ("先完成Pangolinfo首轮及失败补试；此阶段不新调用卖家精灵" if allow_ss
+                                           else "仅使用 Pangolinfo MCP 采集（其他数据源已禁用）"))
                 self.collect_parents(parents, kids, pages_per_parent, star_mix)
                 discard_covered()
                 if "pangolinfo" not in getattr(self, "exhausted_sources", set()):
                     self.retry_failed()
-            else:
+            elif allow_ss:
                 self.log("[VOC来源] Pangolinfo未配置，剩余任务进入最后兜底阶段")
                 self.failed_parents.update({p: [p, kids.get(p, []), pages_per_parent, star_mix] for p in parents})
+            else:
+                raise RuntimeError("当前仅启用 Pangolinfo MCP，但未配置 Pangolinfo 凭据（PANGOLIN_MCP_KEY 或 ~/.codex/config.toml）")
             self.recover_saved_data()
             # A failed parent probe may already have been covered by a child.
             # Such a family has no missing range worth spending fallback credit on.
             discard_covered()
             jobs = list(self.failed_parents.values())
-            if jobs:
+            if jobs and allow_ss:
                 self.source_phase = "sellersprite"
                 checkpoint("sellersprite")
                 self.log(f"[VOC来源] Pangolinfo阶段结束，最后用卖家精灵补查{len(jobs)}个未完成父体；成功查询继续复用")
                 self.collect_parents([a[0] for a in jobs], {a[0]: a[1] for a in jobs}, pages_per_parent, star_mix)
                 self.retry_failed()
+            elif jobs:
+                self.log(f"[VOC来源] 当前仅启用 Pangolinfo MCP，跳过卖家精灵兜底（剩余未完成父体 {len(jobs)} 个）")
             checkpoint("complete", "pending" if self.failed_parents else "complete")
             dump_json(os.path.join(self.dir, "采集补试队列.json"), {"pending_parents": list(self.failed_parents),
                       "jobs": list(self.failed_parents.values()), "stopped_reason": self.stopped_reason})
@@ -1340,10 +1442,11 @@ def run_voc(cat_dir: str, config, *, log=print, traffic_xlsx: str | None = None,
     cat = str(config.get("CAT", "") or "").strip() or os.path.basename(os.path.abspath(cat_dir))
     if not config.get("VOC_ENABLED", True):
         raise RuntimeError("VOC_ENABLED=False, 已跳过 VOC 步骤(CAT=%s)" % cat)
+    # 采集页数与星级模板写死在代码中（不读取 config.yaml 中的 VOC_PAGES_PER_PARENT / VOC_STAR_MIX）
     pages_per_parent = _int(pages_per_parent if pages_per_parent is not None
-                            else config.get("VOC_PAGES_PER_PARENT", DEFAULT_PAGES_PER_PARENT),
+                            else DEFAULT_PAGES_PER_PARENT,
                             DEFAULT_PAGES_PER_PARENT)
-    star_mix = str(config.get("VOC_STAR_MIX", DEFAULT_STAR_MIX) or DEFAULT_STAR_MIX)
+    star_mix = DEFAULT_STAR_MIX
     # 父体范围: **全量**(用户口径 2026-10-09 "要跑肯定是全量跑") —— 不再读配置上限键;
     # max_parents 仅作为内部 API 参数保留(测试/临时限流用), 缺省 None = 不限制。
     max_parents = _int(max_parents, 0) if max_parents else None
@@ -1386,6 +1489,9 @@ def run_voc(cat_dir: str, config, *, log=print, traffic_xlsx: str | None = None,
     voc_mode = str(config.get("VOC_MODE", "fast_aligned") or "fast_aligned").strip().lower()
     if voc_mode not in ("fast_aligned", "opportunity"):
         voc_mode = "fast_aligned"
+    voc_stage = str(config.get("VOC_STAGE", "need_only") or "need_only").strip().lower()
+    if voc_stage not in ("need_only", "full"):
+        voc_stage = "need_only"
     semantic = None
     if (voc_mode == "opportunity" and config.get("VOC_OPPORTUNITY_ENABLED", True)
             and not getattr(config, "dry_run", False) and config.get("LLM_API_KEY")):
@@ -1482,10 +1588,63 @@ def run_voc(cat_dir: str, config, *, log=print, traffic_xlsx: str | None = None,
         site_name = str(config.get("SITE", "") or config.get("MARKET", "") or "unknown")
         fast_summary = run_fast_aligned(
             unique, config, fast_dir, site_name, cat=cat,
-            cat_dir=cat_dir, traffic_xlsx=traffic_xlsx, log=log,
+            cat_dir=cat_dir, traffic_xlsx=traffic_xlsx, stage=voc_stage, log=log,
             **({"meter": meter} if meter is not None else {}),
         )
-        opportunity_summary = {"status": "skipped_fast_aligned", "mode": "fast_aligned"}
+        opportunity_summary = {"status": "skipped_fast_aligned", "mode": "fast_aligned", "stage": voc_stage}
+        if voc_stage == "need_only":
+            from pathlib import Path
+            fdir = Path(fast_dir)
+            artifacts = [dedupe_csv, os.path.join(out_dir, "采集审计.csv")]
+            for src in ("pangolinfo", "sellersprite"):
+                if os.path.exists(col.rev_path[src]):
+                    artifacts.append(col.rev_path[src])
+                    artifacts.append(col.raw_path[src])
+            artifacts.extend(str(fdir / name) for name in (
+                f"{cat}_极速痛点好评对齐报告.xlsx",
+                "极速痛点好评对齐结果.json",
+                "需求机会与方案链.json",
+                "极速对齐摘要.json",
+                "分类结果.json",
+            ) if (fdir / name).is_file())
+            summary = {
+                "cat": cat,
+                "voc_mode": voc_mode,
+                "voc_stage": voc_stage,
+                "source_priority": source_priority,
+                "out_dir": out_dir,
+                "parents": len(parents),
+                "parents_from": parents_from,
+                "pages": col_stats["pages"],
+                "points": col_stats["points"],
+                "raw_rows": dedupe_stats["raw"],
+                "unique_reviews": len(unique),
+                "raw_unique_reviews": dedupe_stats["unique"],
+                "excluded_reviews": len(excluded),
+                "admission_summary": admission,
+                "asin_recovery": asin_recovery.summary if asin_recovery else {},
+                "mcp_cost_incomplete": any(n.get("billed_notice") and n.get("billing_amount") is None
+                                           for n in getattr(col, "redirected_asins", {}).values()),
+                "issues": int(fast_summary.get("pain_mentions", 0)),
+                "drivers": int(fast_summary.get("praise_mentions", 0)),
+                "needs_count": int(fast_summary.get("needs_count", 0)),
+                "validation_status": "SKIP_NEED_ONLY",
+                "stopped_reason": col.stopped_reason,
+                "call_records": col_stats["records"],
+                "source_used": col.sources[0],
+                "annotation_failed_reviews": 0,
+                "collection_pending_parents": list(getattr(col, "failed_parents", {})),
+                "fast_aligned": fast_summary,
+                "opportunity_chain": opportunity_summary,
+                "generated_at": datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                "artifacts": artifacts,
+            }
+            dump_json(os.path.join(out_dir, "VOC流水线摘要.json"), summary)
+            artifacts.append(os.path.join(out_dir, "VOC流水线摘要.json"))
+            log("[VOC] 精简模式(need_only)已完成：仅输出痛点/好评对齐与 Need 列表（跳过解法核查、Open/方案及老版14表V3校验）")
+            if summary["collection_pending_parents"]:
+                raise RuntimeError("VOC采集仍有%d个父体待补试；其他成功数据已分析并保留，请续跑步骤20" % len(summary["collection_pending_parents"]))
+            return summary
         derived = annotate.derive_labels_from_opportunity(unique, fast_dir, site_name) if derive_enabled else None
         if derived is not None:
             labels, ann_stats = derived

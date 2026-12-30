@@ -96,7 +96,7 @@ class Step21BackupMonitor(BaseStep):
         17: ("17_属性标注/<cat>-属性标注-单遍原始.xlsx",),
         18: ("18_标准化/<cat>-属性标注-标准化交付.xlsx",),
         19: ("19_新老品四维分析/新老品四维分析.xlsx",),
-        20: ("19_VOC报告/<cat>-VOC报告.xlsx",),
+        20: ("19_VOC报告/极速对齐分析/<cat>_极速痛点好评对齐报告.xlsx", "19_VOC报告/<cat>-VOC报告.xlsx"),
     }
 
     def validate_upstream(self, ctx: StepContext) -> None:

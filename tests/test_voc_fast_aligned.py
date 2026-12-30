@@ -146,6 +146,7 @@ def test_fast_aligned_full_6_stage_and_zero_call_resume(tmp_path: Path):
     cfg = Config({
         "CAT": cat,
         "SITE": "美国",
+        "VOC_STAGE": "full",
         "VOC_FAST_WORKERS": 2,
         "VOC_FAST_BATCH": 10,
         "VOC_FAST_NEED_MIN_MENTIONS": 2,

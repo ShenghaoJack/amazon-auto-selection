@@ -75,6 +75,7 @@ class Step13CompetitorDownload(BaseStep):
     archive_dirs = ["13_查竞品下载"]
 
     EXPORT_LOG_URL = "https://www.sellersprite.com/v2/export-log"
+    MAX_EXPORT_PAGES = 10
 
     @property
     def artifacts(self) -> list[str]:
@@ -427,56 +428,44 @@ class Step13CompetitorDownload(BaseStep):
         return ""
 
     def _download_real(self, ctx: StepContext, b, page, step13_dir: str, groups: list[dict], earliest, latest=None) -> list[str]:
-        """真实分支: 我的导出页勾选目标任务并批量下载。
+        """真实分支: 我的导出页支持自动翻页扫描、状态轮询与分页勾选批量下载。
 
-        增强逻辑(2026-09-02):
+        增强逻辑(2026-09-02 / 2026-12-30 分页修复):
           ① 三重过滤防下错文件: 来源=查竞品 + 任务名含数据月份(COMPETITOR_MONTH)
-             + 时间窗口 [最早-90s, 最晚+90s](2026-09-04: 下界防历史旧任务,
-             上界防更晚的其他批次/类目新任务误勾);
-          ② 状态轮询: 若目标任务未全部"已完成", 定时刷新导出页观察状态列,
-             全部完成才勾选下载(超时则报未完成任务, 可重跑补齐)。
+             + 时间窗口 [最早-90s, 最晚+90s](下界防历史旧任务, 上界防其他批次新任务);
+          ② 自动翻页收集: 卖家精灵「我的导出」默认每页 10 条，任务超过 1 页时自动翻页
+             收集全部目标任务（找齐即停，或整页早于最早提交容差即停），不再因仅看第 1 页漏任务;
+          ③ 状态轮询: 若目标任务未全部"已完成", 定时刷新导出页跨页观察状态列,
+             全部完成才分页勾选下载(超时则报未完成任务, 可重跑补齐);
+          ④ 分页批量下载: 若目标任务分布在多个分页，按页号逐页定位勾选并点击「批量下载」。
         """
         self._known_task_names = {str(g.get("task_name")) for g in groups if g.get("task_name")}
         month = str(ctx.config.get("COMPETITOR_MONTH", "") or "")
         grace = timedelta(seconds=90)
+        max_pages = max(1, int(ctx.config.get("EXPORT_LOG_MAX_PAGES", self.MAX_EXPORT_PAGES) or self.MAX_EXPORT_PAGES))
 
-        def _candidates():
-            rows = self._parse_export_rows(ctx, page)
-            out = []
-            for r in rows:
-                source = r.get("source") or ""
-                if not _is_competitor_source(source):
-                    continue
-                if not self._month_in_name(r.get("task") or "", month):
-                    continue
-                if (r.get("task") or "") not in self._known_task_names:
-                    continue
-                t = self._parse_time(r.get("time"))
-                # 时间窗口过滤(2026-09-04):
-                #  下界: 平台导出日志时间只有分钟精度 vs 本地记录含秒, 同批任务创建
-                #        时刻可比本地"最早提交"早 1 分钟(如任务 17:04 vs 记录 17:05:00),
-                #        直接 t<earliest 会误杀同批首个任务(实战只下载 2/3) → earliest 前移 90s;
-                #  上界: 挡住更晚的其他批次/其他类目任务(防误勾当天稍后新任务)。
-                if t is not None:
-                    if earliest is not None and t < earliest - grace:
-                        self.log(ctx, f"任务 {r.get('task')} 时间 {r.get('time')} 早于最早提交容差 "
-                                      f"{(earliest - grace).strftime('%H:%M:%S')}, 跳过(历史旧任务)")
-                        continue
-                    if latest is not None and t > latest + grace:
-                        self.log(ctx, f"任务 {r.get('task')} 时间 {r.get('time')} 晚于最晚提交容差 "
-                                      f"{(latest + grace).strftime('%H:%M:%S')}, 跳过(其他批次/类目新任务)")
-                        continue
-                out.append(r)
-            return out
+        def _scan_all_pages():
+            return self._collect_export_rows(
+                ctx, page, self._known_task_names, earliest, latest, month,
+                grace=grace, max_pages=max_pages,
+            )
 
         b.goto(page, self.EXPORT_LOG_URL, timeout=60000)
         b.wait_selector(page, "table", timeout=60000)
-        candidates = _candidates()
+        candidates, all_rows, pages_scanned, current_page = _scan_all_pages()
         if not candidates:
-            raise StepFailedError("我的导出页没有与本类目提交记录匹配的任务，停止下载以避免误用其他周期")
-        missing_names = self._known_task_names - {r.get("task") for r in candidates}
+            raise StepFailedError(
+                f"我的导出页没有与本类目提交记录匹配的任务（已扫描 {pages_scanned} 页共 {len(all_rows)} 行），"
+                "停止下载以避免误用其他周期"
+            )
+        missing_names = sorted(self._known_task_names - {r.get("task") for r in candidates})
         if missing_names:
-            raise StepFailedError(f"提交记录中的 {len(missing_names)} 个任务未出现在导出列表，停止下载以避免混入其他任务")
+            sample = ", ".join(missing_names[:10]) + (" ..." if len(missing_names) > 10 else "")
+            self.log(ctx, f"导出列表缺少 {len(missing_names)} 个任务(已扫描 {pages_scanned} 页共 {len(all_rows)} 行): {sample}")
+            raise StepFailedError(
+                f"提交记录中的 {len(missing_names)} 个任务未出现在导出列表"
+                f"（已扫描 {pages_scanned} 页共 {len(all_rows)} 行，缺失: {sample}），停止下载以避免混入其他任务"
+            )
 
         # ② 状态轮询: 等全部目标任务显示"已完成"
         def _pending(rows):
@@ -488,7 +477,7 @@ class Step13CompetitorDownload(BaseStep):
         if pending:
             self.log(
                 ctx,
-                f"目标任务 {len(candidates)} 个, 未完成 {len(pending)} 个"
+                f"目标任务 {len(candidates)} 个(跨 {pages_scanned} 页), 未完成 {len(pending)} 个"
                 f"({', '.join(r.get('task') for r in pending[:5])}), "
                 f"轮询状态(每 {poll_interval}s 刷新, 上限 {poll_wait}s)...",
             )
@@ -496,15 +485,20 @@ class Step13CompetitorDownload(BaseStep):
         while pending and time.monotonic() < deadline:
             time.sleep(poll_interval)
             b.goto(page, self.EXPORT_LOG_URL, timeout=60000)
-            time.sleep(2)
-            candidates = _candidates()
-            missing_names = self._known_task_names - {r.get("task") for r in candidates}
+            b.wait_selector(page, "table", timeout=60000)
+            time.sleep(1)
+            candidates, all_rows, pages_scanned, current_page = _scan_all_pages()
+            missing_names = sorted(self._known_task_names - {r.get("task") for r in candidates})
             if missing_names:
-                raise StepFailedError(f"轮询期间有 {len(missing_names)} 个任务不可见，停止下载以避免遗漏或混淆")
+                sample = ", ".join(missing_names[:10]) + (" ..." if len(missing_names) > 10 else "")
+                raise StepFailedError(
+                    f"轮询期间有 {len(missing_names)} 个任务不可见"
+                    f"（已扫描 {pages_scanned} 页共 {len(all_rows)} 行，缺失: {sample}），停止下载以避免遗漏或混淆"
+                )
             pending = _pending(candidates)
             self.log(
                 ctx,
-                f"状态轮询: 目标 {len(candidates)} 个, 未完成 {len(pending)} 个"
+                f"状态轮询: 目标 {len(candidates)} 个(跨 {pages_scanned} 页), 未完成 {len(pending)} 个"
                 f"({', '.join(r.get('task') for r in pending[:5])})",
             )
         if pending:
@@ -515,7 +509,7 @@ class Step13CompetitorDownload(BaseStep):
             self.log(ctx, msg + ", 可稍后重跑步骤13补齐")
             raise StepFailedError(msg)
         targets = candidates
-        self.log(ctx, f"全部目标任务已完成({len(targets)} 个), 开始勾选下载")
+        self.log(ctx, f"全部目标任务已完成({len(targets)} 个, 分布于 {len({r.get('page_num', 1) for r in targets})} 页), 开始勾选下载")
         timeout = int(ctx.config.get("DOWNLOAD_TIMEOUT", 120) or 120)
         to_check = []
         for row in targets:
@@ -531,62 +525,93 @@ class Step13CompetitorDownload(BaseStep):
         if not to_check:
             self.log(ctx, "目标任务均已下载, 无需重复下载")
             return []
-        downloads = []
-        page.on("download", lambda dl: downloads.append(dl))
-        checked = 0
+
+        # 按页号分组逐页勾选并批量下载（避免翻页后跨页勾选失效）
+        by_page: dict[int, list[dict]] = {}
         for row in to_check:
-            try:
-                # 优先按 data-item-id 精确定位勾选框(免疫位置漂移), 兜底行内查找
-                if row.get("item_id"):
-                    box = page.locator(
-                        f"input[data-item-id='{row['item_id']}']"
-                    ).first
-                else:
-                    box = row["_tr"].locator("input[type=checkbox]").first
-                if box.count() == 0:
+            pno = max(1, int(row.get("page_num") or 1))
+            by_page.setdefault(pno, []).append(row)
+
+        all_saved: list[str] = []
+        downloads: list = []
+        page.on("download", lambda dl: downloads.append(dl))
+
+        for pno in sorted(by_page):
+            page_rows = by_page[pno]
+            current_page = self._ensure_export_page(ctx, b, page, current_page, pno)
+            live_rows = self._parse_export_rows(ctx, page)
+            live_by_id = {r["item_id"]: r for r in live_rows if r.get("item_id")}
+            live_by_task = {r["task"]: r for r in live_rows if r.get("task")}
+
+            checked = 0
+            for row in page_rows:
+                live = (live_by_id.get(row.get("item_id") or "")
+                        or live_by_task.get(row.get("task") or ""))
+                target_row = live or row
+                try:
+                    # 优先按 data-item-id 精确定位勾选框(免疫位置漂移), 兜底行内查找
+                    if target_row.get("item_id"):
+                        box = page.locator(
+                            f"input[data-item-id='{target_row['item_id']}']"
+                        ).first
+                    else:
+                        box = target_row["_tr"].locator("input[type=checkbox]").first
+                    if box.count() == 0:
+                        html = ""
+                        try:
+                            html = target_row["_tr"].evaluate("e => e.outerHTML.slice(0, 300)")
+                        except Exception:
+                            pass
+                        self.log(ctx, f"第 {pno} 页任务 {target_row.get('task')} 行内无勾选框: {html}")
+                        continue
+                    if not box.is_checked():
+                        try:
+                            box.check(timeout=5000)
+                        except Exception:
+                            # 隐藏勾选框(Bootstrap/Element UI): JS 原生点击
+                            box.evaluate("el => el.click()")
+                            time.sleep(0.5)
+                            if not box.is_checked():
+                                label = page.locator(
+                                    f"label[for='{box.get_attribute('id')}']"
+                                ).first
+                                if label.count() > 0:
+                                    label.click(force=True, timeout=5000)
+                    checked += 1
+                except Exception as exc:
                     html = ""
                     try:
-                        html = row["_tr"].evaluate("e => e.outerHTML.slice(0, 300)")
+                        html = target_row["_tr"].evaluate("e => e.outerHTML.slice(0, 300)")
                     except Exception:
                         pass
-                    self.log(ctx, f"任务 {row.get('task')} 行内无勾选框: {html}")
-                    continue
-                if not box.is_checked():
-                    try:
-                        box.check(timeout=5000)
-                    except Exception:
-                        # 隐藏勾选框(Bootstrap/Element UI): JS 原生点击
-                        box.evaluate("el => el.click()")
-                        time.sleep(0.5)
-                        if not box.is_checked():
-                            label = page.locator(
-                                f"label[for='{box.get_attribute('id')}']"
-                            ).first
-                            if label.count() > 0:
-                                label.click(force=True, timeout=5000)
-                checked += 1
-            except Exception as exc:
-                html = ""
-                try:
-                    html = row["_tr"].evaluate("e => e.outerHTML.slice(0, 300)")
-                except Exception:
-                    pass
-                self.log(ctx, f"勾选任务失败: {row.get('task')}, {exc} | {html}")
-        if checked == 0:
-            raise StepFailedError("未能勾选任何目标任务")
-        before = {str(p): (p.stat().st_size, p.stat().st_mtime_ns)
-                  for p in Path(step13_dir).iterdir() if p.is_file()}
-        # 精确点击"批量下载"(button.download-selected-all, 2026-09 实测);
-        # get_by_text 的 .first 可能匹配到隐藏元素, 不用
-        # 2026-09-16: 改走"可见候选 + 退遮挡 + 命中判定点击"(被顶栏菜单/弹层盖住时原来会白等 8 秒)
-        park_mouse(page)
-        if not click_verified(page, ["button.download-selected-all", "button:has-text('批量下载')"],
-                              what="批量下载", timeout=8000, log=lambda m: self.log(ctx, m)):
-            raise StepFailedError("未找到或点不到「批量下载」按钮(可能被弹层遮挡)")
-        self.log(ctx, "已点击批量下载")
-        park_mouse(page)
+                    self.log(ctx, f"第 {pno} 页勾选任务失败: {target_row.get('task')}, {exc} | {html}")
+            if checked == 0:
+                raise StepFailedError(f"第 {pno} 页未能勾选任何目标任务")
+
+            before = {str(p): (p.stat().st_size, p.stat().st_mtime_ns)
+                      for p in Path(step13_dir).iterdir() if p.is_file()}
+            dl_start_idx = len(downloads)
+            # 精确点击"批量下载"(button.download-selected-all, 2026-09 实测)
+            park_mouse(page)
+            if not click_verified(page, ["button.download-selected-all", "button:has-text('批量下载')"],
+                                  what=f"第 {pno} 页批量下载", timeout=8000, log=lambda m: self.log(ctx, m)):
+                raise StepFailedError(f"第 {pno} 页未找到或点不到「批量下载」按钮(可能被弹层遮挡)")
+            self.log(ctx, f"已点击第 {pno} 页批量下载（本页勾选 {checked} 个任务）")
+            park_mouse(page)
+
+            page_saved = self._wait_batch_downloads(
+                ctx, b, page, step13_dir, before, downloads, dl_start_idx, checked, timeout
+            )
+            all_saved.extend(page_saved)
+
+        self.log(ctx, f"本次下载文件数: {len(all_saved)}")
+        return all_saved
+
+    def _wait_batch_downloads(self, ctx, b, page, step13_dir: str, before: dict,
+                              downloads: list, dl_start_idx: int, checked: int, timeout: int) -> list[str]:
+        """等待单次「批量下载」对应的文件落盘并稳定，返回本次新增文件路径列表。"""
         deadline = time.monotonic() + timeout
-        saved = []
+        saved: list[str] = []
         previous = {}
         while time.monotonic() < deadline:
             # Playwright sync events are dispatched while its event loop runs;
@@ -615,33 +640,213 @@ class Step13CompetitorDownload(BaseStep):
                 saved = stable
                 break
             previous = current
+            new_dls = downloads[dl_start_idx:]
             if not getattr(b, 'is_cdp', False):
-                if len(downloads) >= checked or any(
-                    str(d.suggested_filename or '').lower().endswith('.zip') for d in downloads
+                if len(new_dls) >= checked or any(
+                    str(d.suggested_filename or '').lower().endswith('.zip') for d in new_dls
                 ):
                     break
-            # A single archive can represent every checked task; allow Chrome
-            # to finish writing it before inspecting the file on disk.
-        for dl in ([] if saved else downloads):
+        for dl in ([] if saved else downloads[dl_start_idx:]):
             fname = self._safe_filename(dl.suggested_filename or "export.xlsx")
             target = os.path.join(step13_dir, fname)
-            # In CDP mode Chrome may already be writing directly to target.
-            # Saving to the same path truncates the source to zero bytes.
-            temporary = os.path.join(step13_dir, '.dl-' + hashlib.sha256(fname.encode('utf-8')).hexdigest()[:12] + '.tmp')
+            # 若跨页批量下载同名 zip（如 export.zip），自动加序号避免覆盖前一页下载包
+            if os.path.exists(target):
+                stem, ext = os.path.splitext(fname)
+                idx = 2
+                while os.path.exists(os.path.join(step13_dir, f"{stem}_{idx}{ext}")):
+                    idx += 1
+                target = os.path.join(step13_dir, f"{stem}_{idx}{ext}")
+            temporary = os.path.join(step13_dir, '.dl-' + hashlib.sha256(os.path.basename(target).encode('utf-8')).hexdigest()[:12] + '.tmp')
             dl.save_as(temporary)
             if not os.path.isfile(temporary) or os.path.getsize(temporary) == 0:
                 raise StepFailedError(f'下载文件为空，已停止处理: {fname}')
             os.replace(temporary, target)
             saved.append(target)
-            self.log(ctx, f"已下载: {fname}")
+            self.log(ctx, f"已下载: {os.path.basename(target)}")
         if not saved:
             for _ in range(2):
                 p = b.wait_download(page, step13_dir, timeout=min(timeout, 60))
                 if p is None:
                     break
                 saved.append(p)
-        self.log(ctx, f"本次下载文件数: {len(saved)}")
         return saved
+
+    @staticmethod
+    def _export_page_signature(rows: list[dict]) -> tuple:
+        return tuple((r.get("item_id") or "", r.get("task") or "", r.get("time") or "") for r in rows)
+
+    def _collect_export_rows(self, ctx: StepContext, page, known_names: set[str],
+                             earliest, latest, month: str, *, grace: timedelta,
+                             max_pages: int = 10) -> tuple[list[dict], list[dict], int, int]:
+        """跨分页扫描「我的导出」表格，返回 (匹配候选行, 全部去重行, 扫描页数, 当前停留页号)。"""
+        candidates: list[dict] = []
+        matched_tasks: set[str] = set()
+        all_rows: list[dict] = []
+        seen_keys: set[tuple] = set()
+        current_page = 1
+        pages_scanned = 0
+
+        while current_page <= max_pages:
+            page_rows = self._parse_export_rows(ctx, page)
+            pages_scanned += 1
+            sig = self._export_page_signature(page_rows)
+            all_older_than_earliest = True
+
+            for r in page_rows:
+                r["page_num"] = current_page
+                row_key = (r.get("item_id") or "", r.get("task") or "", r.get("time") or "")
+                if row_key in seen_keys:
+                    continue
+                seen_keys.add(row_key)
+                all_rows.append(r)
+
+                t = self._parse_time(r.get("time"))
+                if t is None or earliest is None or t >= earliest - grace:
+                    all_older_than_earliest = False
+
+                source = r.get("source") or ""
+                if not _is_competitor_source(source):
+                    continue
+                if not self._month_in_name(r.get("task") or "", month):
+                    continue
+                task_name = r.get("task") or ""
+                if task_name not in known_names or task_name in matched_tasks:
+                    continue
+                if t is not None:
+                    if earliest is not None and t < earliest - grace:
+                        self.log(ctx, f"任务 {task_name} 时间 {r.get('time')} 早于最早提交容差 "
+                                      f"{(earliest - grace).strftime('%H:%M:%S')}, 跳过(历史旧任务)")
+                        continue
+                    if latest is not None and t > latest + grace:
+                        self.log(ctx, f"任务 {task_name} 时间 {r.get('time')} 晚于最晚提交容差 "
+                                      f"{(latest + grace).strftime('%H:%M:%S')}, 跳过(其他批次/类目新任务)")
+                        continue
+                matched_tasks.add(task_name)
+                candidates.append(r)
+
+            if known_names and matched_tasks >= known_names:
+                break
+            if earliest is not None and page_rows and all_older_than_earliest:
+                self.log(ctx, f"第 {current_page} 页记录均早于最早提交容差，提前结束翻页")
+                break
+            if current_page >= max_pages:
+                break
+            if not self._goto_next_export_page(ctx, page, current_page, sig):
+                break
+            current_page += 1
+
+        if pages_scanned > 1:
+            self.log(ctx, f"我的导出分页扫描完成: 共扫描 {pages_scanned} 页 / {len(all_rows)} 行, "
+                          f"匹配目标任务 {len(candidates)}/{len(known_names)} 个")
+        return candidates, all_rows, pages_scanned, current_page
+
+    def _ensure_export_page(self, ctx: StepContext, b, page, current_page: int, target_page: int) -> int:
+        """确保浏览器停留在「我的导出」第 target_page 页，返回实际页号。"""
+        if current_page == target_page:
+            return current_page
+        if target_page < current_page or target_page == 1:
+            b.goto(page, self.EXPORT_LOG_URL, timeout=60000)
+            b.wait_selector(page, "table", timeout=60000)
+            current_page = 1
+        while current_page < target_page:
+            rows = self._parse_export_rows(ctx, page)
+            sig = self._export_page_signature(rows)
+            if not self._goto_next_export_page(ctx, page, current_page, sig):
+                raise StepFailedError(f"无法翻到「我的导出」第 {target_page} 页（停留在第 {current_page} 页）")
+            current_page += 1
+        return current_page
+
+    def _goto_next_export_page(self, ctx: StepContext, page, current_page: int, prev_sig: tuple) -> bool:
+        """尝试从 current_page 翻到 current_page + 1，确认表格内容实际变化才返回 True。"""
+        next_page = current_page + 1
+        clicked = False
+        try:
+            clicked = bool(page.evaluate("""(nextPage) => {
+                const isDisabled = (el) => {
+                    if (!el) return true;
+                    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return true;
+                    const cls = (el.className || '').toString();
+                    if (/\\bdisabled\\b|\\bis-disabled\\b|\\bant-pagination-disabled\\b/i.test(cls)) return true;
+                    const li = el.closest('li');
+                    if (li) {
+                        if (li.getAttribute('aria-disabled') === 'true') return true;
+                        const lcls = (li.className || '').toString();
+                        if (/\\bdisabled\\b|\\bis-disabled\\b|\\bant-pagination-disabled\\b/i.test(lcls)) return true;
+                    }
+                    return false;
+                };
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const clickIfOk = (el) => {
+                    if (!el || !isVisible(el) || isDisabled(el)) return false;
+                    el.click();
+                    return true;
+                };
+                // 1) 分页容器中精确页码链接/按钮（最可靠）
+                const containers = document.querySelectorAll(
+                    "ul.pagination, nav[aria-label*='page' i], .el-pagination, .ant-pagination, [class*='pagination'], [class*='pager']"
+                );
+                const nextStr = String(nextPage);
+                for (const box of containers) {
+                    const items = box.querySelectorAll("a, button, li");
+                    for (const el of items) {
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        if (txt === nextStr) {
+                            const target = (el.tagName === 'LI' && el.querySelector('a, button')) || el;
+                            if (clickIfOk(target)) return true;
+                        }
+                    }
+                }
+                // 2) 常见「下一页」按钮/链接选择器（Bootstrap / ElementUI / AntD / 通用）
+                const selectors = [
+                    "button.btn-next",
+                    ".ant-pagination-next button, .ant-pagination-next a",
+                    "ul.pagination li.next a, ul.pagination li.next button",
+                    "ul.pagination li.active + li a, ul.pagination li.active + li button",
+                    "a[rel='next'], a[aria-label='Next'], button[aria-label='Next']",
+                    ".pagination a[title*='下一页'], .pagination button[title*='下一页']",
+                ];
+                for (const sel of selectors) {
+                    for (const el of document.querySelectorAll(sel)) {
+                        if (clickIfOk(el)) return true;
+                    }
+                }
+                // 3) 文本匹配「下一页」/ Next / › / »
+                for (const box of containers) {
+                    for (const el of box.querySelectorAll("a, button")) {
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        if (/^(下一页|下页|next|›|»|>)$/i.test(txt)) {
+                            if (clickIfOk(el)) return true;
+                        }
+                    }
+                }
+                return false;
+            }""", next_page))
+        except Exception as exc:
+            self.log(ctx, f"尝试翻到第 {next_page} 页时脚本异常: {exc}")
+            return False
+
+        if not clicked:
+            return False
+
+        # 等待表格行实际刷新（最多 8 秒），避免在异步加载完成前重复读到上一页
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(250)
+            try:
+                rows = self._parse_export_rows(ctx, page)
+            except Exception:
+                continue
+            if rows and self._export_page_signature(rows) != prev_sig:
+                self.log(ctx, f"已翻到「我的导出」第 {next_page} 页（本页 {len(rows)} 行）")
+                return True
+        self.log(ctx, f"点击第 {next_page} 页后表格内容未变化，视为已到末页")
+        return False
 
     def _parse_export_rows(self, ctx: StepContext, page) -> list[dict]:
         """解析"我的导出"表格(对齐 JS 参考实现 ss-engine.js runCompetitorDownload)。

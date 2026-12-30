@@ -120,15 +120,14 @@ class _FakeClient:
         if isinstance(payload, list):
             if self.bad_first and idx == 0:
                 return {"findings": [
-                    {"id": item["id"], "reading": "销量提升了99%并且市场首创",
-                     "limit": "缺少对照", "test": "测试一下", "stop_if": "效果不好"}
+                    {"id": item["id"], "question": "销量是否提升了99%？",
+                     "test": "测试一下", "stop_if": "若表现相同则停止。"}
                     for item in payload
                 ]}
             return {"findings": [
                 {
                     "id": item["id"],
-                    "reading": f"{item['subtype']}中{item['attr']}的{item['value']}在新品里出现，需结合对照样本判断。",
-                    "limit": "现有命中样本有限且仍需控制同价带干扰因素。",
+                    "question": f"在{item['subtype']}中，改变{item['attr']}后稳定性是否有差别？",
                     "test": "在同价带内对比有无该方案的同细分商品，记录稳定性与反馈。",
                     "stop_if": "若同价带老品对照表现不弱于该方案，则停止推进。",
                 }
@@ -143,12 +142,10 @@ class _FakeClient:
                 headline_refs.append(ref_id)
             dims_out.append({
                 "dim": dim,
-                "text": f"{dim}维度在所选样本中呈现分化，需结合同价带对照与老品基线继续核验。",
                 "refs": [ref_id],
             })
         return {
             "headline": {
-                "text": "当前样本中部分细分出现新方案尝试，建议结合对照样本分项验证。",
                 "refs": headline_refs,
             },
             "dimensions": dims_out,
@@ -258,28 +255,38 @@ def test_check_notes_and_overview_enforce_refs_dims_and_action_caps():
     # 非“优先验证”项正文中不得越级出现“优先验证”
     bad_notes = {"findings": [
         {"id": item["id"],
-         "reading": "建议优先验证该方案。" if item["id"] == obs_item["id"] else "样本内出现新变化。",
-         "limit": "对照样本仍有限。", "test": "同价带对照测试。", "stop_if": "对照更优则停止。"}
+         "question": "是否优先验证该方案？" if item["id"] == obs_item["id"] else "新方案有何差别？",
+         "test": "同价带对照测试。", "stop_if": "若对照更优则停止。"}
         for item in batch
     ]}
     with pytest.raises(ValueError, match="超过当前证据允许的等级"):
         check_notes(bad_notes, batch)
 
-    # 正常 notes + 越级 overview 拦截
+    # 汇总只接受选中的引用，模型提供的事实句不能进入报告。
     client = _FakeClient()
     notes = write_notes(client, batch)
     _, allowed = global_context(pack, notes)
     bad_overview = {
         "headline": {"text": "建议立即优先验证当前方案。", "refs": [obs_item["id"]]},
-        "dimensions": [{"dim": d, "text": "本维度继续观察。", "refs": [next(iter(allowed[d]))]} for d in DIMENSIONS],
+        "dimensions": [{"dim": d, "refs": [next(iter(allowed[d]))]} for d in DIMENSIONS],
     }
-    with pytest.raises(ValueError, match="不足以支持优先验证"):
+    with pytest.raises(ValueError, match="结论与引用"):
         check_overview(bad_overview, pack, allowed)
+    overview = check_overview({**bad_overview, "headline": {"refs": [obs_item["id"]]}}, pack, allowed)
+    assert "4 条属性差异" in overview["headline"]["text"]
+    assert "2 条达到优先验证条件" in overview["headline"]["text"]
+    assert all("2 个细分中，1 个具备新老品属性记录" in d["text"] for d in overview["dimensions"])
+    poisoned = [dict(id=eid, **note, reading="同价老品均无此方案") for eid, note in notes.items()]
+    with pytest.raises(ValueError, match="只填写"):
+        check_notes({"findings": poisoned}, batch)
+    malformed = [dict(id=eid, **{**note, "question": "已经证明用户偏好。"}) for eid, note in notes.items()]
+    with pytest.raises(ValueError, match="问句"):
+        check_notes({"findings": malformed}, batch)
 
     # 跨维度乱引 ID 拦截
     wrong_dim = {
-        "headline": {"text": "本批样本存在差异。", "refs": [obs_item["id"]]},
-        "dimensions": [{"dim": d, "text": "本维度继续观察。", "refs": [obs_item["id"]]} for d in DIMENSIONS],
+        "headline": {"refs": [obs_item["id"]]},
+        "dimensions": [{"dim": d, "refs": [obs_item["id"]]} for d in DIMENSIONS],
     }
     with pytest.raises(ValueError, match="不属于当前维度"):
         check_overview(wrong_dim, pack, allowed)
@@ -529,7 +536,7 @@ def test_step19_summary_ui_navigation_generate_xss_and_return():
     report = dict(
         id="rep-1", source_id="src-1", revision="rev-1", model="deepseek-chat",
         cat="DemoCat", format_version=FORMAT_VERSION, created="2026-12-28T10:00:00+08:00",
-        notes={k: {**v, "reading": v["reading"] + xss_probe} for k, v in notes.items()},
+        notes={k: {**v, "question": v["question"] + xss_probe} for k, v in notes.items()},
         **overview,
     )
     panel_data = {**snap, "ok": True, "ready": True, "cat": "DemoCat", "source_id": "src-1"}
@@ -557,7 +564,7 @@ def test_step19_summary_ui_navigation_generate_xss_and_return():
                 const isPoll = url.includes("poll=1");
                 return {
                   ok: true, cat: "DemoCat", revision: "rev-1", model: "deepseek-chat",
-                  format_version: "19.1", can_generate: window.__state.can_generate,
+                  format_version: window.__report.format_version, can_generate: window.__state.can_generate,
                   report: window.__state.report, progress: window.__state.progress,
                   ...(isPoll ? {} : { pack: window.__pack }),
                 };

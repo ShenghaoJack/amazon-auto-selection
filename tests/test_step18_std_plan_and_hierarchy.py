@@ -142,25 +142,26 @@ def test_std_plan_scan_generate_edit_apply_and_hierarchy(tmp_path, legacy):
                         },
                     ]
                 }
+            if "待复核标题" in prompt:
+                return {"exceptions": []}
+            if "重新定义一套" in prompt:
+                return {"types": [
+                    {"name": "摄像头智能喂食器", "parent_type": "智能喂食器", "role": "观察监测",
+                     "requirements": [{"fact": "有摄像头", "attributes": ["是否带摄像头"]}]},
+                    {"name": "按键定时干粮喂食器", "parent_type": "干粮自动喂食器", "role": "基础运行",
+                     "requirements": [{"fact": "无摄像头", "attributes": ["是否带摄像头"]},
+                                      {"fact": "插电运行", "attributes": ["供电方式"]}]},
+                    {"name": "重力自流喂食器", "parent_type": "重力喂食器", "role": "专用工作原理",
+                     "requirements": [{"fact": "重力供给", "attributes": ["供电方式"]}]},
+                ], "rationale": "按主用途及实际工作方式归类"}
+            if "待编译事实" in prompt:
+                facts = json.loads(prompt.split("待编译事实\n", 1)[1].splitlines()[0])
+                observed = {"有摄像头": "是", "无摄像头": "否", "插电运行": "插电供电", "重力供给": "无需电源"}
+                return {"signals": [{"fact": f["id"], "attr": f["attributes"][0],
+                                     "values": [observed[f["fact"]]]} for f in facts]}
             if "编译规则" in prompt:
                 return {"mappings": {"供电方式": {"Type-C": "插电供电", "电源适配器": "插电供电"}}}
-            if "重新定义一套" in prompt:
-                return {
-                    "key_attributes": ["是否带摄像头", "供电方式"],
-                    "rationale": "按是否带摄像头及供电方式划分大类与细分",
-                    "types": [
-                        {"priority": 1, "name": "摄像头智能喂食器", "parent_type": "智能喂食器", "criteria": "是否带摄像头=是"},
-                        {"priority": 2, "name": "按键定时干粮喂食器", "parent_type": "干粮自动喂食器", "criteria": "是否带摄像头=否 且 供电方式=插电供电"},
-                        {"priority": 3, "name": "重力自流喂食器", "parent_type": "重力喂食器", "criteria": "供电方式=无需电源"},
-                    ],
-                }
-            return {
-                "items": [
-                    {"row_id": "1", "value": "摄像头智能喂食器", "basis": "是否带摄像头=是"},
-                    {"row_id": "2", "value": "按键定时干粮喂食器", "basis": "是否带摄像头=否, 供电方式=插电供电"},
-                    {"row_id": "3", "value": "重力自流喂食器", "basis": "供电方式=无需电源"},
-                ]
-            }
+            pytest.fail("未预期的步骤 18 模型调用")
 
     llm = _FakeLLM()
     ver0 = state0["version"]

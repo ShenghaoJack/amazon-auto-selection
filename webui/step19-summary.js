@@ -134,22 +134,34 @@ window.Step19Summary = (() => {
     const label = found.segment.subtype + ' · ' + (item ? item.attr + '=' + item.value : found.cell.dim);
     return '<button class="s19ai-ref" type="button" data-ref="' + esc(id) + '">' + esc(label) + '</button>';
   }
+  function citation(id) {
+    const found = findCell(id);
+    if (!found) return "";
+    const e = data.pack.evidence[id], question = data.report?.notes?.[id]?.question;
+    if (!e) return '<li>' + ref(id) + '<p>' + esc(found.cell.state) + '</p></li>';
+    const observed = ([hits, known, total]) => !total ? "无样本" : !known ? "属性未知"
+      : hits + "/" + total + " 款命中" + (known < total ? "（" + (total - known) + " 款属性未知）" : "");
+    return '<li>' + ref(id) + '<div>' + esc("老品 " + observed(e.groups.old) + " · 新品 " + observed(e.groups.new))
+      + '</div>' + (question ? '<p>待验证 · ' + esc(question) + '</p>' : '')
+      + (e.fact ? '<details><summary>查看样本依据</summary><p>' + esc(e.fact) + '</p><p>' + esc(e.limit) + '</p></details>' : '')
+      + '</li>';
+  }
   function findings() {
     const report = data.report;
     if (!report) return "";
-    const notes = report.notes;
     const es = Object.entries(data.pack.evidence);
-    return '<section class="s19ai-block"><h4>结论与行动</h4><p class="s19ai-lead">' + esc(report.headline.text) + '</p><div>'
-      + report.headline.refs.map(ref).join("") + '</div><div class="s19ai-actions">' + actions.map(action => {
+    return '<section class="s19ai-block"><h4>结论与行动</h4><p class="s19ai-lead">' + esc(report.headline.text) + '</p><ul class="s19ai-citations">'
+      + report.headline.refs.map(citation).join("") + '</ul><div class="s19ai-actions">' + actions.map(action => {
         const matches = es.filter(([,e]) => e.action === action).sort((a,b) => b[1].confirmed_families - a[1].confirmed_families);
         const id = matches[0]?.[0];
         return '<div><strong>' + esc(action) + '</strong> <span>' + matches.length + ' 条</span>' +
-          (id && notes[id] ? '<p>' + esc(notes[id].reading) + '</p>' + ref(id) : (id ? ref(id) : '<p>暂无符合条件的方向</p>')) + '</div>';
+          (id ? '<div>' + ref(id) + '</div>' : '') + '</div>';
       }).join("") + '</div></section><section class="s19ai-block"><h4>四维变化</h4><div class="s19ai-dimensions">'
       + report.dimensions.map(d => {
         const m = data.pack.dimensions.find(row => row.dim === d.dim);
         return '<article><strong>' + esc(d.dim) + '</strong><small>' + esc(num(m?.signal_asins)) + ' 款 · '
-          + esc(num(m?.signal_count)) + ' 条差异</small><p>' + esc(d.text) + '</p>' + d.refs.map(ref).join("") + '</article>';
+          + esc(num(m?.signal_count)) + ' 条差异</small><p>' + esc(d.text) + '</p><ul class="s19ai-citations">'
+          + d.refs.map(citation).join("") + '</ul></article>';
       }).join("") + '</div></section>';
   }
   function matrix() {
@@ -201,7 +213,7 @@ window.Step19Summary = (() => {
       const item = data.pack.evidence[id];
       return '<option value="' + esc(id) + '"' + (id === selected.eid ? ' selected' : '') + '>'
         + esc(item.attr + '=' + item.value + ' · ' + item.action) + '</option>';
-    }).join("") + '</select></label>' + (note ? '<p class="s19ai-lead">' + esc(note.reading) + '</p>' : '')
+    }).join("") + '</select></label>' + (e.fact ? '<p class="s19ai-lead">' + esc(e.fact) + '</p>' : '')
       + baseHtml + rates(e.groups)
       + '<p>成长充分的命中商品来自 ' + esc(num(e.confirmed_brands)) + ' 个品牌、' + esc(num(e.confirmed_families))
       + ' 个家族。' + (e.controls.length ? '未成长对照中也出现该方案 ' + e.controls.map(s19AsinLink).join("、") + '。' : '') + '</p>'
@@ -211,7 +223,8 @@ window.Step19Summary = (() => {
         '<li>' + esc(b.brand + ' · ' + b.change_type + ' · ' + b.old_val + ' → ' + b.new_val) + '</li>').join("") + '</ul></details>' : '')
       + '</section>';
     if (note) detail += '<section class="s19ai-block s19ai-next"><h4>下一步验证</h4><dl>' +
-      [['处理建议',e.action],['证据限制',note.limit],['验证办法',note.test],['推翻条件',note.stop_if]].map(([k,v]) =>
+      [['处理建议',e.action],['待验证问题',note.question],['证据限制',e.limit],['验证办法',note.test],['推翻条件',note.stop_if]]
+      .filter(([,v]) => v).map(([k,v]) =>
         '<dt>' + k + '</dt><dd>' + esc(v) + '</dd>').join("") + '</dl></section>';
     return detail;
   }

@@ -182,7 +182,8 @@ def read_source(source: Path, *, online=False):
             subtype = text(r.get("产品细分类型"))
             if subtype in UNKNOWN:
                 subtype = ""
-            products[asin] = dict(asin=asin, brand=text(r.get("品牌")), subtype=subtype,
+            from .analysis import clean_brand_name
+            products[asin] = dict(asin=asin, brand=clean_brand_name(text(r.get("品牌"))), subtype=subtype,
                                   title=text(r.get("标题") or r.get("商品标题")),
                                   rating=number(r.get("评分")),
                                   listed=listed.isoformat() if listed else "", days=days, age=age,

@@ -498,6 +498,42 @@ def test_brand_evolution_shows_all_option_value_shares():
     assert "未明确(25%)" in evos[0]["new_val"]
 
 
+def test_brand_ladder_tier_price_uses_sales_and_revenue_weighted_price():
+    """Tier 价格应按销量(50%)+销额(50%)综合加权（无销量/销额时回退中位数），避免低销量高价打包款拉偏均价与阶梯排序。"""
+    from tools.product_innovation.brand_ladder import analyze_brands, _tier_price
+
+    dims = {"控制方式": "技术"}
+    products = {
+        "L1": dict(asin="L1", brand="PETX", subtype="基础款", age="老品", price=40.0, listed="2024-01-01", family="F1", attrs={"控制方式": "按键"}),
+        "L2": dict(asin="L2", brand="PETX", subtype="基础款", age="老品", price=640.0, listed="2024-02-01", family="F2", attrs={"控制方式": "按键"}),
+        "H1": dict(asin="H1", brand="PETX", subtype="智能款", age="新品", price=80.0, listed="2026-01-01", family="F3", attrs={"控制方式": "APP"}),
+    }
+    facts = [
+        dict(asin="L1", month="2026-10", sales=1000.0, revenue=40000.0),
+        dict(asin="L2", month="2026-10", sales=5.0, revenue=3200.0),
+        dict(asin="H1", month="2026-10", sales=500.0, revenue=40000.0),
+    ]
+    ba = analyze_brands(products, dims, facts, [])
+    ladders = ba["ladders"]
+    # 若按算术均价：基础款=(40+640)/2=340 会排在智能款($80)之后；按销量+销额加权后基础款仍为 T1 且贴近主流价 $40
+    assert [r["subtype"] for r in ladders] == ["基础款", "智能款"]
+    s_l1, s_l2 = 1000.0 / 1005.0, 5.0 / 1005.0
+    r_l1, r_l2 = 40000.0 / 43200.0, 3200.0 / 43200.0
+    w_l1, w_l2 = (s_l1 + r_l1) / 2.0, (s_l2 + r_l2) / 2.0
+    expected = round(40.0 * w_l1 + 640.0 * w_l2, 2)
+    assert ladders[0]["price_avg"] == expected
+    assert ladders[0]["price_avg"] < 70.0
+    assert ladders[1]["price_avg"] == 80.0
+    # 无销量/销额时回退中位数，避免被极端高价拉偏
+    no_sales = [
+        {"asin": "A", "price": 30.0},
+        {"asin": "B", "price": 40.0},
+        {"asin": "C", "price": 640.0},
+    ]
+    assert _tier_price(no_sales, {}, {}) == 40.0
+
+
+
 
 
 

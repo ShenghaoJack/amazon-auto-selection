@@ -30,6 +30,11 @@ def _group_stats(rows, attr, value):
             sum(_valid(attr, cell) for cell in cells), len(rows)]
 
 
+def _equal_fallback(row):
+    # 14.6 会在基础置信标记前后附加 conditional_incomplete、share_capped 等标记。
+    return "low_equal_fallback" in str(row.get("confidence") or "").split("|")
+
+
 def _example(row, products, variants, months, families):
     asin = row["asin"]
     product, variant = products[asin], variants[asin]
@@ -39,20 +44,35 @@ def _example(row, products, variants, months, families):
                 family=family, brand=product.get("brand"), family_label=families.get(family),
                 **fields(variant, ("status", "sales_before", "sales_after", "sales_ratio", "months",
                                    "start_month", "last_seen", "rating_after", "reviews_after", "bsr_ratio", "reasons")),
-                estimated_months=len({r["month"] for r in history if r.get("confidence") == "low_equal_fallback"}),
+                estimated_months=len({r["month"] for r in history if _equal_fallback(r)}),
                 migrated=len({r["parent"] for r in history if r.get("parent")}) > 1,
                 peers=[{**fields(p, ("asin", "price", "same_band", "value")),
                         "family": products.get(p["asin"], {}).get("family")} for p in row.get("peers", ())])
 
 
-def _review_action(delta, groups, examples, confirmed_brands, confirmed_families):
+def _peer_comparison(delta, examples, products):
+    """仅统计实际配对的同价带异父体老品。跨新品重复引用按 ASIN 去重。"""
+    attr, value = delta["attr"], delta["value"]
+    matches = {}
+    confirmed_contrast = False
+    for e in examples:
+        for p in e["peers"]:
+            product = products.get(p["asin"])
+            if (not product or product["age"] != "老品" or product["subtype"] != delta["subtype"]
+                    or not p["same_band"] or not p["family"] or not e["family"] or p["family"] == e["family"]
+                    or not _valid(attr, p["value"])):
+                continue
+            hit = _has_token(attr, p["value"], value)
+            matches[p["asin"]] = hit
+            # 待核新品也展示对照，但不能替成长充分的新品提供差异证据。
+            if e["status"] == CONFIRMED and not hit:
+                confirmed_contrast = True
+    return dict(hits=sum(matches.values()), known=len(matches)), confirmed_contrast
+
+
+def _review_action(delta, groups, comparable, confirmed_brands, confirmed_families):
     if delta.get("needs_peer_verify") and delta.get("ai_verify") != VERDICT_CONFIRMED:
         return "核对原文"
-    attr, value = delta["attr"], delta["value"]
-    comparable = any(p.get("same_band") and p["family"] and e["family"] and p["family"] != e["family"]
-                     and _valid(attr, p.get("value"))
-                     and not _has_token(attr, p["value"], value)
-                     for e in examples if e["status"] == CONFIRMED for p in e["peers"])
     old, control, growth = groups["old"], groups["controls"], groups["confirmed"]
     if not old[1] or not control[1] or (growth[0] and not comparable):
         return "补充对照"
@@ -60,6 +80,46 @@ def _review_action(delta, groups, examples, confirmed_brands, confirmed_families
             and comparable and growth[0] / growth[2] > max(old[0] / old[2], control[0] / control[2])):
         return "优先验证"
     return "保持观察"
+
+
+def _group_fact(label, stats):
+    hits, known, total = stats
+    if not total:
+        return f"无{label}样本"
+    if not known:
+        return f"{label} {total} 款属性均未知"
+    unknown = f"（{total - known} 款未知）" if total > known else ""
+    return f"{label} {hits}/{total} 款命中{unknown}"
+
+
+def _fact(groups, brands, parents, peers):
+    confirmed = _group_fact("成长充分", groups["confirmed"])
+    if groups["confirmed"][0]:
+        confirmed += f"，涉及 {brands} 个已知品牌、{parents} 个已知父体"
+    comparison = (f"匹配的同价带异父体老品中，属性已知 {peers['known']} 款，{peers['hits']} 款命中"
+                  if peers["known"] else "未匹配到属性已知的同价带异父体老品")
+    return (f"{confirmed}。{_group_fact('成长待核', groups['pending'])}，"
+            f"{_group_fact('未成长对照', groups['controls'])}。{comparison}。")
+
+
+def _limit(action, groups, peers, parents, examples):
+    if action == "核对原文":
+        return "老品是否具备该方案仍需核对商品图文。"
+    if peers["hits"]:
+        return "同价带老品也有该方案，不能认定为新品独有。"
+    if not groups["controls"][2]:
+        return "缺少未成长对照，无法区分该方案与其他因素的影响。"
+    if not groups["controls"][1]:
+        return "未成长对照的属性均未知，无法比较方案命中率。"
+    if not groups["confirmed"][0]:
+        return "命中新品均为成长待核，尚无成长充分的样本支持。"
+    if not peers["known"]:
+        return "缺少同价带可比老品，无法排除价位差异。"
+    if parents == 1 and all(e["family"] for e in examples if e["status"] == CONFIRMED):
+        return "成长充分的命中款集中在一个父体，仍需跨父体验证。"
+    if groups["controls"][0]:
+        return "未成长对照也有该方案，需结合其他配置比较。"
+    return "还需控制品牌和其他配置差异，不能据此归因销量增长。"
 
 
 def _baseline(row):
@@ -72,7 +132,7 @@ def _baseline(row):
 
 def _quality(monthly):
     months = sorted({m["month"] for m in monthly if m.get("month")})
-    estimated = [m for m in monthly if m.get("confidence") == "low_equal_fallback"]
+    estimated = [m for m in monthly if _equal_fallback(m)]
     return dict(first=months[0] if months else None, last=months[-1] if months else None,
                 rows=len(monthly), estimated_rows=len(estimated),
                 bsr_known=sum(m.get("bsr") is not None for m in monthly))
@@ -157,7 +217,8 @@ def _build_evidence(snapshot):
                 certain = [products[e["asin"]] for e in examples if e["status"] == CONFIRMED]
                 brands = len({k for p in certain if (k := _brand_key(p))})
                 parents = len({e["family"] for e in examples if e["status"] == CONFIRMED and e.get("family")})
-                action = _review_action(delta, groups, examples, brands, parents)
+                peers, comparable = _peer_comparison(delta, examples, products)
+                action = _review_action(delta, groups, comparable, brands, parents)
                 supporting_brands = {_brand_key(products[e["asin"]]) for e in examples}
                 evolution = [fields(r, ("brand", "change_type", "old_val", "new_val"))
                              for r in brand_rows[sub, dim, attr] if _brand_key(r) in supporting_brands]
@@ -165,6 +226,8 @@ def _build_evidence(snapshot):
                 evidence[eid] = dict(**fields(delta, ("subtype", "dim", "attr", "value", "kind", "level",
                                                        "ai_verify", "ai_evidence", "brands", "families")),
                                      action=action, groups=groups, confirmed_brands=brands,
+                                     peer_comparison=peers, fact=_fact(groups, brands, parents, peers),
+                                     limit=_limit(action, groups, peers, parents, examples),
                                      confirmed_families=parents, examples=examples, controls=controls,
                                      brand_comparisons=evolution)
                 ids.append(eid)
