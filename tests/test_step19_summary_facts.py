@@ -86,3 +86,19 @@ def test_estimated_quality_counts_combined_flags_by_row_and_distinct_month():
     pack = build_evidence(snap)
     assert pack["quality"]["estimated_rows"] == 3
     assert next(iter(pack["evidence"].values()))["examples"][0]["estimated_months"] == 2
+
+
+def test_estimated_quality_recognizes_single_pass_low_estimated_and_excludes_exact_or_high():
+    """新版单段式 14.6：low_estimated 计入低置信估算月；high/medium_ruler/exact_zero 不误计入。"""
+    snap = _snapshot([(CONFIRMED, "目标", "A")])
+    snap["monthly"] = [
+        dict(asin="N0", month="2026-06", confidence="high|tier_midpoint"),
+        dict(asin="N0", month="2026-07", confidence="exact_zero|parent_zero"),
+        dict(asin="N0", month="2026-08", confidence="medium_ruler|group_ruler"),
+        dict(asin="N0", month="2026-09", confidence="low_estimated|single_untiered_cap25"),
+        dict(asin="N0", month="2026-10", confidence="conditional_incomplete|low_estimated|cat_month_ruler|untiered_cap49"),
+    ]
+    pack = build_evidence(snap)
+    assert pack["quality"]["estimated_rows"] == 2
+    assert next(iter(pack["evidence"].values()))["examples"][0]["estimated_months"] == 2
+

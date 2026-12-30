@@ -30,9 +30,23 @@ def _group_stats(rows, attr, value):
             sum(_valid(attr, cell) for cell in cells), len(rows)]
 
 
+LOW_CONFIDENCE_TOKENS = frozenset({
+    "low_equal_fallback",             # 兼容旧版两段式 14.6 审计表
+    "low_estimated",                  # 新版单段式 14.6 低置信估算统一标记
+    "single_untiered_cap25",          # 兼容无前缀单段式快照
+    "single_untiered_keep",
+    "untiered_no_traffic_zero",
+    "untiered_parent_exhausted_zero",
+    "cat_month_ruler",
+    "cat_global_ruler",
+    "traffic_fallback",
+})
+
+
 def _equal_fallback(row):
-    # 14.6 会在基础置信标记前后附加 conditional_incomplete、share_capped 等标记。
-    return "low_equal_fallback" in str(row.get("confidence") or "").split("|")
+    # 兼容旧版 14.6（low_equal_fallback）与新版单段式 14.6（low_estimated / 无档位低置信估算）
+    tokens = set(str(row.get("confidence") or "").split("|"))
+    return bool(tokens & LOW_CONFIDENCE_TOKENS)
 
 
 def _example(row, products, variants, months, families):

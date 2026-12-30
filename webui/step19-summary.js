@@ -190,7 +190,7 @@ window.Step19Summary = (() => {
       + esc(x.asin) + ' · ' + esc(x.status) + ' · ' + esc(x.brand || "品牌未知") + '</summary><div>'
       + s19AsinLink(x.asin) + ' · 价格 ' + esc(num(x.price)) + ' · 父体 ' + esc(x.family || "未知")
       + ' · 滚动月销量 ' + esc(num(x.sales_before)) + ' → ' + esc(num(x.sales_after)) + ' · BSR 变化 ' + esc(s19Pct(x.bsr_ratio))
-      + (x.estimated_months ? ' · ' + x.estimated_months + ' 个月含低置信均分' : '') + (x.migrated ? ' · 有父体迁移' : '')
+      + (x.estimated_months ? ' · ' + x.estimated_months + ' 个月含低置信估算' : '') + (x.migrated ? ' · 有父体迁移' : '')
       + (x.reasons ? '<p>' + esc(x.reasons) + '</p>' : '')
       + (x.peers.length ? '<ul>' + x.peers.map(p => '<li>' + s19AsinLink(p.asin) + ' · ' + (p.same_band ? '同价带' : '其他价带')
         + ' · 价格 ' + esc(num(p.price)) + ' · ' + esc(p.value ?? "未明确") + '</li>').join("") + '</ul>' : '<p>本批缺少对照老品</p>')

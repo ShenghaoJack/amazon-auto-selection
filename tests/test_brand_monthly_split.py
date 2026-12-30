@@ -533,30 +533,28 @@ def test_14_6_plan_e_math_tiers_rounding_and_12m_workbook(tmp_path):
     assert parse_sales_tier("-") == (None, "")
     assert largest_remainder_round([33.4, 33.4, 33.2], 100) == [33, 33, 34] or sum(largest_remainder_round([33.4, 33.4, 33.2], 100)) == 100
 
-    # 1. 双信号 30/70 + 取整精确配平
+    # 1. 有档位变体一律直接取档位中点（300+→350, 100+→150），不再走旧 30/70 权重初算
     children_dual = [
         {"asin": "C1", "traffic_count": 60, "child_sales_tier_raw": "300+", "tier_month": "2026-08"},
         {"asin": "C2", "traffic_count": 40, "child_sales_tier_raw": "100+", "tier_month": "2026-08"},
     ]
-    r_dual = estimate_family_month(children_dual, 100)
-    assert r_dual["status"] == "plan_e_30_70"
-    assert sum(r["estimated_sales"] for r in r_dual["rows"]) == 100
-    # C1 分数 = 0.3*(0.6) + 0.7*(0.75) = 0.18 + 0.525 = 0.705 → 71 or 70
+    r_dual = estimate_family_month(children_dual, 500)
+    assert r_dual["status"] == "tier_anchored"
     by_a = {r["asin"]: r["estimated_sales"] for r in r_dual["rows"]}
-    assert by_a["C1"] == 71 and by_a["C2"] == 29
+    assert by_a == {"C1": 350, "C2": 150}
 
-    # 2. 单信号缺失（仅有档位 → 权重 100% 归一化到档位）
+    # 2. 仅有档位无流量词同样直接取档位中点
     r_single = estimate_family_month(
         [
             {"asin": "C1", "traffic_count": None, "child_sales_tier_raw": "300+"},
             {"asin": "C2", "traffic_count": None, "child_sales_tier_raw": "100+"},
         ],
-        100,
+        500,
     )
-    assert r_single["status"] == "single_tier_only"
-    assert {r["asin"]: r["estimated_sales"] for r in r_single["rows"]} == {"C1": 75, "C2": 25}
+    assert r_single["status"] == "tier_anchored"
+    assert {r["asin"]: r["estimated_sales"] for r in r_single["rows"]} == {"C1": 350, "C2": 150}
 
-    # 3. 双信号缺失等权兜底，单月 0 销量保留并进入审计。
+    # 3. 多变体双信号缺失（无档位且无流量）当月全部置 0，并保留审计记录
     r_eq = estimate_family_month(
         [
             {"asin": "C1", "traffic_count": None, "child_sales_tier_raw": ""},
@@ -565,9 +563,9 @@ def test_14_6_plan_e_math_tiers_rounding_and_12m_workbook(tmp_path):
         ],
         2,
     )
-    assert r_eq["status"] == "equal_weight_fallback"
-    assert [row["estimated_sales"] for row in r_eq["rows"]] == [1, 1, 0]
-    assert any(a["status"].startswith("kept_zero_sales") for a in r_eq["audit"])
+    assert r_eq["status"] == "untiered_all_zero"
+    assert [row["estimated_sales"] for row in r_eq["rows"]] == [0, 0, 0]
+    assert all(a["status"].startswith("kept_zero_sales") for a in r_eq["audit"])
 
     # 4. 父体0销量/缺失不当0
     assert [r["estimated_sales"] for r in estimate_family_month(children_dual, 0)["rows"]] == [0, 0]
@@ -849,15 +847,16 @@ def test_step14_5_merges_monthly_traffic_into_14_6_plan_e(tmp_path):
     assert Path(out["14.5"]["files"]["monthly_traffic_csv"]).is_file()
     assert out["14.5"]["stats"]["2026-08"]["ss_traffic_month"] == 2
 
-    # 14.6 应命中 plan_e_30_70 (C1=0.3*0.6 + 0.7*0.75 = 70.5 → 71, C2=29) 且导出表包含流量词与流量词数
+    # 14.6 单段规则：有档位直接取中点 (C1 300+→350, C2 100+→150)，且导出表包含流量词与流量词数，不再生成废弃的旧对比页
     wb_aud = openpyxl.load_workbook(out["14.6"]["files"]["audit_workbook"], read_only=True)
+    assert wb_aud.sheetnames == ["审计明细", "月度汇总", "人工待补充表", "档位锚定与差额审计"]
     aud_rows = list(wb_aud["审计明细"].iter_rows(values_only=True))
     aud_hdr = aud_rows[0]
     by_child = {dict(zip(aud_hdr, r))["child_asin"]: dict(zip(aud_hdr, r)) for r in aud_rows[1:]}
     wb_aud.close()
-    assert by_child["B0CHILD001"]["status"] == "kept|plan_e_30_70"
-    assert by_child["B0CHILD001"]["rounded_sales"] == 71
-    assert by_child["B0CHILD002"]["rounded_sales"] == 29
+    assert by_child["B0CHILD001"]["status"] == "kept|tier_anchored"
+    assert by_child["B0CHILD001"]["final_sales"] == 350
+    assert by_child["B0CHILD002"]["final_sales"] == 150
 
     wb_main = openpyxl.load_workbook(out["14.6"]["files"]["monthly_workbook"], read_only=True)
     m_rows = list(wb_main["2026-08"].iter_rows(values_only=True))
@@ -2200,7 +2199,7 @@ def test_14_6_tiered_exceeds_parent_drops_untiered_with_traffic(tmp_path):
     rec_row = dict(zip(rh, rec[1]))
     assert rec_row["标尺来源"] == "none"
     assert rec_row["标尺(件/流量词)"] is None
-    assert rec_row["修正后合计"] == 225
+    assert rec_row["估算合计"] == 225
     assert rec_row["未分配差额"] == -15
     assert "无档位变体置0" in rec_row["说明"]
     wb_a.close()
@@ -2334,9 +2333,9 @@ def test_14_6_untiered_multi_variant_groups_scheme_a_and_dual_empty(tmp_path):
     assert rec06["P_HIST"]["未分配差额"] == 7348 - 16
     assert rec06["P_CAT_CAP"]["标尺来源"] == "cat_month_ruler"
     assert rec06["P_CAT_CAP"]["未分配差额"] == 7688 - 59
-    assert rec06["P_SMALL"]["修正后合计"] == 41 and rec06["P_SMALL"]["未分配差额"] == 0
+    assert rec06["P_SMALL"]["估算合计"] == 41 and rec06["P_SMALL"]["未分配差额"] == 0
     assert rec06["P_ALL_EMPTY"]["标尺来源"] == "none"
-    assert rec06["P_ALL_EMPTY"]["修正后合计"] == 0
+    assert rec06["P_ALL_EMPTY"]["估算合计"] == 0
     assert rec06["P_ALL_EMPTY"]["未分配差额"] == 5699
     assert "全组无档位且无流量" in rec06["P_ALL_EMPTY"]["说明"]
     wb_a.close()
