@@ -122,7 +122,8 @@ def test_branch_run_rechecks_report_and_never_implicitly_runs_other_steps(flow):
     flow.expand.assert_not_called()
     assert flow.store.is_done("14.1")
     assert all(flow.store.get(sid)["status"] == "PENDING" for sid in SUBTASK_IDS[1:])
-    _assert_main(runner, 16)
+    # 仅重跑扩搜子步骤不再清空步骤16+既有状态/产物，已完成卡片保持DONE。
+    _assert_main(runner)
 
 
 def test_rerun_single_subtask_keeps_upstream_and_files_of_16_to_21(flow):
@@ -136,7 +137,8 @@ def test_rerun_single_subtask_keeps_upstream_and_files_of_16_to_21(flow):
         assert flow.store.is_done("14.1") and flow.store.is_done("14.2")
         assert all(flow.store.get(sid)["status"] == "PENDING" and not paths[sid].exists()
                    for sid in SUBTASK_IDS[2:])
-        _assert_main(flow.runner, 16)
+        # 仅重跑扩搜子步骤保留步骤16+状态与既有产物（由用户按需再重跑下游）。
+        _assert_main(flow.runner)
         assert all(p.read_bytes() == before for p, before in flow.keep.items())
     assert flow.runner._hold_ss_workflow.call_count == flow.runner._release_ss_workflow.call_count == 2
 

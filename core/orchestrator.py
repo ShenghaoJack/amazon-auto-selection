@@ -734,8 +734,9 @@ class PipelineRunner:
                 monthly = collect_after_review(self.ctx, reuse_completed=True, log=self.log.info)
                 self.log.info("品牌扩搜 14.1–14.6 完成，进入属性集提取。月表 %s", monthly)
             else:
-                # 先校验前置文件。仅在真正开始重跑时作废下游状态，保留 16–21 的旧文件。
-                run_branch_step(self.ctx, sid, before_run=lambda: self.state.reset_from(BRAND_EXPANSION_BEFORE))
+                # 仅运行某个扩搜子步骤时只重置该分支自身；步骤16+的既有状态与产物保留。
+                # 扩搜结果更新后若需最新下游数据，由用户按需重跑步骤19等，不在此处清空已完成卡片。
+                run_branch_step(self.ctx, sid)
             status = "DONE"
             return 0
         except WaitingForHuman as exc:

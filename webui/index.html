@@ -2825,7 +2825,7 @@ function selectBranch(id) {
 function branchImpact(id) {
   const range = id === "14.6" ? id : id + " 至 14.6";
   return "将清理 " + range + " 的登记产物和断点，保留此前步骤的结果及步骤 15 的确认。\n"
-    + "步骤 16 及下游将标为待执行，原有文件保留。";
+    + "步骤 16 及下游的历史状态和已有产物保留；扩搜结果更新后，如需使用最新数据，请按需重跑步骤 19 等下游步骤。";
 }
 /* ============ 配置下拉"记住的值失效"时的回退(2026-09-15 修) ============
    现象(用户报障"不运行的时候运行控制里的配置文件会变成别的名称"):
@@ -8518,6 +8518,8 @@ const workflowCanvas = (() => {
 
   function cardStep(step) {
     if (step.number !== 16) return step;
+    // 仅重跑扩搜子步骤时，已完成的步骤16保持“已完成”，不要被分支运行态覆盖成“等待扩搜”。
+    if (["DONE", "SKIP"].includes(step.status)) return step;
     const blocked = Object.values(records).some(x => x.st === "INTERRUPTED" || x.st === "FAILED");
     if (!branchRunning() && !(blocked && ["PENDING","INTERRUPTED","FAILED"].includes(step.status))) return step;
     // 兼容旧进程在扩搜阶段就把 16 标为 RUNNING 的记录。秒表也使用同一份展示状态。
