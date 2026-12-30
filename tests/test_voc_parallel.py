@@ -143,7 +143,7 @@ def test_mcp_sessions_are_exclusively_leased_until_network_returns(tmp_path, mon
     c.config.set("VOC_FETCH_WORKERS", 3)
     c.collect_parents([f"P{i}" for i in range(12)], {}, 1, "critical:1")
     assert probe.peak == 3
-    assert len(clients) == 4  # Three leased primary sessions + one unused fallback.
+    assert len(clients) == 3  # Three leased primary sessions (pangolinfo-only skips unused fallback).
     assert not active_clients and c.rows == 12
 
 
@@ -288,3 +288,80 @@ def test_worker_limits(raw, expected):
     cfg = config()
     cfg.set("VOC_LLM_WORKERS", raw)
     assert worker_count(cfg) == expected
+
+
+def test_pango_client_enables_real_mcp_concurrency_timeout_and_close(tmp_path, monkeypatch):
+    """pango_client 启用 allow_concurrent=True 与 60s HTTP 超时，多线程真实经过 MCPClient.call_raw 可并行在途，且 Collector.close() 释放全部连接。"""
+    import httpx
+    from core.config import Config
+    from tools.voc import pipeline
+
+    monkeypatch.setenv("PIPELINE_MCP_LOCK_DIR", str(tmp_path / "mcp_locks"))
+    cfg = Config({"DRY_RUN": False, "SITE": "美国", "PANGOLIN_MCP_KEY": "test-pango-key", "VOC_MCP_TIMEOUT": 120})
+    cli = pipeline.pango_client(cfg)
+    assert cli is not None
+    assert cli._allow_concurrent is True
+    assert cli._http_timeout == 60.0
+
+    cfg_custom = Config({"DRY_RUN": False, "SITE": "美国", "PANGOLIN_MCP_KEY": "test-pango-key", "VOC_MCP_HTTP_TIMEOUT": 90})
+    assert pipeline.pango_client(cfg_custom)._http_timeout == 90.0
+
+    probe = ConcurrencyProbe()
+
+    class _FakeResp:
+        def __init__(self, body):
+            self.status_code = 200
+            self.headers = {"Mcp-Session-Id": "sid-pango"}
+            self.request = httpx.Request("POST", pipeline.PANGOLIN_MCP_URL)
+            self._body = body
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._body
+
+    def fake_post(self, url, headers=None, json=None):  # noqa: A002
+        method = (json or {}).get("method")
+        if method == "initialize":
+            return _FakeResp({"result": {"protocolVersion": "2025-03-26"}})
+        probe.enter()
+        time.sleep(0.4)
+        try:
+            payload = {"code": 0, "data": {"reviews": [{"reviewId": "R1", "rating": 5, "body": "ok"}], "total": 1}}
+            return _FakeResp({"result": {"content": [{"type": "text", "text": __import__("json").dumps(payload)}]}})
+        finally:
+            probe.leave()
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+
+    clients = [pipeline.pango_client(cfg) for _ in range(3)]
+    errs = []
+
+    def run_one(c):
+        try:
+            out = c.call_raw("get_amazon_reviews", {"asin": "B000000001", "pageCount": 10})
+            assert out.get("code") == 0
+        except Exception as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    threads = [threading.Thread(target=run_one, args=(c,)) for c in clients]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errs
+    assert probe.peak >= 2, f"真实 MCPClient.call_raw 应允许并发在途, 实际 peak={probe.peak}"
+
+    closed = []
+    for c in clients:
+        orig_close = c.close
+        c.close = lambda _c=c, _orig=orig_close: (closed.append(_c), _orig())
+    col = pipeline.Collector(str(tmp_path / "raw"), cfg, ["pangolinfo"], log=lambda _: None)
+    from queue import SimpleQueue
+    col.client_pools = {"pangolinfo": SimpleQueue()}
+    for c in clients:
+        col.client_pools["pangolinfo"].put(c)
+    col.close()
+    assert len(closed) == 3

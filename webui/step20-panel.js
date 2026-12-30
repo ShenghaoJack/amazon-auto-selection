@@ -693,13 +693,6 @@
     $("s20WhPush")?.addEventListener("click", pushWebhookNow);
     $("s20WhPreview")?.addEventListener("click", previewExportJson);
     $("s20WhDownload")?.addEventListener("click", downloadExportJson);
-    $("s20RunStep")?.addEventListener("click", () => {
-      if (typeof window.selStep !== "undefined") window.selStep = 20;
-      if (typeof window.startRun === "function") {
-        if (typeof window.closeWorkbenchPanel === "function") window.closeWorkbenchPanel(true);
-        window.startRun("step");
-      }
-    });
     document.querySelectorAll("#secStep20 [data-s20-tab]").forEach(btn => {
       btn.addEventListener("click", () => {
         s20Tab = btn.dataset.s20Tab || "needs";

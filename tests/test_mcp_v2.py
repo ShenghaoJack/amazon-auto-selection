@@ -424,3 +424,53 @@ def test_mcp_key_gate_serializes_concurrent_categories(tmp_path, monkeypatch):
     assert len(timestamps) == 9
     gaps = [b - a for a, b in zip(timestamps, timestamps[1:])]
     assert all(g >= 0.045 for g in gaps)
+
+
+def test_mcp_key_pace_paces_dispatch_without_serializing_response(tmp_path, monkeypatch):
+    """_mcp_key_pace 保证发包最小间隔，但释放锁让慢响应可以并发在途。"""
+    import threading
+    import time as _time
+    from core.mcp import _mcp_key_pace
+
+    monkeypatch.setenv("PIPELINE_MCP_LOCK_DIR", str(tmp_path / "mcp_locks"))
+    dispatch_ts: list[float] = []
+    active = 0
+    max_active = 0
+    guard = threading.Lock()
+
+    def worker():
+        nonlocal active, max_active
+        _mcp_key_pace(SS_MCP_V2_URL, "pace-secret-key", min_interval=0.04)
+        with guard:
+            dispatch_ts.append(_time.monotonic())
+            active += 1
+            max_active = max(max_active, active)
+        _time.sleep(0.18)
+        with guard:
+            active -= 1
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    dispatch_ts.sort()
+    assert len(dispatch_ts) == 3
+    assert max_active >= 2, f"响应期间应允许并发在途, 实际 max_active={max_active}"
+    gaps = [b - a for a, b in zip(dispatch_ts, dispatch_ts[1:])]
+    assert all(g >= 0.03 for g in gaps)
+
+
+def test_mcp_client_clone_isolates_session_and_concurrent_flag():
+    base = _v2_client()
+    base._session_id = "sid-base"
+    assert base._allow_concurrent is False
+
+    cloned = base.clone(allow_concurrent=True)
+    assert cloned is not base
+    assert cloned._allow_concurrent is True
+    assert base._allow_concurrent is False
+    assert cloned._session_id is None
+    assert cloned._client is None
+    assert cloned._url() == base._url()

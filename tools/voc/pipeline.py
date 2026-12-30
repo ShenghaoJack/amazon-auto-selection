@@ -457,8 +457,28 @@ def resolve_pangolinfo_creds(config) -> tuple[str, str]:
     return url, key
 
 
+def _pango_http_timeout(config) -> float:
+    """Pangolinfo 单次 HTTP 超时：支持 10 页大请求，避免 25s 默认超时触发重复抓取。"""
+    raw = config.get("VOC_MCP_HTTP_TIMEOUT") if hasattr(config, "get") else None
+    if raw not in (None, ""):
+        try:
+            return max(25.0, min(120.0, float(raw)))
+        except (TypeError, ValueError):
+            pass
+    try:
+        total = float(config.get("VOC_MCP_TIMEOUT", 120) if hasattr(config, "get") else 120)
+    except (TypeError, ValueError):
+        total = 120.0
+    return max(25.0, min(60.0, total))
+
+
 def pango_client(config) -> MCPClient | None:
-    """构造 Pangolinfo 客户端; 凭据缺失返回 None(调用方退回卖家精灵)。"""
+    """构造 Pangolinfo 客户端; 凭据缺失返回 None(调用方退回卖家精灵)。
+
+    2026-12-30: 启用 allow_concurrent=True（走 _mcp_key_pace 发包节流，不再在等待响应期间
+    全局串行锁死 VOC_FETCH_WORKERS=4 并发池；限流退避由 SourceThrottle 统一控制），
+    并将单次 HTTP 超时放宽到默认 60s 以适配 10 页评论抓取。
+    """
     url, key = resolve_pangolinfo_creds(config)
     if not url or not key:
         return None
@@ -466,7 +486,9 @@ def pango_client(config) -> MCPClient | None:
     return MCPClient(Config({"PANGOLIN_MCP_URL": url, "PANGOLIN_MCP_KEY": key,
                              "DRY_RUN": bool(getattr(config, "dry_run", False))}),
                      url_key="PANGOLIN_MCP_URL", key_key="PANGOLIN_MCP_KEY",
-                     auth_header="Authorization", auth_scheme="Bearer ")
+                     auth_header="Authorization", auth_scheme="Bearer ",
+                     allow_concurrent=True,
+                     http_timeout=_pango_http_timeout(config))
 
 
 def ss_client(config) -> MCPClient:
@@ -773,6 +795,33 @@ class Collector:
     def all_sources_dead(self) -> bool:
         """所有数据源都已判定额度耗尽(主源+兜底源都用完) → 整体收尾, 不再空转。"""
         return self.sources_dead
+
+    def close(self) -> None:
+        """关闭采集池中所有 MCPClient 长连接，避免步骤 20 结束后残留闲置 socket。"""
+        seen: set[int] = set()
+        clients: list = []
+        pools = getattr(self, "client_pools", None)
+        if isinstance(pools, dict):
+            for q in pools.values():
+                while True:
+                    try:
+                        c = q.get_nowait()
+                    except Empty:
+                        break
+                    if c is not None and id(c) not in seen:
+                        seen.add(id(c))
+                        clients.append(c)
+        for c in (getattr(self, "pango", None), getattr(self, "ss", None)):
+            if c is not None and id(c) not in seen:
+                seen.add(id(c))
+                clients.append(c)
+        for c in clients:
+            fn = getattr(c, "close", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
 
     # ---------------- 单次请求
     def _tool(self, client, source, tool, arguments, *, context=None):
@@ -1527,51 +1576,55 @@ def run_voc(cat_dir: str, config, *, log=print, traffic_xlsx: str | None = None,
                ("; 已停止(%s)" % col.stopped_reason) if col.stopped_reason else ""))
 
     # ---- 3 归一化 + 去重
-    with tracker.stage("20.2"):
-        raw_rows = [r for s in ("pangolinfo", "sellersprite")
-                    for r in read_jsonl(col.rev_path[s])]
-        if not raw_rows:
-            raise RuntimeError("未采集到任何评论(父体 %d 个, 审计 %d 条) —— 检查凭据/ASIN/预算"
-                               % (len(parents), len(audit_rows)))
-        unique, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
-        semantic_rows = unique
-        asin_recovery = None
-        if hasattr(col, "completed_records"):
-            from tools.voc.asin_recovery import AsinRecovery
-            asin_recovery = AsinRecovery(col, out_dir, catalog, plan)
-            if asin_recovery.run(semantic_rows):
+    try:
+        with tracker.stage("20.2"):
+            raw_rows = [r for s in ("pangolinfo", "sellersprite")
+                        for r in read_jsonl(col.rev_path[s])]
+            if not raw_rows:
+                raise RuntimeError("未采集到任何评论(父体 %d 个, 审计 %d 条) —— 检查凭据/ASIN/预算"
+                                   % (len(parents), len(audit_rows)))
+            unique, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
+            semantic_rows = unique
+            asin_recovery = None
+            if hasattr(col, "completed_records"):
+                from tools.voc.asin_recovery import AsinRecovery
+                asin_recovery = AsinRecovery(col, out_dir, catalog, plan)
+                if asin_recovery.run(semantic_rows):
+                    raw_rows = [r for s in ("pangolinfo", "sellersprite") for r in read_jsonl(col.rev_path[s])]
+                    semantic_rows, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
+                asin_recovery.annotate(semantic_rows)
+                unique = semantic_rows
+            from tools.voc.identity import admit_reviews, write_admission
+            unique, excluded, admission_rows, admission = admit_reviews(unique, catalog, site)
+            write_admission(raw_dir, excluded, admission_rows, admission)
+            if ((not unique or attribution_repair_pending(raw_dir)) and hasattr(col, "repair_attribution")
+                    and col.repair_attribution(catalog, parents, pages_per_parent, star_mix)):
+                # Collection success does not imply identity success. Rebuild from raw
+                # receipts after the bounded, resumable primary-source identity repair.
                 raw_rows = [r for s in ("pangolinfo", "sellersprite") for r in read_jsonl(col.rev_path[s])]
                 semantic_rows, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
-            asin_recovery.annotate(semantic_rows)
-            unique = semantic_rows
-        from tools.voc.identity import admit_reviews, write_admission
-        unique, excluded, admission_rows, admission = admit_reviews(unique, catalog, site)
-        write_admission(raw_dir, excluded, admission_rows, admission)
-        if ((not unique or attribution_repair_pending(raw_dir)) and hasattr(col, "repair_attribution")
-                and col.repair_attribution(catalog, parents, pages_per_parent, star_mix)):
-            # Collection success does not imply identity success. Rebuild from raw
-            # receipts after the bounded, resumable primary-source identity repair.
-            raw_rows = [r for s in ("pangolinfo", "sellersprite") for r in read_jsonl(col.rev_path[s])]
-            semantic_rows, dedupe_stats, norm_rows, badges = normalize_and_dedupe(raw_rows, meta)
+                if asin_recovery is not None:
+                    asin_recovery.annotate(semantic_rows)
+                unique, excluded, admission_rows, admission = admit_reviews(semantic_rows, catalog, site)
+                write_admission(raw_dir, excluded, admission_rows, admission)
+                audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
             if asin_recovery is not None:
-                asin_recovery.annotate(semantic_rows)
-            unique, excluded, admission_rows, admission = admit_reviews(semantic_rows, catalog, site)
-            write_admission(raw_dir, excluded, admission_rows, admission)
-            audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
-        if asin_recovery is not None:
-            audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
-        dedupe_stats.update(step18_included=len(unique), step18_excluded=len(excluded))
-        dedupe_csv = write_dedupe_csv(os.path.join(out_dir, "去重审计.csv"),
-                                      dedupe_stats, norm_rows, semantic_rows, badges)
-        log("[VOC] 归一+去重: 原始 %d 行 → 唯一 %d 条(移除 %d, 跨源合并 %d); 质量标记: %s"
-            % (dedupe_stats["raw"], dedupe_stats["unique"], dedupe_stats["removed"],
-               dedupe_stats["cross_source_merges"], badges or "无"))
-        log("[VOC准入] 步骤18匹配%d条，排除%d条；排除项不进入方面提取或兼容标注" % (len(unique), len(excluded)))
-        if not unique:
-            dump_json(os.path.join(out_dir, "VOC流水线摘要.json"), {"status": "no_eligible_reviews", "unique_reviews": 0,
-                "raw_unique_reviews": len(semantic_rows), "admission_summary": admission,
-                "asin_recovery": asin_recovery.summary if asin_recovery else {}})
-            raise RuntimeError("步骤18准入后无可分析评论，已保存排除原因与原文，未调用模型")
+                audit_rows, col_stats = col.rebuild_audit(os.path.join(out_dir, "采集审计.csv"))
+            dedupe_stats.update(step18_included=len(unique), step18_excluded=len(excluded))
+            dedupe_csv = write_dedupe_csv(os.path.join(out_dir, "去重审计.csv"),
+                                          dedupe_stats, norm_rows, semantic_rows, badges)
+            log("[VOC] 归一+去重: 原始 %d 行 → 唯一 %d 条(移除 %d, 跨源合并 %d); 质量标记: %s"
+                % (dedupe_stats["raw"], dedupe_stats["unique"], dedupe_stats["removed"],
+                   dedupe_stats["cross_source_merges"], badges or "无"))
+            log("[VOC准入] 步骤18匹配%d条，排除%d条；排除项不进入方面提取或兼容标注" % (len(unique), len(excluded)))
+            if not unique:
+                dump_json(os.path.join(out_dir, "VOC流水线摘要.json"), {"status": "no_eligible_reviews", "unique_reviews": 0,
+                    "raw_unique_reviews": len(semantic_rows), "admission_summary": admission,
+                    "asin_recovery": asin_recovery.summary if asin_recovery else {}})
+                raise RuntimeError("步骤18准入后无可分析评论，已保存排除原因与原文，未调用模型")
+    finally:
+        if hasattr(col, "close"):
+            col.close()
 
     # ---- 4 标注 + 归一
     if bool(getattr(config, "dry_run", False)) or not str(config.get("LLM_API_KEY", "") or "").strip():

@@ -165,6 +165,17 @@ def _mcp_key_gate(url: str, key: str, *, min_interval: float = DEFAULT_MCP_MIN_I
                     pass
 
 
+def _mcp_key_pace(url: str, key: str, *, min_interval: float = DEFAULT_MCP_MIN_INTERVAL, wait_seconds: float = 300.0) -> None:
+    """跨进程+跨线程按 (MCP URL, Key) 控制发包最小间隔，但不把锁持续到整次 HTTP 响应返回。
+
+    用途：供 14.6 等只读趋势补查在受控并发(如 3 并发)下使用：
+      - 仍然共用 mcp-key-{digest}.lock / .ts，与 _mcp_key_gate 互相协调，不会突发并发打爆限流；
+      - 拿到发包许可并记录时间戳后立即释放锁，避免服务端 8~10s 慢查询把其他并发槽全部堵死。
+    """
+    with _mcp_key_gate(url, key, min_interval=min_interval, wait_seconds=wait_seconds):
+        return
+
+
 class MCPBusinessError(RuntimeError):
     """MCP 业务层错误(code != OK / isError)。
 
@@ -306,13 +317,17 @@ def normalize_ss_mcp_url(url: str) -> str:
 class MCPClient:
     def __init__(self, config: Config, *, url_key: str = "SS_MCP_URL",
                  key_key: str = "SS_MCP_KEY", auth_header: str = "secret-key",
-                 auth_scheme: str = ""):
+                 auth_scheme: str = "", allow_concurrent: bool = False,
+                 http_timeout: float | None = None):
         """MCP 客户端。
 
         默认指向卖家精灵 v2(SS_MCP_URL/SS_MCP_KEY + secret-key 头);
         通过 url_key/key_key/auth_header/auth_scheme 可指向其它 MCP 服务, 例如:
           MCPClient(cfg, url_key="PANGOLIN_MCP_URL", key_key="PANGOLIN_MCP_KEY",
                     auth_header="Authorization", auth_scheme="Bearer ")
+        allow_concurrent=True 时使用发包节流(_mcp_key_pace)替代全链路串行锁(_mcp_key_gate),
+        供多 worker 各自持有独立客户端/会话并发拉取只读接口;
+        http_timeout 可覆盖单次 HTTP 超时(默认 MCP_HTTP_TIMEOUT=25s, 如 Pangolinfo 10 页抓取可设 60s)。
         """
         self.config = config
         self._mock = MockMCP() if config.dry_run else None
@@ -322,6 +337,32 @@ class MCPClient:
         self._key_key = key_key
         self._auth_header = auth_header
         self._auth_scheme = auth_scheme
+        self._allow_concurrent = bool(allow_concurrent)
+        self._http_timeout = (
+            float(http_timeout)
+            if (http_timeout is not None and float(http_timeout) > 0)
+            else float(MCP_HTTP_TIMEOUT)
+        )
+
+    def clone(self, *, allow_concurrent: bool | None = None, http_timeout: float | None = None) -> "MCPClient":
+        """复制一个共享配置但拥有独立 HTTP 连接与 MCP 会话的新客户端(线程隔离用)。"""
+        return MCPClient(
+            self.config,
+            url_key=self._url_key,
+            key_key=self._key_key,
+            auth_header=self._auth_header,
+            auth_scheme=self._auth_scheme,
+            allow_concurrent=self._allow_concurrent if allow_concurrent is None else bool(allow_concurrent),
+            http_timeout=self._http_timeout if http_timeout is None else float(http_timeout),
+        )
+
+    def _post_with_gate(self, url: str, key: str, body: dict) -> httpx.Response:
+        """按客户端模式选择全链路串行门控(_mcp_key_gate)或发包节流(_mcp_key_pace)。"""
+        if self._allow_concurrent:
+            _mcp_key_pace(url, key)
+            return self._http().post(url, headers=self._headers(), json=body)
+        with _mcp_key_gate(url, key):
+            return self._http().post(url, headers=self._headers(), json=body)
 
     def _url(self) -> str:
         url = str(self.config.get(self._url_key, "") or "").strip()
@@ -345,7 +386,7 @@ class MCPClient:
           按 5%/次算, N=20 时"至少失败一次"的概率约 87% —— 这就是"总是连接不上"的由来。
         """
         if self._client is None:
-            self._client = httpx.Client(timeout=MCP_HTTP_TIMEOUT)
+            self._client = httpx.Client(timeout=self._http_timeout)
         return self._client
 
     def _reset_connection(self, reason: str = "") -> None:
@@ -395,15 +436,21 @@ class MCPClient:
         last: Exception | None = None
         for attempt in range(tries):
             try:
-                with _mcp_key_gate(url, key):
-                    resp = self._http().post(url, headers=self._headers(), json=body)
+                resp = self._post_with_gate(url, key, body)
                 resp.raise_for_status()
                 return resp
             except httpx.HTTPStatusError as exc:
-                if 400 <= exc.response.status_code < 500:
-                    raise                       # 4xx: 参数/鉴权问题, 重试没意义
+                status_code = exc.response.status_code if exc.response is not None else 0
+                if 400 <= status_code < 500 and status_code != 429:
+                    raise                       # 非 429 的 4xx: 参数/鉴权问题, 重试没意义
                 last = exc
-                self._reset_connection(f"HTTP {exc.response.status_code}")
+                self._reset_connection(f"HTTP {status_code}")
+                if attempt < tries - 1:
+                    wait = (5 + attempt * 5) if status_code == 429 else (2 + attempt * 3)
+                    _mcp_log(f"{what} 第 {attempt + 1}/{tries} 次失败(HTTP {status_code}: "
+                             f"{str(last)[:120]}), {wait}s 后重试")
+                    time.sleep(wait)
+                continue
             except (httpx.HTTPError, OSError) as exc:
                 last = exc                      # 连接/SSL/超时等瞬时错误
                 self._reset_connection(type(exc).__name__)
@@ -488,8 +535,7 @@ class MCPClient:
                     "params": {"name": tool, "arguments": arguments},
                     "id": 2,
                 }
-                with _mcp_key_gate(url, key):
-                    resp = self._http().post(url, headers=self._headers(), json=body)
+                resp = self._post_with_gate(url, key, body)
                 last_status = getattr(resp, "status_code", None)
                 resp.raise_for_status()
                 data = parse_mcp_json(resp)
@@ -613,8 +659,7 @@ class MCPClient:
                 self._initialize()
                 body = {"jsonrpc": "2.0", "method": "tools/call",
                         "params": {"name": tool, "arguments": arguments}, "id": 2}
-                with _mcp_key_gate(url, key):
-                    resp = self._http().post(url, headers=self._headers(), json=body)
+                resp = self._post_with_gate(url, key, body)
                 last_status = getattr(resp, "status_code", None)
                 resp.raise_for_status()
                 data = parse_mcp_json(resp)
@@ -630,12 +675,22 @@ class MCPClient:
                     attempts=used_attempts, cat=cat_name, status_code=last_status,
                 )
                 return payload if isinstance(payload, dict) else {"code": None, "data": payload}
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 0
+                last_status = status_code
+                body_preview = (exc.response.text or "")[:120] if exc.response is not None else ""
+                last_err = f"HTTPStatusError({status_code}): {body_preview or str(exc)[:120]}"
+                self._reset_connection(f"HTTP {status_code}")
+                if attempt < retries - 1:
+                    wait = (5 + attempt * 5) if status_code == 429 else (2 + attempt * 3)
+                    if status_code == 429:
+                        _mcp_log(f"{tool} 命中 HTTP 429 限流，{wait}s 后重试({attempt + 1}/{retries})")
+                    time.sleep(wait)
             except (httpx.HTTPError, OSError) as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
-                    last_status = exc.response.status_code
                 last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
                 self._reset_connection(type(exc).__name__)
-                time.sleep(2 + attempt * 3)
+                if attempt < retries - 1:
+                    time.sleep(2 + attempt * 3)
             except RuntimeError as exc:
                 _record_mcp_call(
                     endpoint=url, tool=tool, ok=False,

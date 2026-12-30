@@ -28,7 +28,10 @@ from tools.brand_monthly_split.s14_5_traffic import (
     extract_parents_by_month,
     run_monthly_traffic_merge,
 )
-from tools.brand_monthly_split.s14_6_estimate import run_plan_e_estimation
+from tools.brand_monthly_split.s14_6_estimate import (
+    _resolve_parent_sales_concurrency,
+    run_plan_e_estimation,
+)
 
 
 class _MainLoggerBridge:
@@ -553,6 +556,7 @@ def run_isolated_pipeline(
                     enrichment=enrichment,
                     site=site,
                     provider=_ctx().mcp().call_raw if fresh else None,
+                    parent_sales_concurrency=_resolve_parent_sales_concurrency() if fresh else 1,
                     min_monthly_sales=min_sales,
                     log=step_log,
                 )
