@@ -40,16 +40,13 @@ BORDER_CELL = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
 BORDER_GROUP_LEFT = Border(left=_SEP, right=_THIN, top=_THIN, bottom=_THIN)
 
 DECISION_SHORT = {
-    "必备·锁定方案": ("必备·锁定", FILL_GREEN),
-    "小样本必备·锁定方案": ("小样本必备·锁定", FILL_GREEN),
-    "必备·多方案可选": ("必备·多方案", FILL_CYAN),
-    "小样本必备·多方案可选": ("小样本必备·多方案", FILL_CYAN),
+    "必备方案": ("必备", FILL_GREEN),
     "基础候选": ("基础候选", FILL_BLUE),
     "主流规格带": ("主流规格带", FILL_PURPLE),
     "可选": ("可选", FILL_BLUE),
     "差异": ("差异", FILL_YELLOW),
-    "描述或缺少正例": ("不涉及", FILL_GRAY),
-    "缺老品基线": ("缺老品", FILL_GRAY),
+    "不适用": ("不适用", FILL_GRAY),
+    "无数据": ("无数据", FILL_GRAY),
 }
 
 LEVEL_RANK = {
@@ -231,8 +228,8 @@ def _export_architecture(book: Workbook, data: dict, sub_order: list[str]):
         "产品细分类型",
         "分龄样本",
         "维度",
-        "必备·锁定方案(≥80%)",
-        "必备·多方案可选(≥80%)",
+        "必备方案·固定值",
+        "必备方案·多方案",
         "基础候选(60–79%)",
         "主流规格带",
         "关联新品与属性差异",
@@ -459,8 +456,8 @@ def _export_coverage_pivot(book: Workbook, data: dict, sub_order: list[str]):
                 details.extend([None] * len(detail_fields))
             else:
                 old, new = rec.get("old", {}), rec.get("new", {})
-                o_rate = old.get("rate") if old.get("known") != 0 else None
-                n_rate = new.get("rate") if new.get("known") != 0 else None
+                o_rate = None if old.get("no_data") else (old.get("rate") if old.get("known") != 0 else None)
+                n_rate = None if new.get("no_data") else (new.get("rate") if new.get("known") != 0 else None)
                 top = old.get("top")
                 details.extend([_known_rate(old), _known_rate(new), _safe_val(top),
                                 old.get("top_brands") if top else None, old.get("top_families") if top else None])

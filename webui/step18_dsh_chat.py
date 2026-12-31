@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import re
+import signal
 import shutil
 import subprocess
 import time
@@ -39,6 +40,9 @@ _DSH_CHAT_FILENAME = "dsh_chat.json"
 _DSH_EVIDENCE_FILENAME = "dsh_context_evidence.json"
 _MAX_CHAT_HISTORY = 40
 _MAX_INLINE_EVIDENCE_ROWS = 20
+DEFAULT_DSH_CLI_TIMEOUT = 600.0
+_DSH_CLI_TIMEOUT_MIN = 30.0
+_DSH_CLI_TIMEOUT_MAX = 3600.0
 
 _TEXT_INPUT_KEYS = (
     "标题",
@@ -208,35 +212,108 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _resolve_dsh_timeout(
+    timeout: float | None = None,
+    config_values: dict | None = None,
+) -> float:
+    """Resolve DeepSeek CLI timeout (default 600s; config/env DSH_CLI_TIMEOUT; clamped 30~3600s)."""
+    raw: Any = timeout
+    if raw is None and isinstance(config_values, dict):
+        raw = config_values.get("DSH_CLI_TIMEOUT")
+    if raw is None or str(raw).strip() == "":
+        raw = os.environ.get("DSH_CLI_TIMEOUT")
+    if raw is None or str(raw).strip() == "":
+        raw = DEFAULT_DSH_CLI_TIMEOUT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = DEFAULT_DSH_CLI_TIMEOUT
+    if value <= 0:
+        value = DEFAULT_DSH_CLI_TIMEOUT
+    return max(_DSH_CLI_TIMEOUT_MIN, min(_DSH_CLI_TIMEOUT_MAX, value))
+
+
+def _kill_process_tree(proc: Any) -> None:
+    """Best-effort kill of the CLI wrapper and all child processes (Windows .cmd -> node)."""
+    if proc is None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def invoke_dsh(
     prompt: str,
     *,
     session_id: str | None = None,
     cwd: str | Path | None = None,
-    timeout: int = 240,
+    timeout: float | None = None,
     config_values: dict | None = None,
 ) -> dict[str, Any]:
     """Run DeepSeek Harness CLI in headless JSON mode and return parsed result."""
     exe = find_dsh_executable(config_values)
+    eff_timeout = _resolve_dsh_timeout(timeout, config_values)
     cmd = [exe, "--profile", "headless", "--json", "--approval-policy", "never"]
     if session_id:
         cmd.extend(["--session-id", str(session_id)])
     cmd.append("-")
 
-    proc = subprocess.run(
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "cwd": str(cwd) if cwd else None,
+        "shell": False,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
         cmd,
-        input=prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        cwd=str(cwd) if cwd else None,
-        timeout=timeout,
-        shell=False,
+        **popen_kwargs,
     )
-    parsed = parse_dsh_ndjson(proc.stdout or "")
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=eff_timeout)
+    except subprocess.TimeoutExpired as exc:
+        partial = exc.output or exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", "replace")
+        _kill_process_tree(proc)
+        try:
+            tail_out, tail_err = proc.communicate(timeout=5)
+        except Exception:
+            tail_out, tail_err = "", ""
+        tail = str(tail_err or tail_out or partial or "").strip()[-400:]
+        msg = (
+            f"DeepSeek CLI 执行超时（{eff_timeout:g}秒），已终止本次调用进程。"
+            "可重试；若旧会话连续超时，请点「新建会话」后再试；"
+            "也可通过 DSH_CLI_TIMEOUT 调大超时时间。"
+        )
+        if tail:
+            msg += f" 输出尾部：{tail}"
+        raise RuntimeError(msg) from None
+    parsed = parse_dsh_ndjson(stdout or "")
     if proc.returncode != 0 and not parsed["text"]:
-        err_detail = (proc.stderr or proc.stdout or "").strip()[-600:]
+        err_detail = (stderr or stdout or "").strip()[-600:]
         raise RuntimeError(f"DeepSeek Harness CLI 执行失败（exit={proc.returncode}）：{err_detail}")
     if parsed["errors"] and not parsed["text"]:
         raise RuntimeError("；".join(parsed["errors"]))

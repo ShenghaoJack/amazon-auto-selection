@@ -170,6 +170,7 @@
   function renderFilters(sl) {
     const bar = $("s20FilterBar");
     if (!bar) return;
+    if (s20Tab === "discovery") { bar.innerHTML = ""; return; }
     if (s20Tab === "subtypes") {
       bar.innerHTML = `<input id="s20SearchInp" type="search" placeholder="搜索细分产品类型 / 产品类型 / Top 痛点或好评小类…" value="${esc(s20Search)}" style="flex:1;min-width:240px">`;
       $("s20SearchInp")?.addEventListener("input", e => { s20Search = e.target.value.trim().toLowerCase(); renderPane(); });
@@ -413,6 +414,11 @@
     document.querySelectorAll("#secStep20 [data-s20-tab]").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.s20Tab === s20Tab);
     });
+    if (s20Tab === "discovery") {
+      window.Step20Discovery.render(body, s20LoadedFile, s20SelectedSubtype);
+      return;
+    }
+    window.Step20Discovery.cancel();
     if (s20Tab === "needs") body.innerHTML = renderNeeds(sl);
     else if (s20Tab === "subcategories") body.innerHTML = renderSubcategories(sl);
     else if (s20Tab === "categories") {
@@ -685,6 +691,7 @@
   }
 
   function reset() {
+    window.Step20Discovery.reset();
     s20Data = null;
     s20SelectedSubtype = "__ALL__";
     s20CatFilter = "";

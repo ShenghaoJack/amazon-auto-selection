@@ -3900,6 +3900,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send_file(p, INTEGRATED_DOWNLOADS[kind][1].format(cat=cat))
 
+    def _api_step20_discovery(self, q):
+        from core.category_config import SITE_TO_MARKET
+        from tools.voc.discovery_view import discovery_page
+        cfg = self._status_cfg(q.get("file", [None])[0])
+        cat = safe_cat_name(str(cfg.get("CAT") or ""))
+        self._require_cat(cat)
+        root = cat_root_dir(cat, str(cfg.get("DATA_ROOT") or "data"))
+        market = cfg.get("MARKET") or SITE_TO_MARKET.get(cfg.get("SITE"))
+        return discovery_page(root, {key: values[0] for key, values in q.items() if values}, market)
+
     def _api_step20_voc(self, q) -> dict:
         """GET /api/step20-voc?file=…&cat=… → 返回步骤20 VOC 痛点/好评/Need 结构化数据。"""
         cat_param = str(q.get("cat", [""])[0] or "").strip()
@@ -4764,6 +4774,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_step19_summary({k: v[0] for k, v in q.items()}))
             elif path == "/api/step19-export-html":
                 self._api_step19_export_html(q)
+            elif path == "/api/step20-voc/discovery":
+                self._json(self._api_step20_discovery(q))
             elif path == "/api/step20-voc":
                 self._json(self._api_step20_voc(q))
             elif path == "/api/step20-voc/export":
@@ -4801,7 +4813,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_attr_spec(q))
             elif path == "/api/attr-spec/dsh-chat":
                 self._json(self._api_attr_spec_dsh_chat_get(q))
-            elif path in ("/step18-panel.js", "/step18-panel.css", "/step19-summary.js", "/step19-summary.css", "/step20-panel.js"):
+            elif path in ("/step18-panel.js", "/step18-panel.css", "/step19-summary.js", "/step19-summary.css", "/step20-panel.js", "/step20-discovery.js"):
                 asset = WEBUI_DIR / path.lstrip("/")
                 self._send(200, asset.read_bytes(), "text/javascript; charset=utf-8" if path.endswith(".js") else "text/css; charset=utf-8")
             elif path == "/api/std-workspace":

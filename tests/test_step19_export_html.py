@@ -77,7 +77,7 @@ def _sample_innovation_payload() -> dict:
                 "top_families": 6,
                 "all_brands": 5,
                 "all_families": 9,
-                "decision": "必备·锁定方案",
+        "decision": "必备方案",
                 "value_dist": [{"val": "水龙头式", "n": 8}, {"val": "涌泉式", "n": 4}],
             }
         ],
@@ -290,7 +290,7 @@ def test_build_step19_panel_html_escapes_script_and_renders_offline():
         page.locator('[data-s19-tab="cov"]').click()
         assert page.locator("#s19PaneCov").is_visible()
         assert "出水模式" in page.locator("#s19PaneCov").inner_text()
-        assert "必备·锁定方案" in page.locator("#s19PaneCov").inner_text()
+        assert "必备方案" in page.locator("#s19PaneCov").inner_text()
         page.locator('[data-s19-tab="newperf"]').click()
         assert page.locator("#s19PaneNewperf").is_visible()
         assert "B0TEST0001" in page.locator("#s19PaneNewperf").inner_text()

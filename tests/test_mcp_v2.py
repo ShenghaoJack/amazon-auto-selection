@@ -474,3 +474,57 @@ def test_mcp_client_clone_isolates_session_and_concurrent_flag():
     assert cloned._session_id is None
     assert cloned._client is None
     assert cloned._url() == base._url()
+
+    paced = base.clone(allow_concurrent=True, min_interval=1.58)
+    assert paced._min_interval == 1.58
+    assert base._min_interval is None
+
+
+def test_mcp_429_sets_shared_cooldown_and_keeps_session(tmp_path, monkeypatch):
+    """HTTP 429 优先解析 Retry-After、设置同 Key 共享冷却，且不无谓清空已有 Mcp-Session-Id 重复握手。"""
+    import httpx
+    from core.mcp import _mcp_key_wait_cooldown, _parse_retry_after
+
+    monkeypatch.setenv("PIPELINE_MCP_LOCK_DIR", str(tmp_path / "mcp_locks"))
+    client = _v2_client()
+    client._session_id = "sid-keep"
+
+    slept: list[float] = []
+    monkeypatch.setattr("core.mcp.time.sleep", lambda s: slept.append(float(s)))
+
+    attempts = {"n": 0}
+
+    class _Resp:
+        def __init__(self, status=200, headers=None, payload=None):
+            self.status_code = status
+            self.headers = headers or {}
+            self.text = ""
+            self._payload = payload or {}
+            self.request = httpx.Request("POST", SS_MCP_V2_URL)
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("429", request=self.request, response=self)
+
+        def json(self):
+            return self._payload
+
+    assert _parse_retry_after(_Resp(429, headers={"Retry-After": "12"})) == 12.0
+    assert _parse_retry_after(_Resp(429, headers={})) is None
+
+    def fake_post(self, url, headers=None, json=None):  # noqa: A002
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return _Resp(429, headers={"Retry-After": "7"})
+        return _Resp(200, payload={"result": {"content": [{"type": "text", "text": '{"series": {}}'}]}})
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    out = client.call_raw("asin_sales_trend", {"asin": "B000000001"}, retries=3)
+    assert out == {"series": {}}
+    assert client._session_id == "sid-keep", "HTTP 429 不应丢弃有效会话触发额外 initialize"
+    assert any(abs(s - 7.0) < 0.01 for s in slept), f"应按 Retry-After=7 冷却，实际 slept={slept}"
+
+    # 共享冷却应被同 Key 后续检查感知到
+    slept.clear()
+    _mcp_key_wait_cooldown(SS_MCP_V2_URL, "test-key")
+    assert any(s > 0 for s in slept)

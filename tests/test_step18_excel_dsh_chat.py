@@ -12,13 +12,16 @@ from tools.attr_stability.spec_io import commit_attr_spec, make_annotation_contr
 from tools.attr_stability.step18_workspace import Workspace
 from webui.step18_api import get_grid_payload, job_status, start_dsh_chat
 from webui.step18_dsh_chat import (
+    DEFAULT_DSH_CLI_TIMEOUT,
     _build_dsh_prompt,
+    _resolve_dsh_timeout,
     apply_cell_edit,
     asin_url,
     build_grid_payload,
     compile_dsh_proposal,
     extract_json_object,
     infer_market,
+    invoke_dsh,
     load_dsh_chat_state,
     parse_dsh_ndjson,
     reset_dsh_chat,
@@ -1452,6 +1455,98 @@ def test_step18_rename_attribute_preserves_order_values_and_supports_rollback(tm
     assert [a["name"] for a in rolled["attributes"]] == orig_order
     assert [r["attributes"]["材质"]["value"] for r in rolled["rows"]] == orig_vals
 
+
+def test_dsh_cli_timeout_resolution_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv("DSH_CLI_TIMEOUT", raising=False)
+    assert DEFAULT_DSH_CLI_TIMEOUT == 600.0
+    assert _resolve_dsh_timeout() == 600.0
+    assert _resolve_dsh_timeout(config_values={"DSH_CLI_TIMEOUT": 120}) == 120.0
+    monkeypatch.setenv("DSH_CLI_TIMEOUT", "300")
+    assert _resolve_dsh_timeout(config_values={}) == 300.0
+    assert _resolve_dsh_timeout(timeout=90, config_values={"DSH_CLI_TIMEOUT": 120}) == 90.0
+    assert _resolve_dsh_timeout(timeout=1) == 30.0
+    assert _resolve_dsh_timeout(timeout=99999) == 3600.0
+    assert _resolve_dsh_timeout(timeout="bad") == 600.0
+
+
+def test_invoke_dsh_timeout_kills_process_tree_and_reports_chinese_error(monkeypatch):
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    mod = __import__("webui.step18_dsh_chat", fromlist=["invoke_dsh"])
+    monkeypatch.setattr(mod, "find_dsh_executable", lambda *a, **k: "dsh.cmd")
+
+    class FakeProc:
+        pid = 43210
+        returncode = None
+
+        def __init__(self):
+            self.communicate_calls = 0
+            self.killed = False
+
+        def communicate(self, input=None, timeout=None):
+            self.communicate_calls += 1
+            if self.communicate_calls == 1:
+                raise subprocess.TimeoutExpired("dsh.cmd", timeout, output="partial-out", stderr="partial-err")
+            return ("partial-out", "partial-err")
+
+        def kill(self):
+            self.killed = True
+
+    fake_proc = FakeProc()
+    calls = {}
+
+    def fake_popen(cmd, **kwargs):
+        calls["cmd"] = cmd
+        calls["kwargs"] = kwargs
+        return fake_proc
+
+    def fake_run(cmd, **kwargs):
+        calls["kill_cmd"] = cmd
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError) as exc_info:
+        invoke_dsh("hello", timeout=45, cwd=".")
+    msg = str(exc_info.value)
+    assert "DeepSeek CLI 执行超时（45秒）" in msg
+    assert "已终止本次调用进程" in msg
+    assert "新建会话" in msg and "DSH_CLI_TIMEOUT" in msg
+    assert "输出尾部" in msg and "partial-err" in msg
+    assert "Command '" not in msg and "timed out after" not in msg
+    assert fake_proc.communicate_calls == 2
+    if os.name == "nt":
+        assert calls["kill_cmd"][:2] == ["taskkill", "/PID"]
+        assert calls["kill_cmd"][-2:] == ["/T", "/F"]
+    else:
+        assert fake_proc.killed or calls.get("kill_cmd")
+
+
+def test_invoke_dsh_uses_config_timeout_and_parses_ndjson(monkeypatch):
+    mod = __import__("webui.step18_dsh_chat", fromlist=["invoke_dsh"])
+    monkeypatch.setattr(mod, "find_dsh_executable", lambda *a, **k: "dsh.cmd")
+    monkeypatch.delenv("DSH_CLI_TIMEOUT", raising=False)
+    captured = {}
+    ndjson = (
+        '{"type":"session","sessionId":"session-ok"}\n'
+        '{"type":"final","sessionId":"session-ok","reason":{"kind":"completed"},"text":"ok"}\n'
+    )
+
+    class OkProc:
+        pid = 1
+        returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            captured["input"] = input
+            captured["timeout"] = timeout
+            return (ndjson, "")
+
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **kwargs: OkProc())
+    out = invoke_dsh("prompt", config_values={"DSH_CLI_TIMEOUT": 123})
+    assert captured == {"input": "prompt", "timeout": 123.0}
+    assert out["session_id"] == "session-ok" and out["text"] == "ok"
 
 
 

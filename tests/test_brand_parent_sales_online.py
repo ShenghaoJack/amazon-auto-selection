@@ -210,9 +210,10 @@ def test_concurrent_parent_sales_fetch_and_429_downgrade(tmp_path, monkeypatch):
 
 
 def test_concurrent_mcp_client_clones_and_closes_worker_sessions(tmp_path, monkeypatch):
-    """传入真实 MCPClient.call_raw 且并发 > 1 时，自动为工作线程克隆 allow_concurrent=True 会话并收尾关闭。"""
+    """传入真实 MCPClient.call_raw 且并发 > 1 时，自动为工作线程克隆 allow_concurrent=True 且带平滑限速间隔的会话并收尾关闭。"""
     from core.config import Config
     from core.mcp import MCPClient
+    from tools.brand_monthly_split.s14_6_estimate import DEFAULT_PARENT_SALES_MIN_INTERVAL
 
     base = MCPClient(Config({
         "DRY_RUN": False, "SITE": "美国",
@@ -222,8 +223,8 @@ def test_concurrent_mcp_client_clones_and_closes_worker_sessions(tmp_path, monke
     closed: list[MCPClient] = []
     orig_clone = MCPClient.clone
 
-    def tracked_clone(self, *, allow_concurrent=None):
-        c = orig_clone(self, allow_concurrent=allow_concurrent)
+    def tracked_clone(self, *, allow_concurrent=None, http_timeout=None, min_interval=None):
+        c = orig_clone(self, allow_concurrent=allow_concurrent, http_timeout=http_timeout, min_interval=min_interval)
         created.append(c)
 
         def fake_call_raw(tool, args, retries=5):
@@ -237,9 +238,12 @@ def test_concurrent_mcp_client_clones_and_closes_worker_sessions(tmp_path, monke
         return c
 
     monkeypatch.setattr(MCPClient, "clone", tracked_clone)
+    logs: list[str] = []
     periods = {"2026-03": {f"P{i}": _family(f"X{i}") for i in range(4)}}
-    got = _run(tmp_path, periods, base.call_raw, parent_sales_concurrency=3)
+    got = _run(tmp_path, periods, base.call_raw, parent_sales_concurrency=3, log=logs.append)
     assert all(got[("2026-03", f"X{i}")] == 15 for i in range(4))
     assert len(created) >= 1
     assert all(c._allow_concurrent is True for c in created)
+    assert all(c._min_interval == DEFAULT_PARENT_SALES_MIN_INTERVAL for c in created)
+    assert any("平滑限速=1.58s(约38次/分)" in m for m in logs)
     assert len(closed) == len(created)

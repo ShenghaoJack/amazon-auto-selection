@@ -36,6 +36,7 @@ from .run_lock import _try_lock, _unlock
 
 _MCP_LOCK_DIR = Path(__file__).resolve().parent.parent / "data" / ".locks"
 _MCP_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_MCP_COOLDOWN_UNTIL: dict[str, float] = {}
 _MCP_THREAD_LOCKS_GUARD = threading.Lock()
 DEFAULT_MCP_MIN_INTERVAL = 0.25
 
@@ -163,6 +164,72 @@ def _mcp_key_gate(url: str, key: str, *, min_interval: float = DEFAULT_MCP_MIN_I
                     fh.close()
                 except OSError:
                     pass
+
+
+def _mcp_key_digest(url: str, key: str) -> str:
+    token = f"{url}|{key or 'anon'}"
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_retry_after(resp: Any) -> float | None:
+    """从 HTTP 429 响应头解析 Retry-After 秒数(范围 1~120s)，无合法值返回 None。"""
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw in (None, ""):
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if val <= 0 or val != val:
+        return None
+    return max(1.0, min(120.0, val))
+
+
+def _mcp_key_set_cooldown(url: str, key: str, seconds: float) -> None:
+    """收到 HTTP 429 时为同 (MCP URL, Key) 设置跨线程+跨进程共享冷却截止时刻。"""
+    sec = max(0.0, min(120.0, float(seconds or 0.0)))
+    if sec <= 0:
+        return
+    digest = _mcp_key_digest(url, key)
+    until = time.time() + sec
+    with _MCP_THREAD_LOCKS_GUARD:
+        if until > _MCP_COOLDOWN_UNTIL.get(digest, 0.0):
+            _MCP_COOLDOWN_UNTIL[digest] = until
+    try:
+        ldir = _mcp_lock_dir()
+        ldir.mkdir(parents=True, exist_ok=True)
+        cd_file = ldir / f"mcp-key-{digest}.cooldown"
+        prev = 0.0
+        if cd_file.is_file():
+            try:
+                prev = float(cd_file.read_text(encoding="utf-8").strip() or 0.0)
+            except (OSError, ValueError):
+                prev = 0.0
+        if until > prev:
+            cd_file.write_text(f"{until:.6f}", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _mcp_key_wait_cooldown(url: str, key: str) -> None:
+    """发包前检查同 (MCP URL, Key) 是否有共享 429 冷却，有则等待至冷却结束再发。"""
+    digest = _mcp_key_digest(url, key)
+    with _MCP_THREAD_LOCKS_GUARD:
+        until = _MCP_COOLDOWN_UNTIL.get(digest, 0.0)
+    try:
+        cd_file = _mcp_lock_dir() / f"mcp-key-{digest}.cooldown"
+        if cd_file.is_file():
+            f_until = float(cd_file.read_text(encoding="utf-8").strip() or 0.0)
+            if f_until > until:
+                until = f_until
+    except (OSError, ValueError):
+        pass
+    gap = until - time.time()
+    if 0 < gap <= 120.0:
+        time.sleep(gap)
 
 
 def _mcp_key_pace(url: str, key: str, *, min_interval: float = DEFAULT_MCP_MIN_INTERVAL, wait_seconds: float = 300.0) -> None:
@@ -318,7 +385,8 @@ class MCPClient:
     def __init__(self, config: Config, *, url_key: str = "SS_MCP_URL",
                  key_key: str = "SS_MCP_KEY", auth_header: str = "secret-key",
                  auth_scheme: str = "", allow_concurrent: bool = False,
-                 http_timeout: float | None = None):
+                 http_timeout: float | None = None,
+                 min_interval: float | None = None):
         """MCP 客户端。
 
         默认指向卖家精灵 v2(SS_MCP_URL/SS_MCP_KEY + secret-key 头);
@@ -327,7 +395,8 @@ class MCPClient:
                     auth_header="Authorization", auth_scheme="Bearer ")
         allow_concurrent=True 时使用发包节流(_mcp_key_pace)替代全链路串行锁(_mcp_key_gate),
         供多 worker 各自持有独立客户端/会话并发拉取只读接口;
-        http_timeout 可覆盖单次 HTTP 超时(默认 MCP_HTTP_TIMEOUT=25s, 如 Pangolinfo 10 页抓取可设 60s)。
+        http_timeout 可覆盖单次 HTTP 超时(默认 MCP_HTTP_TIMEOUT=25s, 如 Pangolinfo 10 页抓取可设 60s);
+        min_interval 可覆盖同 Key 发包最小间隔(默认 DEFAULT_MCP_MIN_INTERVAL=0.25s, 如 14.6 平滑控速 1.58s)。
         """
         self.config = config
         self._mock = MockMCP() if config.dry_run else None
@@ -343,8 +412,17 @@ class MCPClient:
             if (http_timeout is not None and float(http_timeout) > 0)
             else float(MCP_HTTP_TIMEOUT)
         )
+        self._min_interval: float | None = (
+            max(0.0, float(min_interval)) if min_interval is not None else None
+        )
 
-    def clone(self, *, allow_concurrent: bool | None = None, http_timeout: float | None = None) -> "MCPClient":
+    def clone(
+        self,
+        *,
+        allow_concurrent: bool | None = None,
+        http_timeout: float | None = None,
+        min_interval: float | None = None,
+    ) -> "MCPClient":
         """复制一个共享配置但拥有独立 HTTP 连接与 MCP 会话的新客户端(线程隔离用)。"""
         return MCPClient(
             self.config,
@@ -354,14 +432,17 @@ class MCPClient:
             auth_scheme=self._auth_scheme,
             allow_concurrent=self._allow_concurrent if allow_concurrent is None else bool(allow_concurrent),
             http_timeout=self._http_timeout if http_timeout is None else float(http_timeout),
+            min_interval=self._min_interval if min_interval is None else float(min_interval),
         )
 
     def _post_with_gate(self, url: str, key: str, body: dict) -> httpx.Response:
-        """按客户端模式选择全链路串行门控(_mcp_key_gate)或发包节流(_mcp_key_pace)。"""
+        """按客户端模式选择全链路串行门控(_mcp_key_gate)或发包节流(_mcp_key_pace)，发包前先遵守共享 429 冷却。"""
+        _mcp_key_wait_cooldown(url, key)
+        interval = self._min_interval if self._min_interval is not None else DEFAULT_MCP_MIN_INTERVAL
         if self._allow_concurrent:
-            _mcp_key_pace(url, key)
+            _mcp_key_pace(url, key, min_interval=interval)
             return self._http().post(url, headers=self._headers(), json=body)
-        with _mcp_key_gate(url, key):
+        with _mcp_key_gate(url, key, min_interval=interval):
             return self._http().post(url, headers=self._headers(), json=body)
 
     def _url(self) -> str:
@@ -444,11 +525,16 @@ class MCPClient:
                 if 400 <= status_code < 500 and status_code != 429:
                     raise                       # 非 429 的 4xx: 参数/鉴权问题, 重试没意义
                 last = exc
-                self._reset_connection(f"HTTP {status_code}")
+                if status_code != 429:
+                    self._reset_connection(f"HTTP {status_code}")
                 if attempt < tries - 1:
-                    wait = (5 + attempt * 5) if status_code == 429 else (2 + attempt * 3)
+                    if status_code == 429:
+                        wait = _parse_retry_after(exc.response) or (5 + attempt * 5)
+                        _mcp_key_set_cooldown(url, key, wait)
+                    else:
+                        wait = 2 + attempt * 3
                     _mcp_log(f"{what} 第 {attempt + 1}/{tries} 次失败(HTTP {status_code}: "
-                             f"{str(last)[:120]}), {wait}s 后重试")
+                             f"{str(last)[:120]}), {wait:g}s 后重试")
                     time.sleep(wait)
                 continue
             except (httpx.HTTPError, OSError) as exc:
@@ -573,11 +659,16 @@ class MCPClient:
                 last_status = status_code
                 body_preview = (exc.response.text or "")[:120] if exc.response is not None else ""
                 last_err = f"HTTPStatusError({status_code}): {body_preview or str(exc)[:120]}"
-                self._reset_connection(f"HTTP {status_code}")
-                if status_code == 429:
-                    time.sleep(5 + attempt * 5)
-                else:
-                    time.sleep(2 + attempt * 3)
+                if status_code != 429:
+                    self._reset_connection(f"HTTP {status_code}")
+                if attempt < retries - 1:
+                    if status_code == 429:
+                        wait = _parse_retry_after(exc.response) or (5 + attempt * 5)
+                        _mcp_key_set_cooldown(url, key, wait)
+                        _mcp_log(f"{tool} 命中 HTTP 429 限流，同 Key 共享冷却 {wait:g}s 后重试({attempt + 1}/{retries})")
+                        time.sleep(wait)
+                    else:
+                        time.sleep(2 + attempt * 3)
             except (httpx.HTTPError, OSError) as exc:
                 last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
                 # 连接类错误(含 SSL EOF/超时/长连接被服务端关掉/会话失效的 4xx/429):
@@ -680,12 +771,16 @@ class MCPClient:
                 last_status = status_code
                 body_preview = (exc.response.text or "")[:120] if exc.response is not None else ""
                 last_err = f"HTTPStatusError({status_code}): {body_preview or str(exc)[:120]}"
-                self._reset_connection(f"HTTP {status_code}")
+                if status_code != 429:
+                    self._reset_connection(f"HTTP {status_code}")
                 if attempt < retries - 1:
-                    wait = (5 + attempt * 5) if status_code == 429 else (2 + attempt * 3)
                     if status_code == 429:
-                        _mcp_log(f"{tool} 命中 HTTP 429 限流，{wait}s 后重试({attempt + 1}/{retries})")
-                    time.sleep(wait)
+                        wait = _parse_retry_after(exc.response) or (5 + attempt * 5)
+                        _mcp_key_set_cooldown(url, key, wait)
+                        _mcp_log(f"{tool} 命中 HTTP 429 限流，同 Key 共享冷却 {wait:g}s 后重试({attempt + 1}/{retries})")
+                        time.sleep(wait)
+                    else:
+                        time.sleep(2 + attempt * 3)
             except (httpx.HTTPError, OSError) as exc:
                 last_err = f"{type(exc).__name__}: {str(exc)[:120]}"
                 self._reset_connection(type(exc).__name__)

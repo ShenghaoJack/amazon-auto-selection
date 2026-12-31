@@ -1,36 +1,68 @@
 """新老品四维分析。可由步骤 19 调用或独立复算已交付的标准化月表。"""
 from datetime import date
 from pathlib import Path
+from collections import defaultdict
 
 from core.mcp import _marketplace
 from tools.brand_monthly_split.config import write_json_atomic
-from .analysis import analyze, clean_brand_name, update_signals
+from .analysis import METRICS_VERSION, analyze, clean_brand_name, sales_rev_maps, update_signals
 from .brand_ladder import BRAND_LADDER_VERSION, analyze_brands
 from .growth import CONFIRMED, EARLY, PENDING, evaluate
 from .sources import DIMENSIONS, attach_bsr, read_source
 from .verify import PSEUDO_LEVEL, verify_pending_deltas
 
 
+def _attach_variant_sales_series(data: dict) -> dict:
+    """为旧快照/旧版variants补充当前ASIN月度销量序列（不修改调用方传入对象）。"""
+    variants = data.get("variants") or []
+    monthly = data.get("monthly") or []
+    if not variants or not monthly:
+        return data
+    if all(isinstance(v.get("sales_series"), list) for v in variants):
+        return data
+    by_asin = defaultdict(list)
+    for row in monthly:
+        asin = str(row.get("asin") or "").upper()
+        if not asin or row.get("sales") is None:
+            continue
+        try:
+            by_asin[asin].append((str(row.get("month") or ""), float(row["sales"])))
+        except (TypeError, ValueError):
+            continue
+    out = []
+    for v in variants:
+        if isinstance(v.get("sales_series"), list):
+            out.append(v)
+            continue
+        asin = str(v.get("asin") or "").upper()
+        pts = sorted(by_asin.get(asin) or [], key=lambda item: item[0])
+        out.append({**v, "sales_series": [{"month": m, "sales": s} for m, s in pts]})
+    return {**data, "variants": out}
+
+
 def refresh_metrics(data: dict) -> dict:
     """旧版完整快照只在内存复算。沿用当时的商品、成长状态和核验结论，不读取后续交付。"""
+    data = _attach_variant_sales_series(data)
     summary = data.get("summary") or {}
     if summary.get("metrics_version") is not None:
-        if summary.get("brand_ladder_version") == BRAND_LADDER_VERSION:
+        mv = int(summary.get("metrics_version") or 0)
+        if mv >= METRICS_VERSION and summary.get("brand_ladder_version") == BRAND_LADDER_VERSION:
             return data
-        source = data.get("products") or []
-        rows = list(source.values()) if isinstance(source, dict) else source
-        dims = {b["attr"]: b["dim"] for b in data.get("baseline") or []
-                if b.get("attr") and b.get("dim") in DIMENSIONS}
-        monthly = data.get("monthly") or []
-        variants = data.get("variants") or []
-        if rows and dims and monthly:
-            products = {r["asin"]: {**r, "brand": clean_brand_name(r.get("brand"))} for r in rows if r.get("asin")}
-            return {
-                **data,
-                "summary": {**summary, "brand_ladder_version": BRAND_LADDER_VERSION},
-                "brand_analysis": analyze_brands(products, dims, monthly, variants),
-            }
-        return data
+        if mv >= METRICS_VERSION:
+            source = data.get("products") or []
+            rows = list(source.values()) if isinstance(source, dict) else source
+            dims = {b["attr"]: b["dim"] for b in data.get("baseline") or []
+                    if b.get("attr") and b.get("dim") in DIMENSIONS}
+            monthly = data.get("monthly") or []
+            variants = data.get("variants") or []
+            if rows and dims and monthly:
+                products = {r["asin"]: {**r, "brand": clean_brand_name(r.get("brand"))} for r in rows if r.get("asin")}
+                return {
+                    **data,
+                    "summary": {**summary, "brand_ladder_version": BRAND_LADDER_VERSION},
+                    "brand_analysis": analyze_brands(products, dims, monthly, variants),
+                }
+            return data
     source = data.get("products") or []
     rows = list(source.values()) if isinstance(source, dict) else source
     dims = {b["attr"]: b["dim"] for b in data.get("baseline") or []
@@ -61,7 +93,12 @@ def refresh_metrics(data: dict) -> dict:
         p.setdefault("source_row", None)
         p.setdefault("price", None)
 
-    fresh = analyze(products, dims, variants, end)
+    if monthly:
+        sales_by_asin, rev_by_asin = sales_rev_maps(monthly, products=products)
+    else:
+        # 极老快照没有monthly字段时保持等权兼容；有monthly但销量/销额全0则按方案C无数据。
+        sales_by_asin = rev_by_asin = None
+    fresh = analyze(products, dims, variants, end, sales_by_asin=sales_by_asin, rev_by_asin=rev_by_asin)
     # 只恢复同一差异的 AI 证据，已剔除项仍参与留痕但不计为有效线索。
     def delta_key(row):
         return tuple(row.get(k) for k in ("subtype", "dim", "attr", "value"))
@@ -75,7 +112,10 @@ def refresh_metrics(data: dict) -> dict:
     update_signals(fresh, products)
     old_counts = {r["subtype"]: r for r in data.get("counts") or []}
     fresh["counts"] = [{**old_counts.get(c["subtype"], {}), **c} for c in fresh["counts"]]
-    fresh["summary"] = {**summary, **fresh["summary"], "metrics_replayed": True}
+    fresh_summary = {**summary, **fresh["summary"], "metrics_replayed": True}
+    if monthly:
+        fresh_summary["brand_ladder_version"] = BRAND_LADDER_VERSION
+    fresh["summary"] = fresh_summary
     if monthly:
         fresh["brand_analysis"] = analyze_brands(products, dims, monthly, variants)
     return {**data, **fresh}
@@ -83,17 +123,7 @@ def refresh_metrics(data: dict) -> dict:
 
 def _enrich_counts_market_metrics(counts: list[dict], products: dict, facts: list[dict]) -> None:
     """为每个细分类型补充价格带、12个月总销量/销额、占比与新品销量占比。"""
-    sales_by_asin: dict[str, float] = {}
-    rev_by_asin: dict[str, float] = {}
-    for row in facts or []:
-        asin = row["asin"]
-        if row.get("sales") is not None:
-            sales_by_asin[asin] = sales_by_asin.get(asin, 0.0) + float(row["sales"])
-        rev = row.get("revenue")
-        if rev is None and row.get("sales") is not None and row.get("price") is not None:
-            rev = float(row["sales"]) * float(row["price"])
-        if rev is not None:
-            rev_by_asin[asin] = rev_by_asin.get(asin, 0.0) + float(rev)
+    sales_by_asin, rev_by_asin = sales_rev_maps(facts, products=products)
     by_sub: dict[str, list[dict]] = {}
     for p in products.values():
         sub = (p.get("subtype") or "").strip()
@@ -158,7 +188,8 @@ def run_analysis(source, output, *, market, cache=None, provider=None, llm=None,
         families, cohorts, variants, events = evaluate(facts, products, month)
 
     with tracker.stage("19.4"):
-        data = analyze(products, dims, variants, month)
+        sales_by_asin, rev_by_asin = sales_rev_maps(facts, products=products)
+        data = analyze(products, dims, variants, month, sales_by_asin=sales_by_asin, rev_by_asin=rev_by_asin)
         _enrich_counts_market_metrics(data["counts"], products, facts)
 
     with tracker.stage("19.5"):

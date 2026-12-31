@@ -49,6 +49,7 @@ UNTIERED_LOW_SALES_CAP = 49
 SINGLE_UNTIERED_SALES_CAP = 25
 DEFAULT_PARENT_SALES_CONCURRENCY = 3
 MAX_PARENT_SALES_CONCURRENCY = 6
+DEFAULT_PARENT_SALES_MIN_INTERVAL = 1.58  # 卖家精灵 asin_sales_trend 实测每分钟上限 40 次，平滑控速 ~38次/分避免 429
 _RATE_LIMIT_BASE_SECONDS = 5.0
 
 
@@ -935,6 +936,25 @@ def _resolve_parent_sales_concurrency(explicit: int | None = None) -> int:
     return max(1, min(MAX_PARENT_SALES_CONCURRENCY, val))
 
 
+def _resolve_parent_sales_min_interval(explicit: float | None = None) -> float:
+    """解析 14.6 在线父体销量补查发包最小间隔（默认 1.58s ≈ 38次/分，避开卖家精灵 40次/分 429 上限）。"""
+    raw = explicit
+    if raw is None:
+        env = str(os.environ.get("PIPELINE_S14_6_MCP_MIN_INTERVAL", "") or "").strip()
+        if env:
+            try:
+                raw = float(env)
+            except ValueError:
+                raw = DEFAULT_PARENT_SALES_MIN_INTERVAL
+        else:
+            raw = DEFAULT_PARENT_SALES_MIN_INTERVAL
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = DEFAULT_PARENT_SALES_MIN_INTERVAL
+    return max(0.0, min(10.0, val))
+
+
 def _is_multi_variant_all_dual_empty(
     fam: dict, *, tier_mapping: dict[str, float] | None = None
 ) -> bool:
@@ -997,13 +1017,15 @@ def _fetch_missing_parent_sales_batch(
     sales_path: Path,
     reuse_parent_sales_cache: bool,
     concurrency: int = 1,
+    min_interval: float | None = None,
     log: Callable[[str], None] | None = None,
 ) -> None:
-    """批量在线补查缺失的父体月销量，支持受控并发、每线程独立 MCP 会话、429 退避降速与每 20 条分批落盘。"""
+    """批量在线补查缺失的父体月销量，支持受控并发、平滑发包限速(~38次/分)、每线程独立 MCP 会话、429 退避降速与每 20 条分批落盘。"""
     total_pending = len(pending_asins)
     if total_pending <= 0:
         return
     workers = max(1, min(MAX_PARENT_SALES_CONCURRENCY, int(concurrency), total_pending))
+    eff_interval = _resolve_parent_sales_min_interval(min_interval)
 
     t_fetch0 = time.monotonic()
     last_log_t = t_fetch0
@@ -1025,36 +1047,46 @@ def _fetch_missing_parent_sales_batch(
             with flush_lock:
                 write_json_atomic(sales_path, clean_doc)
 
-    if workers == 1:
-        for idx_a, asin in enumerate(pending_asins, 1):
-            try:
-                keepa_parent_sales[asin] = _fetch_parent_sales(provider, asin, site, months)
-                ok_cnt += 1
-            except Exception as exc:
-                keepa_parent_sales[asin] = {"_error": type(exc).__name__}
-                err_cnt += 1
-                if log:
-                    log(f"父体销量在线补查失败 {asin} ({idx_a}/{total_pending})，原因 {type(exc).__name__}")
-            now_t = time.monotonic()
-            if log and (idx_a == 1 or idx_a == total_pending or idx_a % 10 == 0 or (now_t - last_log_t) >= 15.0):
-                log(
-                    f"父体销量在线补查进度: {idx_a}/{total_pending}"
-                    f"（成功 {ok_cnt}, 失败 {err_cnt}, 耗时 {now_t - t_fetch0:.1f}s）"
-                )
-                last_log_t = now_t
-            if ok_cnt > 0 and idx_a % 20 == 0:
-                _write_clean_doc(_snapshot_clean())
-        _write_clean_doc(_snapshot_clean())
-        return
-
-    # 受控并发模式：若 provider 是 live MCPClient.call_raw，为每个 worker 线程克隆独立连接/会话，
-    # 并启用 allow_concurrent=True（保留 0.25s 发包节流、释放等待响应期间的锁）。
     owner = getattr(provider, "__self__", None)
     use_cloned_mcp = (
         isinstance(owner, MCPClient)
         and getattr(provider, "__name__", "") == "call_raw"
         and getattr(owner, "_mock", None) is None
     )
+
+    if workers == 1:
+        serial_client = owner.clone(allow_concurrent=False, min_interval=eff_interval) if use_cloned_mcp else None
+        call_fn = serial_client.call_raw if serial_client is not None else provider
+        try:
+            for idx_a, asin in enumerate(pending_asins, 1):
+                try:
+                    keepa_parent_sales[asin] = _fetch_parent_sales(call_fn, asin, site, months)
+                    ok_cnt += 1
+                except Exception as exc:
+                    keepa_parent_sales[asin] = {"_error": type(exc).__name__}
+                    err_cnt += 1
+                    if log:
+                        log(f"父体销量在线补查失败 {asin} ({idx_a}/{total_pending})，原因 {type(exc).__name__}")
+                now_t = time.monotonic()
+                if log and (idx_a == 1 or idx_a == total_pending or idx_a % 10 == 0 or (now_t - last_log_t) >= 15.0):
+                    log(
+                        f"父体销量在线补查进度: {idx_a}/{total_pending}"
+                        f"（成功 {ok_cnt}, 失败 {err_cnt}, 耗时 {now_t - t_fetch0:.1f}s）"
+                    )
+                    last_log_t = now_t
+                if ok_cnt > 0 and idx_a % 20 == 0:
+                    _write_clean_doc(_snapshot_clean())
+        finally:
+            if serial_client is not None:
+                try:
+                    serial_client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            _write_clean_doc(_snapshot_clean())
+        return
+
+    # 受控并发模式：若 provider 是 live MCPClient.call_raw，为每个 worker 线程克隆独立连接/会话，
+    # 并启用 allow_concurrent=True + 平滑发包间隔(默认 1.58s ≈ 38次/分，避开卖家精灵 40次/分 429 上限)。
     tls = threading.local()
     cloned_clients: list[MCPClient] = []
     clones_lock = threading.Lock()
@@ -1064,7 +1096,7 @@ def _fetch_missing_parent_sales_batch(
             return provider
         fn = getattr(tls, "call_raw", None)
         if fn is None:
-            cli = owner.clone(allow_concurrent=True)
+            cli = owner.clone(allow_concurrent=True, min_interval=eff_interval)
             with clones_lock:
                 cloned_clients.append(cli)
             fn = cli.call_raw
@@ -1196,6 +1228,7 @@ def run_plan_e_estimation(
     provider: Callable[[str, dict], dict] | None = None,
     reuse_parent_sales_cache: bool = True,
     parent_sales_concurrency: int = 1,
+    parent_sales_min_interval: float | None = None,
     min_monthly_sales: float | str | None = 10.0,
     log: Callable[[str], None] | None = None,
 ) -> dict:
@@ -1265,12 +1298,23 @@ def run_plan_e_estimation(
         pending_asins = [a for a in missing_asins if a not in keepa_parent_sales]
         cached_hits = len(missing_asins) - len(pending_asins)
         eff_workers = max(1, min(MAX_PARENT_SALES_CONCURRENCY, int(parent_sales_concurrency or 1)))
+        eff_interval = _resolve_parent_sales_min_interval(parent_sales_min_interval)
+        is_live_mcp = (
+            isinstance(getattr(provider, "__self__", None), MCPClient)
+            and getattr(provider, "__name__", "") == "call_raw"
+            and getattr(getattr(provider, "__self__", None), "_mock", None) is None
+        )
         if all_missing_asins and log:
             skip_note = f"，跳过纯多变体全员双空 {skipped_dual_empty} 个" if skipped_dual_empty else ""
             conc_note = f"，并发={min(eff_workers, len(pending_asins))}" if (pending_asins and eff_workers > 1) else ""
+            pace_note = (
+                f"，平滑限速={eff_interval:g}s(约{int(round(60.0 / eff_interval))}次/分)"
+                if (pending_asins and is_live_mcp and eff_interval > 0)
+                else ""
+            )
             log(
                 f"父体销量补查: 缺失父体涉及 {len(all_missing_asins)} 个子体ASIN"
-                f"（本地缓存命中 {cached_hits} 个，需在线补查 {len(pending_asins)} 个{skip_note}{conc_note}）"
+                f"（本地缓存命中 {cached_hits} 个，需在线补查 {len(pending_asins)} 个{skip_note}{conc_note}{pace_note}）"
             )
         if pending_asins:
             _fetch_missing_parent_sales_batch(
@@ -1282,6 +1326,7 @@ def run_plan_e_estimation(
                 sales_path=sales_path,
                 reuse_parent_sales_cache=reuse_parent_sales_cache,
                 concurrency=eff_workers,
+                min_interval=eff_interval,
                 log=log,
             )
 

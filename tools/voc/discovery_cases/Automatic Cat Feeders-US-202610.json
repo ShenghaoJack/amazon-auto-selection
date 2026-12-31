@@ -1,0 +1,132 @@
+{
+  "cards": [
+    {
+      "id": "feed-remote-dose",
+      "title": "外出时，主人能否判断该不该补发？",
+      "solution": "告警后手动出粮可恢复；同类型已有碗内称重反馈。",
+      "gap": "阻塞提示可能与过量出粮同时出现。",
+      "tradeoff": "称重可核对实际落粮量，但空碗读数偏移时需要手动归零。",
+      "concept": "区分未出粮、足量和过量，再提示是否补发。",
+      "plan": "用三种已知落粮状态盲测远程判断，以实物称量核对错误补发及到场次数。",
+      "attrs": [
+        "是否防卡粮",
+        "是否带卡粮检测",
+        "控制方式"
+      ],
+      "scope": [
+        "同款：Catit 的成功恢复与过量反例并存。",
+        "同品牌：六餐盘按餐格供食，需分别验证餐格到位。",
+        "同类型：Pawsync 碗内称重可比较，同时需要校准。"
+      ],
+      "references": [
+        {
+          "asin": "B093MF7X18",
+          "rid": "R1D6W72BP8Z0PA",
+          "role": "支持",
+          "quote": "would alert my phone when jammed"
+        },
+        {
+          "asin": "B093MF7X18",
+          "rid": "R2D9CQIDLKFPSR",
+          "role": "反例",
+          "quote": "it dispenses an exorbitant amount of food"
+        },
+        {
+          "asin": "B09ZKT55XY",
+          "rid": "R185KXOFZBIWYC",
+          "role": "同品牌边界",
+          "quote": "i have to open it up and replace dish"
+        },
+        {
+          "asin": "B0DGFTMBK9",
+          "rid": "R2EG8ELOAZ4P4T",
+          "role": "同类型收益与代价",
+          "quote": "It once got stuck on 2 g when the bowl was empty"
+        }
+      ]
+    },
+    {
+      "id": "feed-access",
+      "title": "计划执行后，食物能否在正确位置被取到？",
+      "solution": "预分份能控制每餐份量，双碗可以分开供食。",
+      "gap": "正确餐格是否开放、左右碗是否分别落粮、宠物是否能够取食均需单独核对。",
+      "tradeoff": "预分格换来份量自由，但窄深格口可能影响取食；单侧堵塞需要现场疏通。",
+      "concept": "按餐格或出口确认供食并报告异常位置。",
+      "plan": "比较跳格和单侧堵塞时的远程定位；分别称量左右碗，观察宠物能否取到食物。",
+      "attrs": [
+        "食盆数量",
+        "供食驱动方式",
+        "是否防卡粮"
+      ],
+      "scope": [
+        "同款：堵塞后有人必须到场复位。",
+        "同品牌：六餐款可预分份，但可能跳格或格口难以取食。",
+        "同类型：双碗一侧成功不能代表另一侧。"
+      ],
+      "references": [
+        {
+          "asin": "B093MF7X18",
+          "rid": "R36MPHU1FQ89DW",
+          "role": "痛点",
+          "quote": "no food will be dispensed until you manually reset it"
+        },
+        {
+          "asin": "B09ZKT55XY",
+          "rid": "R1KPLVLOZIIPH3",
+          "role": "收益与代价",
+          "quote": "using his paws to scoop out the kibble"
+        },
+        {
+          "asin": "B09ZKT55XY",
+          "rid": "R185KXOFZBIWYC",
+          "role": "反例",
+          "quote": "i have to open it up and replace dish"
+        },
+        {
+          "asin": "B0H693M664",
+          "rid": "R2MONNCRF0ARCE",
+          "role": "同类型边界",
+          "quote": "same size kibble on both sides"
+        }
+      ]
+    },
+    {
+      "id": "feed-alert",
+      "title": "关闭日常打扰后，关键异常能否送达？",
+      "solution": "异常通知有助于远程发现问题。",
+      "gap": "无法从历史体验判断当前 App 在关闭日常提醒后是否仍推送异常。",
+      "tradeoff": "一部分使用者因通知过密关闭提醒。",
+      "concept": "分开验证日常通知与异常提醒的设置、默认值及送达行为。",
+      "plan": "在当前 App 分别测试默认设置、关闭日常通知和断线恢复，记录送达及用户操作。",
+      "attrs": [
+        "控制方式",
+        "是否带卡粮检测"
+      ],
+      "scope": [
+        "同款：加拿大评论作为补充，用户因日常播报关掉通知。",
+        "同品牌：缺少同版本、同设置的对照。",
+        "同类型：另一位美国用户也关闭了过密的进食通知。"
+      ],
+      "references": [
+        {
+          "asin": "B093MF7X18",
+          "rid": "RFB6SJGCTHWEQ",
+          "role": "代价 · 加拿大补充",
+          "quote": "turn them off or get them every 4 hrs"
+        },
+        {
+          "asin": "B0H693M664",
+          "rid": "R2V4JLJB88KPCA",
+          "role": "支持",
+          "quote": "it alerts you and tells you through the app"
+        },
+        {
+          "asin": "B0DGFTMBK9",
+          "rid": "RO5H87EBKZ724",
+          "role": "同类型代价",
+          "quote": "turn off notifications because it was sending me a notice every time a cat would eat"
+        }
+      ]
+    }
+  ]
+}

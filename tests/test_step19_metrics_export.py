@@ -18,10 +18,10 @@ def _data():
         "deltas": [dict(subtype="台式", dim="功能", old_n=4, old_known=0, old_rate=0,
                         group_n=2, group_known=1, group_rate=.5, control_n=1, control_known=1, control_rate=0)],
         "baseline": [
-            dict(subtype="台式", dim="功能", attr="预约", decision="描述或缺少正例",
+            dict(subtype="台式", dim="功能", attr="预约", decision="不适用",
                  old=dict(n=4, known=4, hits=0, rate=0, top=""),
                  new=dict(n=5, known=0, hits=0, rate=0, top="")),
-            dict(subtype="台式", dim="结构", attr="开合方案", decision="必备·多方案可选", brands=4,
+            dict(subtype="台式", dim="结构", attr="开合方案", decision="必备方案", multi_solution=True, brands=4,
                  old=dict(n=4, known=4, hits=4, rate=1, top="滑盖", top_brands=2, top_families=3),
                  new=dict(n=5, known=3, hits=2, rate=.4)),
         ],

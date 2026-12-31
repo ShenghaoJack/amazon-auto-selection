@@ -34,12 +34,12 @@ def _rate(count, total):
 
 def tier(rate):
     if rate is None:
-        return "缺少样本"
+        return "不适用"
     if rate >= .6:
         return "基础候选"
     if rate >= .2:
         return "可选"
-    return "差异" if rate else "未观察到"
+    return "差异"
 
 
 @lru_cache(maxsize=8192)
@@ -167,6 +167,108 @@ def _distribution(group, k):
                 values=values)
 
 
+def _combo_weights(items, sales_by_asin=None, rev_by_asin=None) -> list[float]:
+    """计算组内各 SKU 的「12个月销量(50%) + 12个月销额(50%)」综合权重。"""
+    n = len(items or [])
+    if not n:
+        return []
+    sales_list = [max(0.0, float((sales_by_asin or {}).get(p.get("asin"), 0.0) or 0.0)) for p in items]
+    rev_list = [max(0.0, float((rev_by_asin or {}).get(p.get("asin"), 0.0) or 0.0)) for p in items]
+    components = []
+    tot_s, tot_r = sum(sales_list), sum(rev_list)
+    if tot_s > 0:
+        components.append([s / tot_s for s in sales_list])
+    if tot_r > 0:
+        components.append([r / tot_r for r in rev_list])
+    if not components:
+        return []
+    k = len(components)
+    return [sum(comp[i] for comp in components) / k for i in range(n)]
+
+
+def _sales_distribution(group, k, sales_by_asin=None, rev_by_asin=None):
+    """按「12个月销量(50%) + 12个月销额(50%)」综合权重统计属性分布。
+
+    调用方显式传入销量/销额映射（即使为空）表示加权模式：若组内12个月销量与销额
+    全为0/缺失，标记 no_data=True 并由页面直接显示「无数据」；不传映射的历史直调保持
+    等权计数兼容。"""
+    base = _distribution(group, k)
+    weighted_mode = sales_by_asin is not None or rev_by_asin is not None
+    if not group or not weighted_mode:
+        return base
+    weights = _combo_weights(group, sales_by_asin, rev_by_asin)
+    total_w = sum(weights)
+    if total_w <= 0:
+        return {**base, "rate": None, "known_rate": None, "top": "", "value_rate": None,
+                "value_shares": {}, "weighted_by": "sales_and_revenue",
+                "no_data": True}
+    options = [_tokens(k, p["attrs"][k]) for p in group]
+    token_w = defaultdict(float)
+    token_c = defaultdict(int)
+    hits_w = 0.0
+    known_w = 0.0
+    for w, row in zip(weights, options):
+        if row:
+            known_w += w
+        if any(_positive(k, t) for t in row):
+            hits_w += w
+        for t in dict.fromkeys(row):
+            token_w[t] += w
+            token_c[t] += 1
+    ordered_tokens = sorted(token_c, key=lambda t: (-token_w[t], -token_c[t], t))
+    values = {t: token_c[t] for t in ordered_tokens}
+    value_shares = {t: token_w[t] / total_w for t in ordered_tokens}
+    top = next((t for t in ordered_tokens if _positive(k, t)), "")
+    return dict(
+        **{key: val for key, val in base.items() if key not in ("rate", "known_rate", "top", "value_rate", "values")},
+        rate=round(hits_w / total_w, 4),
+        known_rate=round(known_w / total_w, 4),
+        top=top,
+        value_rate=round(value_shares[top], 4) if top else None,
+        values=values,
+        value_shares=value_shares,
+        weighted_by="sales_and_revenue",
+    )
+
+
+def sales_rev_maps(facts, products=None, *, month=None, all_months=True):
+    """聚合事实表为 ASIN → 12个月总销量 / 总销额，供步骤19属性分布按销量+销额加权。"""
+    sales_by_asin: dict[str, float] = {}
+    rev_by_asin: dict[str, float] = {}
+    rows = list(facts or [])
+    target = str(month or "")[:7]
+    if not all_months and not target:
+        months = [str(r.get("month") or "")[:7] for r in rows if r.get("month")]
+        target = max(months) if months else ""
+    for row in rows:
+        if not all_months and target and str(row.get("month") or "")[:7] != target:
+            continue
+        asin = row.get("asin")
+        if not asin:
+            continue
+        sales = row.get("sales")
+        if sales is not None:
+            try:
+                sales_by_asin[asin] = sales_by_asin.get(asin, 0.0) + float(sales)
+            except (TypeError, ValueError):
+                pass
+        rev = row.get("revenue")
+        price = row.get("price")
+        if price is None and products and asin in products:
+            price = (products.get(asin) or {}).get("price")
+        if rev is None and sales is not None and price is not None:
+            try:
+                rev = float(sales) * float(price)
+            except (TypeError, ValueError):
+                rev = None
+        if rev is not None:
+            try:
+                rev_by_asin[asin] = rev_by_asin.get(asin, 0.0) + float(rev)
+            except (TypeError, ValueError):
+                pass
+    return sales_by_asin, rev_by_asin
+
+
 def _weighted(group, k, v, field):
     buckets = defaultdict(list)
     for p in group:
@@ -195,6 +297,8 @@ def _attr_kind(k, sample):
 
 def _spec_summary(dist, k):
     """格式化规格档位型或分流方案型的 Top2 分布与数值区间摘要。"""
+    if dist.get("no_data"):
+        return "无数据"
     n = dist["n"] or 1
     pos = [(tok, cnt) for tok, cnt in dist["values"].items() if _positive(k, tok)]
     if not pos:
@@ -219,9 +323,13 @@ def _config(old, k, dist, end, attr_kind=None):
     kind = attr_kind or _attr_kind(k, old)
     value = dist["top"]
     if not old:
-        return {"attr_kind": kind, "decision": "缺老品基线", "summary_text": ""}
+        return {"attr_kind": kind, "decision": "不适用", "summary_text": "", "multi_solution": False}
+    if dist.get("no_data"):
+        return {"attr_kind": kind, "decision": "无数据", "summary_text": "无数据",
+                "brands": 0, "families": 0, "brand_rate": None, "family_rate": None,
+                "recent_rate": None, "examples": "", "multi_solution": False}
     if kind == "描述属性" or not dist["hits"] or not value:
-        return {"attr_kind": kind, "decision": "描述或缺少正例", "summary_text": ""}
+        return {"attr_kind": kind, "decision": "不适用", "summary_text": "", "multi_solution": False}
 
     # 模块覆盖与单方案覆盖分开。规格档位和多方案模块按任一正向值统计。
     pos_matched = [p for p in old if _has_positive(k, p["attrs"][k])]
@@ -237,7 +345,8 @@ def _config(old, k, dist, end, attr_kind=None):
                     brands=len(pos_brands), families=len(pos_families),
                     brand_rate=pos_brand_rate, family_rate=pos_family_rate,
                     recent_rate=pos_recent_rate,
-                    examples="、".join(p["asin"] for p in pos_matched[:3]))
+                    examples="、".join(p["asin"] for p in pos_matched[:3]),
+                    multi_solution=False)
 
     matched = [p for p in old if _has_token(k, p["attrs"][k], value)]
     brand_rate = _weighted(old, k, value, "brand")
@@ -265,25 +374,29 @@ def _config(old, k, dist, end, attr_kind=None):
         and (pos_recent_rate is None or pos_recent_rate >= .6)
     )
 
+    multi_solution = False
     if locked_ok_large:
-        decision = "必备·锁定方案"
+        decision = "必备方案"
         summary_text = f"{value}({round(val_rate * 100)}%)"
     elif module_ok_large and kind == "方案选型":
-        decision = "必备·多方案可选"
+        decision = "必备方案"
+        multi_solution = True
         summary_text = _spec_summary(dist, k)
     elif locked_ok_small:
-        decision = "小样本必备·锁定方案"
+        decision = "必备方案"
         summary_text = f"{value}({round(val_rate * 100)}%)"
     elif module_ok_small and kind == "方案选型":
-        decision = "小样本必备·多方案可选"
+        decision = "必备方案"
+        multi_solution = True
         summary_text = _spec_summary(dist, k)
     else:
         # 方案选型看模块覆盖率落入 基础候选(60-79%) / 可选(20-59%) / 差异(<20%)
         decision = tier(mod_rate)
         summary_text = _spec_summary(dist, k) if kind == "方案选型" else f"{value}({round(val_rate * 100)}%)"
 
-    use_pos = decision in ("必备·多方案可选", "小样本必备·多方案可选")
+    use_pos = decision == "必备方案" and multi_solution
     return dict(attr_kind=kind, decision=decision, summary_text=summary_text,
+                multi_solution=multi_solution,
                 brands=len(pos_brands) if use_pos else dist["top_brands"],
                 families=len(pos_families) if use_pos else dist["top_families"],
                 brand_rate=pos_brand_rate if use_pos else brand_rate,
@@ -353,10 +466,32 @@ def _difference(k, value, known, old_n):
     return "老品未见该属性值"
 
 
-def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dist):
+def _weighted_token_rate(group, k, value, sales_by_asin=None, rev_by_asin=None):
+    """按12个月销量+销额权重计算组内包含某方案的占比；无有效权重返回 None（页面显示无数据）。"""
+    if not group:
+        return None
+    weighted_mode = sales_by_asin is not None or rev_by_asin is not None
+    weights = _combo_weights(group, sales_by_asin, rev_by_asin)
+    total_w = sum(weights)
+    if total_w > 0:
+        hit_w = sum(w for p, w in zip(group, weights) if _has_token(k, p["attrs"][k], value))
+        return round(hit_w / total_w, 4)
+    if weighted_mode:
+        return None
+    return _rate(sum(_has_token(k, p["attrs"][k], value) for p in group), len(group))
+
+
+def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dist,
+           new_dist=None, sales_by_asin=None, rev_by_asin=None):
     matches = [p for p in group if _has_token(k, p["attrs"][k], value)]
     families = {p.get("family", p["asin"]) for p in matches}
     brands = _brands(matches)
+    brand_display = {}
+    for p in matches:
+        key = _brand_key(p)
+        if key and key not in brand_display:
+            brand_display[key] = clean_brand_name(p.get("brand")) or key
+    brand_names = sorted(brand_display.values(), key=lambda s: s.casefold())
     comparisons = []
     for p in matches:
         peers = matched[p["asin"]]
@@ -365,9 +500,18 @@ def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dis
                                             value=q["attrs"][k]) for q, same in peers]))
     new_count = sum(_has_token(k, p["attrs"][k], value) for p in new)
     control_hits = sum(_has_token(k, p["attrs"][k], value) for p in controls)
-    observed = _rate(len(matches), len(group))
-    base = _rate(dist["values"].get(value, 0), len(old))
-    other = _rate(control_hits, len(controls))
+    if dist.get("no_data"):
+        base = None
+    elif "value_shares" in dist:
+        base = round(float(dist["value_shares"].get(value, 0.0)), 4)
+    else:
+        base = _rate(dist["values"].get(value, 0), len(old))
+    observed = _weighted_token_rate(group, k, value, sales_by_asin, rev_by_asin)
+    other = _weighted_token_rate(controls, k, value, sales_by_asin, rev_by_asin)
+    new_rate = _weighted_token_rate(new, k, value, sales_by_asin, rev_by_asin)
+    group_no_data = bool(group) and observed is None and (sales_by_asin is not None or rev_by_asin is not None)
+    control_no_data = bool(controls) and other is None and (sales_by_asin is not None or rev_by_asin is not None)
+    new_no_data = bool(new) and new_rate is None and (sales_by_asin is not None or rev_by_asin is not None)
     known_controls = sum(_valid(k, p["attrs"][k]) for p in controls)
     confirmed_matches = [p for p in matches if p.get("status") == CONFIRMED]
     status = CONFIRMED if confirmed_matches else PENDING
@@ -383,6 +527,8 @@ def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dis
     elif (
         len(families) >= 2
         and len(brands) >= 2
+        and observed is not None
+        and base is not None
         and observed > base
         and (not known_controls or other is None or observed > other)
     ):
@@ -392,20 +538,23 @@ def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dis
     return dict(subtype=subtype, dim=dim, attr=k, value=value, kind=kind, level=level, status=status,
                 needs_peer_verify=needs_peer_verify,
                 old_count=dist["values"].get(value, 0), old_known=dist["known"], old_n=len(old), old_rate=base,
-                new_count=new_count, new_rate=_rate(new_count, len(new)), new_n=len(new),
+                old_no_data=bool(dist.get("no_data")),
+                new_count=new_count, new_rate=new_rate, new_n=len(new),
+                new_no_data=new_no_data,
                 new_known=sum(_valid(k, p["attrs"][k]) for p in new),
                 group_n=len(group), group_known=sum(_valid(k, p["attrs"][k]) for p in group),
-                hits=len(matches), group_rate=observed, control_known=known_controls,
+                hits=len(matches), group_rate=observed, group_no_data=group_no_data,
+                control_known=known_controls,
                 confirmed_hits=len(confirmed_matches),
                 control_hits=control_hits,
-                control_n=len(controls), control_rate=other,
+                control_n=len(controls), control_rate=other, control_no_data=control_no_data,
                 vs_old=observed - base if base is not None else None,
                 vs_control=observed - other if other is not None else None,
-                brands=len(brands), families=len(families), examples=comparisons,
+                brands=len(brands), brand_names=brand_names, families=len(families), examples=comparisons,
                 asins="、".join(x["asin"] for x in matches), task=TASKS[dim])
 
 
-METRICS_VERSION = 2
+METRICS_VERSION = 3
 
 
 def _sample_counts(sample):
@@ -460,7 +609,7 @@ def update_signals(data, products):
     data["overview"] = overview
 
 
-def analyze(products, dims, variants, end):
+def analyze(products, dims, variants, end, *, sales_by_asin=None, rev_by_asin=None):
     groups = defaultdict(list)
     for v in variants:
         p = products[v["asin"]]
@@ -482,11 +631,14 @@ def analyze(products, dims, variants, end):
         growth_group = [p for p in new if p["status"] in (CONFIRMED, PENDING)]
         matched = {p["asin"]: _match(p, old) for p in growth_group}
         for k, dim in dims.items():
-            left, right = _distribution(old, k), _distribution(new, k)
+            left = _sales_distribution(old, k, sales_by_asin, rev_by_asin)
+            right = _sales_distribution(new, k, sales_by_asin, rev_by_asin)
             kind = _attr_kind(k, old or sample)
             review = _config(old, k, left, end, attr_kind=kind)
             baseline.append(dict(subtype=sub, attr=k, dim=dim, old=left, new=right, **review))
-            if review["decision"] in ("基础候选", "必备·锁定方案", "小样本必备·锁定方案"):
+            if review["decision"] == "基础候选" or (
+                review["decision"] == "必备方案" and not review.get("multi_solution")
+            ):
                 candidates[dim].append((left["value_rate"] or 0.0, dim, k, left["top"]))
             tokens = sorted({tok for p in growth_group for tok in _tokens(k, p["attrs"][k])})
             for value in tokens:
@@ -494,7 +646,8 @@ def analyze(products, dims, variants, end):
                 if not diff_kind:
                     continue
                 d = _delta(sub, growth_group, matched, old, new, controls, k, dim, value,
-                           diff_kind if old else "新细分观察", left)
+                           diff_kind if old else "新细分观察", left, new_dist=right,
+                           sales_by_asin=sales_by_asin, rev_by_asin=rev_by_asin)
                 # 有老品基线时仅保留新品组占比确实高于老品基线的正向差异
                 if old and d["old_rate"] is not None and d["group_rate"] is not None and d["group_rate"] <= d["old_rate"]:
                     continue
@@ -504,22 +657,16 @@ def analyze(products, dims, variants, end):
             items = [x for x in baseline if x["subtype"] == sub and x["dim"] == dim]
 
             def locked_str():
-                big = [f"{b['attr']}={b['old']['top']}" for b in items if b["decision"] == "必备·锁定方案"]
-                small = [f"{b['attr']}={b['old']['top']}" for b in items if b["decision"] == "小样本必备·锁定方案"]
-                parts = list(big)
-                if small:
-                    parts.append("[小样本] " + "、".join(small))
-                return "、".join(parts)
+                return "、".join(
+                    f"{b['attr']}={b['old']['top']}" for b in items
+                    if b["decision"] == "必备方案" and not b.get("multi_solution")
+                )
 
             def multi_str():
-                big = [f"{b['attr']}[{b.get('summary_text') or b['old']['top']}]"
-                       for b in items if b["decision"] == "必备·多方案可选"]
-                small = [f"{b['attr']}[{b.get('summary_text') or b['old']['top']}]"
-                         for b in items if b["decision"] == "小样本必备·多方案可选"]
-                parts = list(big)
-                if small:
-                    parts.append("[小样本] " + "、".join(small))
-                return "、".join(parts)
+                return "、".join(
+                    f"{b['attr']}[{b.get('summary_text') or b['old']['top']}]"
+                    for b in items if b["decision"] == "必备方案" and b.get("multi_solution")
+                )
 
             def common_str():
                 return "、".join(
@@ -534,9 +681,12 @@ def analyze(products, dims, variants, end):
                     for b in items if b["decision"] == "主流规格带"
                 )
 
+            def no_data_str():
+                return "、".join(b["attr"] for b in items if b["decision"] == "无数据")
+
             matrix.append(dict(subtype=sub, dim=dim, old=len(old), new=len(new),
                                required=locked_str(), required_multi=multi_str(),
-                               common=common_str(), specs=spec_str()))
+                               common=common_str(), specs=spec_str(), no_data=no_data_str()))
 
     summary = dict(metrics_version=METRICS_VERSION, variants=len(products), subtypes=len(counts),
                    untyped=sum(not p["subtype"] for p in products.values()),

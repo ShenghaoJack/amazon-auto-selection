@@ -12,6 +12,9 @@ from .analysis import (
     _has_positive,
     _positive,
     _distribution,
+    _combo_weights,
+    _sales_distribution,
+    sales_rev_maps,
     _has_token,
     _num_span,
     _spec_summary,
@@ -33,70 +36,12 @@ CHANGE_RANK = {
 }
 
 
-BRAND_LADDER_VERSION = 7
+BRAND_LADDER_VERSION = 8
 
 
 def _avg(nums):
     xs = [float(x) for x in nums if x is not None]
     return round(mean(xs), 2) if xs else None
-
-
-def _combo_weights(items, sales_by_asin=None, rev_by_asin=None) -> list[float]:
-    """计算组内各 SKU 的「销量 + 销额」两项归一化综合权重（50% 销量占比 + 50% 销额占比）。"""
-    n = len(items or [])
-    if not n:
-        return []
-    components = []
-    sales_list = [max(0.0, float((sales_by_asin or {}).get(p.get("asin"), 0.0) or 0.0)) for p in items]
-    rev_list = [max(0.0, float((rev_by_asin or {}).get(p.get("asin"), 0.0) or 0.0)) for p in items]
-    tot_s = sum(sales_list)
-    tot_r = sum(rev_list)
-    if tot_s > 0:
-        components.append([s / tot_s for s in sales_list])
-    if tot_r > 0:
-        components.append([r / tot_r for r in rev_list])
-    if not components:
-        return []
-    k = len(components)
-    return [sum(comp[i] for comp in components) / k for i in range(n)]
-
-
-def _sales_distribution(group, k, sales_by_asin=None, rev_by_asin=None):
-    """按「12个月销量(50%) + 12个月销额(50%)」两项综合权重统计属性分布（两者全为 0 时自动回退等权 SKU 覆盖率）。"""
-    base = _distribution(group, k)
-    if not group or (not sales_by_asin and not rev_by_asin):
-        return base
-    weights = _combo_weights(group, sales_by_asin, rev_by_asin)
-    total_w = sum(weights)
-    if total_w <= 0:
-        return base
-    options = [_tokens(k, p["attrs"][k]) for p in group]
-    token_w = defaultdict(float)
-    token_c = defaultdict(int)
-    hits_w = 0.0
-    known_w = 0.0
-    for w, row in zip(weights, options):
-        if row:
-            known_w += w
-        if any(_positive(k, t) for t in row):
-            hits_w += w
-        for t in dict.fromkeys(row):
-            token_w[t] += w
-            token_c[t] += 1
-    ordered_tokens = sorted(token_c, key=lambda t: (-token_w[t], -token_c[t], t))
-    values = {t: token_c[t] for t in ordered_tokens}
-    value_shares = {t: token_w[t] / total_w for t in ordered_tokens}
-    top = next((t for t in ordered_tokens if _positive(k, t)), "")
-    return dict(
-        **{key: val for key, val in base.items() if key not in ("rate", "known_rate", "top", "value_rate", "values")},
-        rate=round(hits_w / total_w, 4),
-        known_rate=round(known_w / total_w, 4),
-        top=top,
-        value_rate=round(value_shares[top], 4) if top else None,
-        values=values,
-        value_shares=value_shares,
-        weighted_by="sales_and_revenue",
-    )
 
 
 def _tier_price(items, sales_by_asin=None, rev_by_asin=None):
@@ -133,6 +78,8 @@ def _positive_top(dist):
 
 
 def _cell_display(k, dist, attr_kind):
+    if dist.get("no_data"):
+        return "无数据"
     hits = dist["hits"]
     n = dist["n"]
     if not n or not dist["known"]:
@@ -165,6 +112,8 @@ def _dim_config_summary(items, dims, sales_by_asin=None, rev_by_asin=None):
         if k in DESCRIPTORS:
             continue
         dist = _sales_distribution(items, k, sales_by_asin, rev_by_asin)
+        if dist.get("no_data"):
+            continue
         rate = dist["rate"] or 0.0
         if dist["hits"] == 0 or rate < 0.5:
             continue
@@ -197,6 +146,8 @@ def _compare_ladder_step(brand, prev_sub, prev_items, cur_sub, cur_items, dims, 
             continue
         d_prev = _sales_distribution(prev_items, k, sales_by_asin, rev_by_asin)
         d_cur = _sales_distribution(cur_items, k, sales_by_asin, rev_by_asin)
+        if d_prev.get("no_data") or d_cur.get("no_data"):
+            continue
         r_prev = d_prev["rate"] or 0.0
         r_cur = d_cur["rate"] or 0.0
         if not d_prev["known"] or not d_cur["known"]:
@@ -281,7 +232,8 @@ def _listed_span(items) -> str:
     return lo if lo == hi else f"{lo} ~ {hi}"
 
 
-def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
+def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims,
+                               sales_by_asin=None, rev_by_asin=None):
     """对比同品牌、同细分产品类型下 老品 → 新品 的四维属性演进。"""
     if not old_items or not new_items:
         return []
@@ -294,8 +246,10 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
     for k, dim in dims.items():
         if k in DESCRIPTORS:
             continue
-        d_old = _distribution(old_items, k)
-        d_new = _distribution(new_items, k)
+        d_old = _sales_distribution(old_items, k, sales_by_asin, rev_by_asin)
+        d_new = _sales_distribution(new_items, k, sales_by_asin, rev_by_asin)
+        if d_old.get("no_data") or d_new.get("no_data"):
+            continue
         r_old = d_old["rate"] or 0.0
         r_new = d_new["rate"] or 0.0
         if not d_old["known"] or not d_new["known"]:
@@ -335,7 +289,9 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
         # 3. 方案切换（主方案变更且新方案占比较老品提升明显）
         if not change_type and kind == "方案选型":
             if top_old and top_new and top_old != top_new:
-                old_share_of_new_top = d_old["values"].get(top_new, 0) / (d_old["n"] or 1)
+                old_shares = d_old.get("value_shares")
+                old_share_of_new_top = (float(old_shares.get(top_new, 0.0)) if old_shares is not None
+                                        else d_old["values"].get(top_new, 0) / (d_old["n"] or 1))
                 if vr_new >= 0.35 and vr_new - old_share_of_new_top >= 0.25:
                     change_type = "方案切换"
                     focus_val = top_new
@@ -405,21 +361,11 @@ def _compare_old_new_evolution(brand, subtype, old_items, new_items, dims):
 
 def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> dict:
     """生成品牌下不同细分产品类型的属性统计、产品阶梯变化与老品→新品四维演进分析。"""
-    sales_by_asin = defaultdict(float)
-    rev_by_asin = defaultdict(float)
-    for row in facts or []:
-        asin = row["asin"]
-        if row.get("sales") is not None:
-            sales_by_asin[asin] += float(row["sales"])
-        rev = row.get("revenue")
-        if rev is None and row.get("sales") is not None:
-            pr = row.get("price")
-            if pr is None and asin in products:
-                pr = products[asin].get("price")
-            if pr is not None:
-                rev = float(row["sales"]) * float(pr)
-        if rev is not None:
-            rev_by_asin[asin] += float(rev)
+    if facts:
+        sales_by_asin, rev_by_asin = sales_rev_maps(facts, products=products)
+    else:
+        # 历史直调（无月度事实）保留等权属性分布兼容；生产路径始终传 facts/month。
+        sales_by_asin = rev_by_asin = None
 
     status_by_asin = {v["asin"]: v.get("status", "") for v in (variants or [])}
 
@@ -445,7 +391,9 @@ def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> d
 
     for brand, sub_map in by_brand.items():
         all_items = [p for xs in sub_map.values() for p in xs]
-        brand_sales = sum(sales_by_asin[p["asin"]] for p in all_items)
+        sales_map = sales_by_asin or {}
+        rev_map = rev_by_asin or {}
+        brand_sales = sum(sales_map.get(p["asin"], 0.0) for p in all_items)
         brand_prices = [p.get("price") for p in all_items if p.get("price")]
 
         # 品牌内细分按「销量+销额」综合加权均价（无销量/销额回退中位数）从低到高排序，构成产品价格阶梯
@@ -464,7 +412,7 @@ def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> d
             new_items = [p for p in items if p.get("age") == "新品"]
             prices = [p.get("price") for p in items if p.get("price")]
             listed = sorted(p["listed"] for p in items if p.get("listed"))
-            sub_sales = sum(sales_by_asin[p["asin"]] for p in items)
+            sub_sales = sum(sales_map.get(p["asin"], 0.0) for p in items)
             fams = len({p.get("family") or p["asin"] for p in items})
             confirmed_n = sum(1 for p in new_items if p.get("status") == CONFIRMED)
             pending_n = sum(1 for p in new_items if p.get("status") == PENDING)
@@ -517,7 +465,8 @@ def analyze_brands(products: dict, dims: dict, facts: list, variants: list) -> d
             brand_ladders.append(rung)
 
             # 同品牌同细分：老品 → 新品四维演进
-            evos = _compare_old_new_evolution(brand, sub, old_items, new_items, dims)
+            evos = _compare_old_new_evolution(brand, sub, old_items, new_items, dims,
+                                              sales_by_asin, rev_by_asin)
             brand_evolutions.extend(evos)
 
         # 品牌跨细分四维属性矩阵（按阶梯序排列）

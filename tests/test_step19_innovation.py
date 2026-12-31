@@ -30,7 +30,7 @@ def test_unknown_counts_in_denominator_and_absence_is_not_required():
     assert (d["rate"], d["known"], d["hits"]) == (.25, 2, 1)
     no_id = _distribution(old, "识别方式")
     assert no_id["rate"] == 0 and no_id["known"] == 4
-    assert _config(old, "识别方式", no_id, "2026-10")["decision"] == "描述或缺少正例"
+    assert _config(old, "识别方式", no_id, "2026-10")["decision"] == "不适用"
     assert _distribution([], "是否防滑")["rate"] is None
 
 
@@ -206,10 +206,10 @@ def test_p0_p1_merge_share_numeric_spec_multivalue_and_review_tolerance():
     d = _distribution(old, "供电方式")
     assert d["top"] == "电源适配器" and d["value_rate"] == 1.0
     # 五个样本全部包含同一供电方案，现有判定细分为锁定方案和多方案可选。
-    assert _config(old, "供电方式", d, "2026-10")["decision"] == "小样本必备·锁定方案"
+    assert _config(old, "供电方式", d, "2026-10")["decision"] == "必备方案"
     d_wifi = _distribution(old, "联网方式")
     c_wifi = _config(old, "联网方式", d_wifi, "2026-10")
-    assert c_wifi["attr_kind"] == "方案选型" and c_wifi["decision"] == "小样本必备·多方案可选"
+    assert c_wifi["attr_kind"] == "方案选型" and c_wifi["decision"] == "必备方案" and c_wifi.get("multi_solution") is True
     d_cap = _distribution(old, "储粮容量")
     c_cap = _config(old, "储粮容量", d_cap, "2026-10")
     assert c_cap["attr_kind"] == "规格档位" and c_cap["decision"] == "主流规格带" and "2–6l" in c_cap["summary_text"].lower()
@@ -531,7 +531,6 @@ def test_brand_ladder_tier_price_uses_sales_and_revenue_weighted_price():
         {"asin": "C", "price": 640.0},
     ]
     assert _tier_price(no_sales, {}, {}) == 40.0
-
 
 
 

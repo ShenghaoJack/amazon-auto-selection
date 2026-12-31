@@ -284,6 +284,8 @@ def evaluate(facts, products, end):
             months=len(rows), continuous=len(rows),
             start_month=rows[0]["month"] if rows else "", last_seen=last_seen,
             last_sales=last_sales,
+            sales_series=[{"month": r["month"], "sales": float(r["sales"])}
+                          for r in rows if r.get("sales") is not None],
             first=first_r, last=last_r, peak=peak_r,
             sales_before=first_r, sales_after=last_r,
             sales_ratio=((last_r - first_r) / first_r) if (first_r and last_r is not None) else None,

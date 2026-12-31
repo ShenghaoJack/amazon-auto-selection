@@ -64,6 +64,7 @@ def test_step19_panel_displays_evidence_counts_and_actual_top_brand(panel):
     assert lines.count() == 2
     assert "已知 3/3" in lines.first.inner_text()
     assert "20.0%（1/5）" in lines.first.inner_text()
+    assert "命中品牌：" in lines.first.inner_text()
     panel.locator("#s19DeltaLvlSel").select_option(PSEUDO_LEVEL)
     assert lines.count() == 1 and "语音" in lines.first.inner_text()
     assert "1 款 · 2 条差异" in kpis.inner_text()
@@ -89,3 +90,72 @@ def test_step19_panel_warns_when_stats_replayed_or_missing(panel):
     panel.evaluate("() => { s19Data = {summary:{variants:7}}; renderStep19(); }")
     assert "旧版结果" in panel.locator("#s19Warnings").inner_text()
     assert "— 款 · — 条差异" in panel.locator("#s19Kpis").inner_text()
+
+
+def test_step19_panel_shows_no_data_when_all_12m_sales_are_zero(panel):
+    """12个月销量/销额全为0时，四维卡片、覆盖率和差异表直接显示无数据。"""
+    dims = {"安全防护设计": "功能"}
+    products = {
+        "O1": dict(asin="O1", age="老品", brand="B1", family="F1", subtype="智能款",
+                   price=100.0, listed="2024-01-01", source_row=1, last_month="2026-10",
+                   attrs={"安全防护设计": "防宠物偷食锁"}),
+        "O2": dict(asin="O2", age="老品", brand="B2", family="F2", subtype="智能款",
+                   price=100.0, listed="2024-01-01", source_row=2, last_month="2026-10",
+                   attrs={"安全防护设计": "普通防护"}),
+        "N1": dict(asin="N1", age="新品", brand="NB", family="NF", subtype="智能款",
+                   price=120.0, listed="2026-06-01", source_row=3, last_month="2026-10",
+                   attrs={"安全防护设计": "智能感应锁"}),
+    }
+    variants = [dict(asin="N1", subtype="智能款", status="成长证据充分")]
+    zero = {"O1": 0.0, "O2": 0.0, "N1": 0.0}
+    data = analyze(products, dims, variants, "2026-10", sales_by_asin=zero, rev_by_asin=zero)
+    panel.evaluate("data => { s19Data = data; s19ActiveTab = 'arch'; s19SelectedSub = '智能款'; renderStep19(); }", data)
+    arch = panel.locator("#s19PaneArch")
+    assert "无数据" in arch.locator(".s19-dim-grid").inner_text()
+    assert "无数据" in arch.locator("table").first.inner_text()
+    panel.locator('[data-s19-tab="cov"]').click()
+    cov = panel.locator("#s19PaneCov")
+    assert "无数据" in cov.inner_text()
+    panel.locator('[data-s19-tab="arch"]').click()
+
+
+def test_step19_new_variant_table_renders_sales_trend_sparkline(panel):
+    """新品表现表的销量趋势列应渲染当前ASIN月度销量折线图与末月销量。"""
+    data = {
+        "summary": {"variants": 1, "subtypes": 1, "as_of": "2026-10-31"},
+        "counts": [{"subtype": "智能款", "total": 1, "old": 0, "new": 1, "unknown": 0, "brands": 0,
+                    "confirmed": 1, "pending": 0, "controls": 0, "early": 0, "missing_last": 0}],
+        "variants": [{
+            "asin": "B0TEST0001", "brand": "BrandA", "subtype": "智能款", "price": 50,
+            "listed": "2026-01-01", "family": "F1", "family_label": "稳定成长",
+            "status": "成长证据充分", "np_verdict": "成长", "scale_tier": "主力(>=800)",
+            "months": 3, "start_month": "2026-08", "last_seen": "2026-10",
+            "last_sales": 1500, "first": 733, "last": 1500, "sales_after": 1500,
+            "sales_ratio": 1.0, "bsr_ratio": None,
+            "sales_series": [
+                {"month": "2026-08", "sales": 733.0},
+                {"month": "2026-09", "sales": 1000.0},
+                {"month": "2026-10", "sales": 1500.0},
+            ],
+        }],
+        "baseline": [], "matrix": [], "deltas": [], "overview": [],
+    }
+    panel.evaluate("data => { s19Data = data; s19SelectedSub = '智能款'; s19ActiveTab = 'newperf'; renderStep19(); }", data)
+    pane = panel.locator("#s19PaneNewperf")
+    assert "销量趋势" in pane.inner_text()
+    assert pane.locator("svg.s19-spark polyline").count() == 1
+    assert pane.locator("svg.s19-spark circle").count() == 1
+    assert "1500" in pane.locator(".s19-spark-last").inner_text()
+    title = pane.locator("svg.s19-spark title").text_content()
+    assert "2026-08" in title and "1500" in title
+
+
+def test_step19_coverage_decision_filter_is_simplified(panel):
+    """属性覆盖率页的研发判断筛选应精简为7类，不再出现4种必备子类/描述或缺少正例/缺老品基线。"""
+    data = _sample()
+    panel.evaluate("data => { s19Data = data; s19SelectedSub = '搅拌机'; s19ActiveTab = 'cov'; renderStep19(); }", data)
+    opts = [t.strip() for t in panel.locator("#s19CovDecSel option").all_inner_texts()]
+    assert opts == ["全部研发判断", "必备方案", "基础候选", "主流规格带", "可选", "差异", "不适用", "无数据"]
+    text = panel.locator("#s19PaneCov").inner_text()
+    for legacy in ("必备·锁定方案", "必备·多方案可选", "小样本必备", "描述或缺少正例", "缺老品基线"):
+        assert legacy not in text
