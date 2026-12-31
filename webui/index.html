@@ -1239,7 +1239,7 @@
 <script src="/step18-panel.js?v=20261229-s18-perf1"></script>
 <link rel="stylesheet" href="/step19-summary.css?v=1">
 <script src="/step19-summary.js?v=1" defer></script>
-<script src="/step20-panel.js?v=20261230-s20-v3" defer></script>
+<script src="/step20-panel.js?v=20261230-s20-v4" defer></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute">
@@ -2343,12 +2343,25 @@ async function api(path, opts = {}) {
       body: opts.body ? JSON.stringify(opts.body) : undefined
     });
   } catch (e) {
-    if (e.name === "AbortError") throw e;
+    if (e.name === "AbortError") {
+      const msg = (!e.message || /aborted without reason/i.test(e.message)) ? "请求超时，请重试" : e.message;
+      const err = new Error(msg);
+      err.name = "AbortError";
+      throw err;
+    }
     // 浏览器网络层失败(服务未启动 / file:// 打开 / 端口占用等)
     throw new Error("无法连接本地服务(127.0.0.1:8790)。请先双击 start_webui.bat 启动服务, 再刷新本页。(" + e.message + ")");
   }
   let data = null;
-  try { data = await res.json(); } catch (e) { data = {ok:false, error:"响应非 JSON"}; }
+  try {
+    const rawText = await res.text();
+    data = rawText ? JSON.parse(rawText) : {};
+  } catch (e) {
+    const hint = res.status >= 500
+      ? `服务或代理超时/异常(HTTP ${res.status})`
+      : `响应非 JSON(HTTP ${res.status})`;
+    data = {ok:false, error:hint};
+  }
   if (res.status === 401) { location.href = "/login"; throw new Error("登录已过期，请重新登录"); }
   if (!res.ok || data.ok === false) throw new Error(data.error || ("HTTP " + res.status));
   return data;
@@ -3077,7 +3090,7 @@ function openWorkbenchPanel(id, mandatory=false, message="") {
     else if(id==="secAttr") loadAttrSpec(true);
     else if(id==="secStd") loadStdVocab(true);
     else if(id==="secStep19") loadStep19(true);
-    else if(id==="secStep20") window.Step20Panel?.load(true);
+    else if(id==="secStep20") window.Step20Panel?.load(true, selFile);
   }
   $("workbenchTitle").textContent=PANEL_NAMES[id];
   $("workbenchTitle").hidden=id==="secStd";
@@ -3582,7 +3595,7 @@ async function pollRemoteVerifySessions() {
   if (document.hidden) { __rvTimer = setTimeout(pollRemoteVerifySessions, 3000); return; }
   __rvPollBusy = true;
   const id = __rvActiveId, controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5000);
+  const timeout = setTimeout(() => controller.abort(), 10000);
   try {
     const d = await api(`/api/remote-verify/sessions${id ? '?id=' + encodeURIComponent(id) : ''}`, { signal: controller.signal });
     syncRemoteVerify(d.sessions || [], d.session, id);
@@ -3591,7 +3604,7 @@ async function pollRemoteVerifySessions() {
   } finally {
     clearTimeout(timeout);
     __rvPollBusy = false;
-    __rvTimer = setTimeout(pollRemoteVerifySessions, __rvActiveId && $("rvOverlay").style.display !== "none" ? 400 : 3000);
+    __rvTimer = setTimeout(pollRemoteVerifySessions, __rvActiveId && $("rvOverlay").style.display !== "none" ? 800 : 3000);
   }
 }
 async function loadRemoteVerifyFrame(session) {
@@ -3600,7 +3613,7 @@ async function loadRemoteVerifyFrame(session) {
   if (__rvFrameRequest || seq <= __rvLastSeq || seq <= 0) return;
   const controller = new AbortController();
   __rvFrameRequest = controller;
-  const timeout = setTimeout(() => controller.abort(), 5000);
+  const timeout = setTimeout(() => controller.abort(), 10000);
   let nextUrl = "";
   try {
     const response = await fetch(`/api/remote-verify/frame?id=${encodeURIComponent(session.id)}&seq=${seq}`, { cache: "no-store", signal: controller.signal });
@@ -3669,7 +3682,7 @@ function sendRemoteVerifyAction(payload) {
   // 串行的只是同一用户的操作事件，保证先输入再回车；采集任务并发不变。
   __rvActionChain = __rvActionChain.then(async () => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+    const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const d = await api("/api/remote-verify/action", { method: "POST", body: { id, ...payload }, signal: controller.signal });
       if (id !== __rvActiveId) return;
@@ -3678,8 +3691,9 @@ function sendRemoteVerifyAction(payload) {
       pollRemoteVerifySessions();
     } finally { clearTimeout(timeout); }
   }).catch(e => {
-    if (id === __rvActiveId) $("rvActionStatus").textContent = "操作发送失败，请重试。";
-    toast("操作发送失败: " + (e.message || e), "err");
+    const msg = (e && e.name === "AbortError") ? "操作发送超时(15秒)，请重试" : (e?.message || String(e));
+    if (id === __rvActiveId) $("rvActionStatus").textContent = msg;
+    toast("操作发送失败: " + msg, "err");
   });
   return __rvActionChain;
 }
@@ -3796,11 +3810,36 @@ function sendRemoteVerifyAction(payload) {
     flushTypeBuf();
     sendRemoteVerifyAction({ type: "confirm" });
   };
-  if ($("rvAbort")) $("rvAbort").onclick = () => {
+  if ($("rvAbort")) $("rvAbort").onclick = async () => {
+    const id = __rvActiveId;
+    if (!id) { closeRemoteVerifyModal(true); return; }
     if (!confirm("确认中止本次人机验证等待？流水线将保留断点并退出当前等待。")) return;
-    flushTypeBuf();
-    sendRemoteVerifyAction({ type: "abort" });
-    closeRemoteVerifyModal(true);
+    if (typeTimer) { clearTimeout(typeTimer); typeTimer = null; }
+    typeBuf = "";
+    const btn = $("rvAbort");
+    btn.disabled = true;
+    $("rvActionStatus").textContent = "正在中止本次验证等待…";
+    // 中止请求绕过普通点击队列直接发送，避免被前面慢请求卡住导致无法取消
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      await api("/api/remote-verify/action", { method: "POST", body: { id, type: "abort" }, signal: controller.signal });
+      closeRemoteVerifyModal(true);
+      toast("已中止本次人机验证等待，流程将保留断点退出", "ok");
+      pollRemoteVerifySessions();
+    } catch (e) {
+      const msg = (e && e.name === "AbortError") ? "中止请求超时，请重试" : (e?.message || String(e));
+      if (/不存在或已结束/.test(msg)) {
+        closeRemoteVerifyModal(true);
+        pollRemoteVerifySessions();
+      } else {
+        $("rvActionStatus").textContent = "中止失败：" + msg;
+        toast("中止等待失败: " + msg, "err");
+      }
+    } finally {
+      clearTimeout(timeout);
+      btn.disabled = false;
+    }
   };
   __rvTimer = setTimeout(pollRemoteVerifySessions, 800);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) pollRemoteVerifySessions(); });

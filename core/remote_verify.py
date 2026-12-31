@@ -209,7 +209,52 @@ def enqueue_action(session_id: str, action: dict[str, Any]) -> dict[str, Any]:
     adir.mkdir(parents=True, exist_ok=True)
     fname = f"{time.time_ns():020d}-{clean['action_id']}.json"
     _atomic_write_json(adir / fname, clean)
+    if atype == "abort":
+        # 立即把 state.json 标为 aborted，避免步骤子进程卡在 Playwright 截图/点击时前端反复重弹窗口
+        st_now = dict(st)
+        st_now["status"] = "aborted"
+        st_now["message"] = "用户已中止本次验证等待"
+        st_now["last_action_id"] = clean["action_id"]
+        st_now["last_action_error"] = ""
+        st_now["updated_at"] = time.time()
+        _atomic_write_json(sdir / "state.json", st_now)
     return clean
+
+
+def abort_sessions_for_cat(cat: str, reason: str = "任务已手动中断，验证等待已终止") -> int:
+    """中止指定类目（或为空时全部）所有处于 waiting 状态的远程验证会话。"""
+    root = remote_verify_root()
+    if not root.exists():
+        return 0
+    target = str(cat or "").strip()
+    aborted = 0
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        st = _read_json_safe(child / "state.json")
+        if not st or st.get("status") != "waiting":
+            continue
+        if target and str(st.get("cat") or "").strip() != target:
+            continue
+        sid = str(st.get("id") or child.name)
+        try:
+            adir = child / "actions"
+            adir.mkdir(parents=True, exist_ok=True)
+            act = {"type": "abort", "at": time.time(), "action_id": uuid.uuid4().hex}
+            _atomic_write_json(adir / f"{time.time_ns():020d}-{act['action_id']}.json", act)
+        except Exception:  # noqa: BLE001
+            pass
+        st_now = dict(st)
+        st_now["id"] = sid
+        st_now["status"] = "aborted"
+        st_now["message"] = reason
+        st_now["updated_at"] = time.time()
+        try:
+            _atomic_write_json(child / "state.json", st_now)
+            aborted += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return aborted
 
 
 def _notify_wecom_human_verify(

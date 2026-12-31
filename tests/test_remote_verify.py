@@ -404,3 +404,82 @@ def test_action_error_is_reported_even_when_frame_capture_fails(tmp_path, monkey
     finally:
         thread.join(6)
     assert not thread.is_alive()
+
+
+def test_abort_action_immediately_marks_state_aborted_and_cat_abort_cleans_waiting(tmp_path, monkeypatch):
+    """abort 动作应立即更新 state.json，abort_sessions_for_cat 仅清理目标类目的 waiting 会话。"""
+    from core import remote_verify as rv
+
+    monkeypatch.setenv("PIPELINE_REMOTE_VERIFY_DIR", str(tmp_path / "rv_cat_abort"))
+    now = time.time()
+    for sid, cat in (("rv-cat-a1", "CatA"), ("rv-cat-a2", "CatA"), ("rv-cat-b1", "CatB")):
+        sdir = rv.remote_verify_root() / sid
+        rv._atomic_write_json(sdir / "state.json", {
+            "id": sid, "cat": cat, "status": "waiting",
+            "created_at": now, "updated_at": now, "expires_at": now + 300,
+        })
+
+    # 单个 abort 动作立即把状态标为 aborted（无需等待子进程轮询）
+    rv.enqueue_action("rv-cat-a1", {"type": "abort"})
+    assert rv.get_session("rv-cat-a1")["status"] == "aborted"
+    assert [s["id"] for s in rv.list_active_sessions()] == ["rv-cat-a2", "rv-cat-b1"]
+
+    # 按类目批量中止仅影响 CatA 剩余会话，不影响 CatB
+    count = rv.abort_sessions_for_cat("CatA")
+    assert count == 1
+    assert rv.get_session("rv-cat-a2")["status"] == "aborted"
+    assert rv.get_session("rv-cat-b1")["status"] == "waiting"
+    assert [s["id"] for s in rv.list_active_sessions()] == ["rv-cat-b1"]
+
+
+def test_stop_one_aborts_remote_verify_and_does_not_block_http_on_slow_exit(tmp_path, monkeypatch):
+    """_stop_one 应立即中止该类目残留远程验证会话，并在子进程慢退出时短等待后即刻返回 JSON（防反代 504）。"""
+    from core import remote_verify as rv
+    from webui import server
+
+    monkeypatch.setenv("PIPELINE_REMOTE_VERIFY_DIR", str(tmp_path / "rv_stop"))
+    now = time.time()
+    sdir = rv.remote_verify_root() / "rv-slow-001"
+    rv._atomic_write_json(sdir / "state.json", {
+        "id": "rv-slow-001", "cat": "SlowCat", "status": "waiting",
+        "created_at": now, "updated_at": now, "expires_at": now + 300,
+    })
+
+    released = threading.Event()
+
+    class _SlowProc:
+        pid = 99999
+
+        def poll(self):
+            return 0 if released.is_set() else None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            if not released.wait(timeout=min(float(timeout or 0.05), 0.05)):
+                raise TimeoutError("still exiting")
+            return 0
+
+    monkeypatch.setattr(server.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0))
+    mgr = server.RunManager()
+    key = mgr.key_of("SlowCat")
+    mgr._runs[key] = {
+        "proc": _SlowProc(),
+        "ring": server.RingLog(),
+        "info": {"cat": "SlowCat", "data_root": str(tmp_path), "active": True, "pid": 99999},
+    }
+
+    t0 = time.monotonic()
+    res = mgr._stop_one(key)
+    elapsed = time.monotonic() - t0
+    released.set()
+
+    assert res["ok"] is True
+    assert res["pid"] == 99999
+    assert "后台正在确认进程退出" in res.get("note", "")
+    assert elapsed < 2.0, f"_stop_one 不应阻塞 HTTP 过久，实际耗时 {elapsed:.2f}s"
+    assert rv.get_session("rv-slow-001")["status"] == "aborted"

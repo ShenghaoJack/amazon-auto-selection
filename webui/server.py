@@ -1221,6 +1221,11 @@ class RunManager:
                     "note": (f"该类目有存活进程(开始于 {started or '?'}), 但 `.run.lock` 里读不到 pid; "
                              f"请手动结束(任务管理器 / taskkill)")}
         ring = self.ring_for(cat) or RING
+        try:
+            from core.remote_verify import abort_sessions_for_cat
+            abort_sessions_for_cat(cat)
+        except Exception:  # noqa: BLE001
+            pass
         msg = (f"■ [{cat}] 检测到**外部/孤儿运行**(非本服务启动, 多为看板重启前的实例遗留): "
                f"按 .run.lock 强杀进程树 pid={pid} …")
         ring.push(msg, level="WARN")
@@ -1273,13 +1278,19 @@ class RunManager:
             snap_root = rec["info"].get("data_root", "data") if rec else "data"
         if proc is None or proc.poll() is not None:
             return {"ok": True, "note": "没有运行中的进程"}
+        if snap_cat:
+            try:
+                from core.remote_verify import abort_sessions_for_cat
+                abort_sessions_for_cat(snap_cat)
+            except Exception:  # noqa: BLE001
+                pass
         rec["ring"].push(f"■ [{key}] 收到手动中断请求, 正在终止进程树…", level="WARN")
         RING.push(f"■ [{key}] 收到手动中断请求, 正在终止进程树…", level="WARN", mirror=False)
         try:
             if os.name == "nt":
                 subprocess.run(
                     ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True, timeout=30,
+                    capture_output=True, timeout=10,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             else:
@@ -1292,36 +1303,6 @@ class RunManager:
                 pass
         with self._lock:
             rec["info"]["killed"] = True
-        # 强杀后校验真死(2026-09-08, 方案B): 冻结在原生调用(Playwright/CDP)的进程
-        # taskkill 可能未立即生效 → 复查, 仍在则二次强杀; 仍存活则明确告警
-        # (防"页面显示已中止但进程还活着"成为孤儿)
-        try:
-            proc.wait(timeout=30)
-        except Exception:
-            pass
-        if proc.poll() is None:
-            rec["ring"].push(f"pid={pid} 首次强杀 30s 后仍在, 二次强杀…", level="WARN")
-            try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(pid), "/T", "/F"],
-                        capture_output=True, timeout=30,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                else:
-                    proc.kill()
-            except Exception as exc:
-                rec["ring"].push(f"二次强杀异常: {exc}", level="ERROR")
-            try:
-                proc.wait(timeout=15)
-            except Exception:
-                pass
-        if proc.poll() is None:
-            rec["ring"].push(
-                f"⚠ pid={pid} 强杀后仍存活(疑似冻结的原生调用); "
-                f"请手动执行: taskkill /PID {pid} /T /F",
-                level="ERROR",
-            )
         # 页面"中断"(进程树强杀)写入监控与告警, 供 ④ 监控与告警 展示
         try:
             if snap_cat:
@@ -1333,7 +1314,45 @@ class RunManager:
                              f"进行中步骤将于下次运行标 INTERRUPTED 并自动重跑\n")
         except OSError:
             pass
-        return {"ok": True, "pid": pid, "cat": snap_cat}
+        # 短等待确认退出(最多 3s)，避免 Playwright/原生句柄慢退出阻塞 HTTP 30~105s 触发反代 504 HTML("响应非 JSON")
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            return {"ok": True, "pid": pid, "cat": snap_cat}
+
+        def _verify_killed_bg() -> None:
+            try:
+                proc.wait(timeout=27)
+            except Exception:
+                pass
+            if proc.poll() is None:
+                rec["ring"].push(f"pid={pid} 首次强杀 30s 后仍在, 二次强杀…", level="WARN")
+                try:
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/PID", str(pid), "/T", "/F"],
+                            capture_output=True, timeout=30,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    else:
+                        proc.kill()
+                except Exception as exc:
+                    rec["ring"].push(f"二次强杀异常: {exc}", level="ERROR")
+                try:
+                    proc.wait(timeout=15)
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                rec["ring"].push(
+                    f"⚠ pid={pid} 强杀后仍存活(疑似冻结的原生调用); "
+                    f"请手动执行: taskkill /PID {pid} /T /F",
+                    level="ERROR",
+                )
+
+        threading.Thread(target=_verify_killed_bg, name=f"stop-watch-{pid}", daemon=True).start()
+        return {"ok": True, "pid": pid, "cat": snap_cat, "note": f"已发送强杀请求(pid={pid})，后台正在确认进程退出"}
 
 
 RUNNER = RunManager()
@@ -3702,7 +3721,6 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._read_body()
         except Exception:
-            self._body_cache = {}
             body = {}
         try:
             from webui import auth
@@ -4850,7 +4868,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             user = self._authorize(path, post=True)
             if user is None: return
-            if not path.startswith("/api/auth/") and path != "/api/admin/category/delete":
+            if not path.startswith("/api/auth/") and path not in ("/api/admin/category/delete", "/api/remote-verify/action"):
                 self._log_operation(user, path)
             if path == "/api/auth/login":
                 from webui import auth
@@ -5039,6 +5057,8 @@ class Handler(BaseHTTPRequestHandler):
                 cat = str(st.get("cat") or "").strip()
                 if cat:
                     self._require_run(cat)
+                if str(body.get("type") or "").strip().lower() == "abort":
+                    self._log_operation(user, path)
                 queued = enqueue_action(sid, body)
                 self._json({"ok": True, "queued": queued, "session": get_session(sid)})
             else:

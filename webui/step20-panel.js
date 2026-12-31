@@ -3,6 +3,7 @@
   "use strict";
 
   let s20Data = null;
+  let s20LoadedFile = "";
   let s20SelectedSubtype = "__ALL__";
   let s20Tab = "needs";
   let s20CatFilter = "";
@@ -17,6 +18,21 @@
   }[c]));
 
   const $ = id => document.getElementById(id);
+
+  function currentFile(explicit) {
+    if (typeof explicit === "string" && explicit.trim()) return explicit.trim();
+    if (typeof window.selFile === "string" && window.selFile.trim()) return window.selFile.trim();
+    try {
+      if (typeof selFile === "string" && selFile.trim()) return selFile.trim();
+    } catch (_) {}
+    const sel = $("cfgSel");
+    if (sel && typeof sel.value === "string" && sel.value.trim()) return sel.value.trim();
+    try {
+      const cached = localStorage.getItem("wui_cfg_file");
+      if (cached && cached.trim()) return cached.trim();
+    } catch (_) {}
+    return "";
+  }
 
   function activeSlice(d) {
     if (!d) return { categories: [], subcategories: [], needs: [], isSubtype: false };
@@ -430,20 +446,24 @@
     renderPane();
   }
 
-  async function load(force) {
+  async function load(force, explicitFile) {
     const empty = $("s20Empty");
     const content = $("s20Content");
     const meta = $("s20Meta");
     const dlBtn = $("s20DownloadXlsx");
     if (!empty || !content) return;
     const req = ++s20ReqId;
-    const file = typeof window.selFile === "string" ? window.selFile : "";
+    const file = currentFile(explicitFile);
     if (!file) {
       empty.hidden = false;
       content.hidden = true;
       empty.textContent = "请先选择一个类目配置。";
       return;
     }
+    if (s20LoadedFile && s20LoadedFile !== file) {
+      reset();
+    }
+    s20LoadedFile = file;
     if (force || !s20Data) {
       empty.hidden = false;
       content.hidden = true;
@@ -457,7 +477,7 @@
         s20Data = null;
         empty.hidden = false;
         content.hidden = true;
-        empty.textContent = data.message || "该类目尚未生成步骤 20 VOC 痛点/好评/Need 结果，请点击右上角「运行步骤 20」开始通过 Pangolinfo MCP 获取。";
+        empty.textContent = data.message || "该类目尚未生成步骤 20 VOC 痛点/好评/Need 结果，请在主流程栏运行步骤 20 以通过 Pangolinfo MCP 获取。";
         if (meta) meta.textContent = "";
         if (dlBtn) { dlBtn.disabled = true; dlBtn.onclick = null; }
         if (!$("s20WebhookPanel")?.hidden) loadWebhook(true);
@@ -538,7 +558,7 @@
   }
 
   async function loadWebhook(silent) {
-    const file = typeof window.selFile === "string" ? window.selFile : "";
+    const file = currentFile();
     const qs = file ? `?file=${encodeURIComponent(file)}` : "";
     try {
       const res = await fetch(`/api/step20-voc/webhook${qs}`);
@@ -615,7 +635,7 @@
   }
 
   async function pushWebhookNow() {
-    const file = typeof window.selFile === "string" ? window.selFile : "";
+    const file = currentFile();
     if (!file) { showWhMsg("请先选择类目配置。", true); return; }
     const btn = $("s20WhPush");
     if (btn) btn.disabled = true;
@@ -641,7 +661,7 @@
   }
 
   async function previewExportJson() {
-    const file = typeof window.selFile === "string" ? window.selFile : "";
+    const file = currentFile();
     const box = $("s20WhJsonBox");
     if (!file || !box) return;
     const topN = Number($("s20WhTopN")?.value || 10);
@@ -658,7 +678,7 @@
   }
 
   function downloadExportJson() {
-    const file = typeof window.selFile === "string" ? window.selFile : "";
+    const file = currentFile();
     if (!file) return;
     const topN = Number($("s20WhTopN")?.value || 10);
     window.location.href = `/api/step20-voc/export?file=${encodeURIComponent(file)}&top_n=${encodeURIComponent(topN)}&download=1`;
