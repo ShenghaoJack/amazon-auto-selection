@@ -81,23 +81,44 @@ def test_low_bsr_coverage_and_parent_migration_are_visible():
     assert v_low["status"] == PENDING and "评分低于4星" in v_low["reasons"]
 
 
-def test_bsr_live_refresh_and_offline_replay(tmp_path):
+def test_bsr_incremental_cache_reuse_and_offline_replay(tmp_path):
     cache = tmp_path / "month.json"
-    cache.write_text(json.dumps({"A": {"2026-01": {"大类BSR_月均": 999}}}), encoding="utf-8")
+    cache.write_text(json.dumps({"A": {"2026-01": {"大类BSR_月均": 999, "覆盖天数": 1}}}), encoding="utf-8")
     calls = []
     def fetch(tool, args):
         calls.append(args)
-        assert tool == "keepa_trend" and args["asin"] == "A" and args["marketplace"] == "US"
+        assert tool == "keepa_trend" and args["asin"] in {"A", "B"}
+        assert args["marketplace"] == "US"
         return {"data": {"ts": [1767225600, 1767312000], "series": {"bsr": [20, 10]}}}
 
-    for provider in (fetch, fetch, None):
-        rows = [dict(asin="A", month="2026-01")]
-        attach_bsr(rows, {"A": {"age": "新品"}}, cache, "US", provider, print, [])
-        assert rows[0]["bsr"] == 15 and rows[0]["bsr_days"] == 2
-    assert len(calls) == 2
+    # 已缓存完整月份：重复执行不再调用MCP
+    rows = [dict(asin="A", month="2026-01")]
+    attach_bsr(rows, {"A": {"age": "新品"}}, cache, "US", fetch, print, [])
+    assert rows[0]["bsr"] == 999 and rows[0]["bsr_days"] == 1
+    assert len(calls) == 0
+
+    # 新ASIN缺失缓存：仅补查缺失ASIN，再执行命中缓存
+    rows_b = [dict(asin="B", month="2026-01")]
+    attach_bsr(rows_b, {"B": {"age": "新品"}}, cache, "US", fetch, print, [])
+    assert rows_b[0]["bsr"] == 15 and rows_b[0]["bsr_days"] == 2
+    assert len(calls) == 1 and calls[0]["asin"] == "B"
+    rows_b2 = [dict(asin="B", month="2026-01")]
+    attach_bsr(rows_b2, {"B": {"age": "新品"}}, cache, "US", fetch, print, [])
+    assert rows_b2[0]["bsr"] == 15
+    assert len(calls) == 1
+
+    # 离线回放仍读缓存
+    rows_off = [dict(asin="A", month="2026-01")]
+    attach_bsr(rows_off, {"A": {"age": "新品"}}, cache, "US", None, print, [])
+    assert rows_off[0]["bsr"] == 999
+
+    # 新增月份缺失时在线失败：不覆盖已有缓存，下次仍可重试
     warnings = []
-    attach_bsr(rows, {"A": {"age": "新品"}}, cache, "US", lambda *_: {"error": "failed"}, print, warnings)
-    assert rows[0]["bsr"] is None and warnings
+    rows_new_month = [dict(asin="A", month="2026-02")]
+    attach_bsr(rows_new_month, {"A": {"age": "新品"}}, cache, "US", lambda *_: {"error": "failed"}, print, warnings)
+    assert rows_new_month[0]["bsr"] is None and warnings
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    assert saved["A"]["2026-01"]["大类BSR_月均"] == 999
 
 
 def _book(path, sheets):
@@ -531,8 +552,6 @@ def test_brand_ladder_tier_price_uses_sales_and_revenue_weighted_price():
         {"asin": "C", "price": 640.0},
     ]
     assert _tier_price(no_sales, {}, {}) == 40.0
-
-
 
 
 

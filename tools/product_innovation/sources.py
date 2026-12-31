@@ -237,23 +237,41 @@ def _aggregate(raw, months):
 
 def attach_bsr(facts, products, cache_path, market, provider, log, warnings):
     cache = _read_json(cache_path)
-    if provider is not None:
-        needs = defaultdict(set)
-        for f in facts:
-            if products.get(f["asin"], {}).get("age") == "新品":
-                needs[f["asin"]].add(f["month"])
-        log(f"在线获取 {len(needs)} 个新品变体的历史 BSR")
-        for asin, months in sorted(needs.items()):
-            try:
-                raw = provider("keepa_trend", {
-                    "marketplace": market, "asin": asin, "metrics": ["bsr"],
-                    "dateRange": {"startDate": min(months) + "-01", "endDate": month_end(max(months)).isoformat()},
-                })
-                cache[asin] = _aggregate(raw, months)
-            except Exception as exc:
-                cache.pop(asin, None)
-                warnings.append(f"{asin} BSR 在线采集失败：{type(exc).__name__}")
-        write_json_atomic(cache_path, cache)
+    if not isinstance(cache, dict):
+        cache = {}
+    needs = defaultdict(set)
+    for f in facts:
+        if products.get(f["asin"], {}).get("age") == "新品":
+            needs[f["asin"]].add(f["month"])
+    if needs:
+        pending = []
+        cached_hits = 0
+        for asin in sorted(needs):
+            months = sorted(needs[asin])
+            entry = cache.get(asin)
+            if isinstance(entry, dict) and all(m in entry for m in months):
+                cached_hits += 1
+            else:
+                pending.append((asin, months))
+        log(f"历史 BSR 补查: 新品变体 {len(needs)} 个（本地缓存命中 {cached_hits} 个，需在线补查 {len(pending)} 个）")
+        if provider is not None and pending:
+            log(f"在线获取 {len(pending)} 个新品变体的历史 BSR")
+            changed = False
+            for asin, months in pending:
+                try:
+                    raw = provider("keepa_trend", {
+                        "marketplace": market, "asin": asin, "metrics": ["bsr"],
+                        "dateRange": {"startDate": min(months) + "-01", "endDate": month_end(max(months)).isoformat()},
+                    })
+                    fetched = _aggregate(raw, months)
+                    entry = dict(cache.get(asin) or {}) if isinstance(cache.get(asin), dict) else {}
+                    entry.update(fetched)
+                    cache[asin] = entry
+                    changed = True
+                except Exception as exc:
+                    warnings.append(f"{asin} BSR 在线采集失败：{type(exc).__name__}")
+            if changed:
+                write_json_atomic(cache_path, cache)
     for f in facts:
         point = cache.get(f["asin"], {}).get(f["month"], {})
         f.update(bsr=number(point.get("大类BSR_月均")), bsr_days=number(point.get("覆盖天数")))
