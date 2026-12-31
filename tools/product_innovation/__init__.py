@@ -6,7 +6,7 @@ from collections import defaultdict
 from core.mcp import _marketplace
 from tools.brand_monthly_split.config import write_json_atomic
 from .analysis import METRICS_VERSION, analyze, clean_brand_name, sales_rev_maps, update_signals
-from .brand_ladder import BRAND_LADDER_VERSION, analyze_brands
+from .brand_ladder import BRAND_LADDER_VERSION, _tier_price, analyze_brands
 from .growth import CONFIRMED, EARLY, PENDING, evaluate
 from .sources import DIMENSIONS, attach_bsr, read_source
 from .verify import PSEUDO_LEVEL, verify_pending_deltas
@@ -112,6 +112,8 @@ def refresh_metrics(data: dict) -> dict:
     update_signals(fresh, products)
     old_counts = {r["subtype"]: r for r in data.get("counts") or []}
     fresh["counts"] = [{**old_counts.get(c["subtype"], {}), **c} for c in fresh["counts"]]
+    if monthly:
+        _enrich_counts_market_metrics(fresh["counts"], products, monthly)
     fresh_summary = {**summary, **fresh["summary"], "metrics_replayed": True}
     if monthly:
         fresh_summary["brand_ladder_version"] = BRAND_LADDER_VERSION
@@ -157,7 +159,7 @@ def _enrich_counts_market_metrics(counts: list[dict], products: dict, facts: lis
         new_rev = sum(rev_by_asin.get(p["asin"], 0.0) for p in items if p.get("age") == "新品")
         c["price_min"] = round(min(prices), 2) if prices else None
         c["price_max"] = round(max(prices), 2) if prices else None
-        c["price_avg"] = round(sum(prices) / len(prices), 2) if prices else None
+        c["price_avg"] = _tier_price(items, sales_by_asin, rev_by_asin)
         c["sales_total"] = round(sub_sales, 1)
         c["sales_share"] = round(sub_sales / total_cat_sales, 4) if total_cat_sales > 0 else 0.0
         c["revenue_total"] = round(sub_rev, 2)

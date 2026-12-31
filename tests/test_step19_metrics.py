@@ -255,7 +255,7 @@ def test_refresh_metrics_upgrades_v2_snapshot_to_weighted_baseline():
     legacy["summary"]["brand_ladder_version"] = 7
     legacy["summary"]["as_of"] = "2026-10-31"
     upgraded = refresh_metrics(legacy)
-    assert upgraded["summary"]["metrics_version"] == 3
+    assert upgraded["summary"]["metrics_version"] == 4
     base = next(b for b in upgraded["baseline"] if b["attr"] == "安全防护设计")
     assert base["old"].get("weighted_by") == "sales_and_revenue"
     assert base["old"]["value_rate"] > 0.95
@@ -409,7 +409,7 @@ def test_step19_variant_sales_series_and_refresh_upgrade():
     # 旧快照缺少 sales_series 时由 refresh_metrics 补齐，且不修改传入对象
     legacy = deepcopy({
         "summary": {
-            "metrics_version": 3, "brand_ladder_version": 8, "as_of": "2026-10-31",
+            "metrics_version": 4, "brand_ladder_version": 8, "as_of": "2026-10-31",
             "variants": 1, "attrs": 1, "rows": 3,
         },
         "products": list(products.values()),
@@ -452,3 +452,31 @@ def test_brand_evolution_values_use_12_month_sales_revenue_weighting():
     night = next(e for e in ba["evolution"] if e["attr"] == "是否带夜视")
     assert night["old_val"] == "是 (1%)"
     assert night["new_val"] == "是 (100%)"
+
+
+def test_step19_overview_price_avg_uses_12_month_sales_revenue_weighting():
+    """总览表价格带(均价)应按12个月销量50%+销额50%加权，而不是价格算术平均。"""
+    from tools.product_innovation import _enrich_counts_market_metrics
+    products = {
+        "O1": dict(asin="O1", subtype="智能款", age="老品", price=40.0),
+        "O2": dict(asin="O2", subtype="智能款", age="老品", price=640.0),
+        "N1": dict(asin="N1", subtype="智能款", age="新品", price=80.0),
+    }
+    facts = [
+        dict(asin="O1", month="2026-10", sales=1000.0, revenue=40000.0),
+        dict(asin="O2", month="2026-10", sales=5.0, revenue=3200.0),
+        dict(asin="N1", month="2026-10", sales=500.0, revenue=40000.0),
+    ]
+    counts = [dict(subtype="智能款", old=2, new=1)]
+    _enrich_counts_market_metrics(counts, products, facts)
+    w_o1 = (1000.0 / 1505.0 + 40000.0 / 83200.0) / 2.0
+    w_o2 = (5.0 / 1505.0 + 3200.0 / 83200.0) / 2.0
+    w_n1 = (500.0 / 1505.0 + 40000.0 / 83200.0) / 2.0
+    expected = round(40.0 * w_o1 + 640.0 * w_o2 + 80.0 * w_n1, 2)
+    assert counts[0]["price_avg"] == expected
+    assert counts[0]["price_avg"] < 100.0
+    assert abs(counts[0]["price_avg"] - (40.0 + 640.0 + 80.0) / 3.0) > 100.0
+    # 无有效销量/销额时回退中位数（与品牌阶梯Tier均价同一兼容口径）
+    empty_counts = [dict(subtype="智能款")]
+    _enrich_counts_market_metrics(empty_counts, products, [])
+    assert empty_counts[0]["price_avg"] == 80.0

@@ -554,7 +554,7 @@ def _delta(subtype, group, matched, old, new, controls, k, dim, value, kind, dis
                 asins="、".join(x["asin"] for x in matches), task=TASKS[dim])
 
 
-METRICS_VERSION = 3
+METRICS_VERSION = 4
 
 
 def _sample_counts(sample):

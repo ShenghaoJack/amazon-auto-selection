@@ -159,3 +159,23 @@ def test_step19_coverage_decision_filter_is_simplified(panel):
     text = panel.locator("#s19PaneCov").inner_text()
     for legacy in ("必备·锁定方案", "必备·多方案可选", "小样本必备", "描述或缺少正例", "缺老品基线"):
         assert legacy not in text
+
+
+def test_step19_difference_badge_uses_highlight_style(panel):
+    """研发判断“差异”标签应使用醒目的高亮样式，而不是默认灰色。"""
+    badge_html = panel.evaluate("() => s19Badge('差异')")
+    assert "s19-b-diff" in badge_html and "s19-b-dim" not in badge_html
+    index_html = (Path(__file__).resolve().parents[1] / "webui" / "index.html").read_text(encoding="utf-8")
+    rule = next(line for line in index_html.splitlines() if line.startswith(".s19-b-diff{"))
+    panel.add_style_tag(content=rule)
+    panel.evaluate("() => document.body.insertAdjacentHTML('beforeend', `<div id='diffBadgeProbe'>${s19Badge('差异')}</div>`)")
+    style = panel.evaluate("""() => {
+        const el = document.querySelector('#diffBadgeProbe .s19-badge');
+        const cs = getComputedStyle(el);
+        return {cls: el.className, bg: cs.backgroundImage || cs.backgroundColor,
+                color: cs.color, weight: cs.fontWeight, shadow: cs.boxShadow};
+    }""")
+    assert "s19-b-diff" in style["cls"]
+    assert "gradient" in style["bg"] or "linear-gradient" in style["bg"]
+    assert int(style["weight"]) >= 700
+    assert style["shadow"] and style["shadow"] != "none"

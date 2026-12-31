@@ -1089,7 +1089,7 @@
 .s19-lbl-multi{background:rgba(56,189,248,.14);color:#38bdf8;border:1px solid rgba(56,189,248,.3)}
 .s19-lbl-com{background:rgba(122,162,255,.14);color:var(--acc);border:1px solid rgba(122,162,255,.3)}
 .s19-lbl-spec{background:rgba(192,132,252,.14);color:#c084fc;border:1px solid rgba(192,132,252,.3)}
-.s19-lbl-opp{background:rgba(251,191,36,.14);color:var(--warn);border:1px solid rgba(251,191,36,.3)}
+.s19-lbl-opp{background:rgba(255,107,61,.24);color:#ffc38f;border:1px solid rgba(255,160,82,.7);font-weight:800}
 .s19-chips{display:flex;flex-wrap:wrap;gap:6px}
 .s19-chip{background:rgba(255,255,255,.05);border:1px solid var(--line-2);border-radius:7px;padding:3px 9px;font-size:13px;line-height:1.5;color:var(--txt)}
 .s19-chip.opp{background:rgba(251,191,36,.08);border-color:rgba(251,191,36,.28);color:#fde68a}
@@ -1117,6 +1117,7 @@
 .s19-b-acc{background:rgba(122,162,255,.16);color:var(--acc);border:1px solid rgba(122,162,255,.35)}
 .s19-b-warn{background:rgba(251,191,36,.16);color:var(--warn);border:1px solid rgba(251,191,36,.35)}
 .s19-b-bad{background:rgba(251,113,133,.16);color:var(--bad);border:1px solid rgba(251,113,133,.35)}
+.s19-b-diff{background:linear-gradient(135deg,rgba(255,107,61,.42),rgba(255,193,7,.30));color:#fff4d6;border:1px solid rgba(255,160,82,.95);font-weight:800;box-shadow:0 0 0 1px rgba(255,126,57,.28),0 0 12px rgba(255,126,57,.55);letter-spacing:.02em}
 .s19-b-dim{background:var(--glass-2);color:var(--txt-2);border:1px solid var(--line-2)}
 .s19-bar-cell{min-width:110px}
 .s19-bar{height:6px;background:rgba(255,255,255,.08);border-radius:999px;overflow:hidden;margin-top:3px}
@@ -7094,7 +7095,8 @@ function s19SignalCard(row, title) {
 function s19Badge(txt) {
   const s = String(txt || "");
   let cls = "s19-b-dim";
-  if (["成长证据充分","必备方案","必备·锁定方案","建议必备","优先关注","优先验证","稳定成长","新增配置","新品新增"].includes(s)) cls = "s19-b-ok";
+  if (s === "差异" || s.includes("有差异")) cls = "s19-b-diff";
+  else if (["成长证据充分","必备方案","必备·锁定方案","建议必备","优先关注","优先验证","稳定成长","新增配置","新品新增"].includes(s)) cls = "s19-b-ok";
   else if (["必备·多方案可选","小样本必备·锁定方案","小样本必备·多方案可选","小样本必备","基础候选","主流规格带","单品试水","单品实验","新增能力候选","规格突破","方案切换","规格拓展","规格变化","配置强化"].includes(s)) cls = "s19-b-acc";
   else if (["待核","成长待核","可选","待补对照证据","回落走弱","成长但波动大","精简配置","配置精简"].includes(s)) cls = "s19-b-warn";
 else if (["衰退","疑似合并驱动","末月未观察到","不适用","描述或缺少正例","缺老品基线","无数据","伪创新(老品已具备)"].includes(s)) cls = "s19-b-bad";
